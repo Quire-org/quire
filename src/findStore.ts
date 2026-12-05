@@ -55,6 +55,8 @@ interface FindState {
   account: FindAccount | null;
   accountFor: string | null;
   view: FindView;
+  /** Where an artist's page was opened from (the basket, a search): its Back goes there. */
+  cameFrom: FindView | null;
   items: FindItem[];
   /** A section of artists (the ones followed): them instead of works. */
   artists: FindArtist[];
@@ -140,6 +142,8 @@ interface FindState {
   toggleBasket(item: FindItem): void;
   /** The pages of a work to keep (null: all of them); it goes into the basket for it. */
   setPages(item: FindItem, only: number[] | null): void;
+  /** A work as its own page knows it: its basket entry brought up to that, if it is in the basket. */
+  knowWork(item: FindItem): void;
   /** A work of several pages comes in as an album of its own, or (the default) each page a single picture; it goes into the basket for it. */
   setAlbum(item: FindItem, on: boolean): void;
   /** Looks for a work in the library (also the result when asked again); kept on it in the basket. */
@@ -205,7 +209,7 @@ function shown(pluginId: string) {
   const f = useFinders.getState().finders[pluginId];
   if (!f || useFind.getState().pluginId !== pluginId) return;
   serial++;
-  useFind.setState({ account: null, accountFor: null, items: [], artists: [], artist: null, next: null, title: null, total: null, error: null, loading: false, picks: [], view: { section: f.sections[0].id, query: "", option: f.sections[0].options[0]?.value ?? "", author: null, tag: null } });
+  useFind.setState({ account: null, accountFor: null, items: [], artists: [], artist: null, next: null, title: null, total: null, error: null, loading: false, picks: [], view: { section: f.sections[0].id, query: "", option: f.sections[0].options[0]?.value ?? "", author: null, tag: null }, cameFrom: null });
   void useFind.getState().refreshAccount(true);
 }
 
@@ -214,6 +218,7 @@ export const useFind = create<FindState>((set, get) => ({
   account: null,
   accountFor: null,
   view: { section: "", query: "", option: "", author: null, tag: null },
+  cameFrom: null,
   items: [],
   artists: [],
   artist: null,
@@ -245,7 +250,7 @@ export const useFind = create<FindState>((set, get) => ({
     if (!f) return;
     serial++;
     picked = false;
-    set({ pluginId, account: null, accountFor: null, items: [], artists: [], artist: null, next: null, title: null, total: null, error: null, loading: false, picks: [], view: { section: f.sections[0].id, query: "", option: f.sections[0].options[0]?.value ?? "", author: null, tag: null } });
+    set({ pluginId, account: null, accountFor: null, items: [], artists: [], artist: null, next: null, title: null, total: null, error: null, loading: false, picks: [], view: { section: f.sections[0].id, query: "", option: f.sections[0].options[0]?.value ?? "", author: null, tag: null }, cameFrom: null });
     void get().refreshAccount();
   },
 
@@ -437,7 +442,9 @@ export const useFind = create<FindState>((set, get) => ({
     const visit = get().visit;
     const visiting = visit && get().saved.some((s) => s.id === visit.id && sameView(s.view, view));
     const f = get().pluginId ? useFinders.getState().finders[get().pluginId!] : null;
-    set({ view, items: [], artists: [], artist: null, next: null, title: null, total: null, error: null, visit: visiting ? visit : null, seenBefore: new Set(f ? seenSet(f.platform) : []) });
+    const was = get().view;
+    const cameFrom = view.section !== "artist" ? null : was.section === "artist" ? get().cameFrom : was.section ? was : null;
+    set({ view, cameFrom, items: [], artists: [], artist: null, next: null, title: null, total: null, error: null, visit: visiting ? visit : null, seenBefore: new Set(f ? seenSet(f.platform) : []) });
     // The basket is kept here, not asked of the platform.
     if (view.section === BASKET) return void serial++;
     void load(true);
@@ -516,14 +523,17 @@ export const useFind = create<FindState>((set, get) => ({
       importOpen: {
         works: fetched.map((g) => ({ files: g.files, folder: byId.get(g.key)!.files.folder, album: byId.get(g.key)!.album })),
         from: f.name,
-        placed: (pairs) => {
+        placed: (pairs, missed) => {
           const root = useStore.getState().root;
           if (!root) return;
           const rel = (abs: string) => abs.slice(root.length).replace(/^\/+/, "");
           useStore.getState().addSources(pairs.flatMap(([src, to]) => (sourceOf.has(src) ? [[rel(to), sourceOf.get(src)!] as [string, ItemSource]] : [])));
-          // In the library now: out of the picks and the basket.
+          // In the library now: out of the picks and the basket. One cut short (stopped, or a file that
+          // failed) stays in both, to import again: what came in of it is filled in, not doubled.
+          const short = new Set(missed);
+          const whole = new Set([...pulled].filter((key) => !fetched.find((g) => g.key === key)!.files.some((f) => short.has(f))));
           const basket = get().baskets[pluginId] ?? [];
-          set({ picks: get().picks.filter((p) => !pulled.has(p.id)), baskets: { ...get().baskets, [pluginId]: basket.filter((b) => !pulled.has(b.id)) } });
+          set({ picks: get().picks.filter((p) => !whole.has(p.id)), baskets: { ...get().baskets, [pluginId]: basket.filter((b) => !whole.has(b.id)) } });
           saveBaskets();
         },
         closed: () => {
@@ -610,6 +620,16 @@ export const useFind = create<FindState>((set, get) => ({
     else entry.only = pages;
     const next = list.some((b) => b.id === item.id) ? list.map((b) => (b.id === item.id ? entry : b)) : [entry, ...list].slice(0, BASKET_MAX);
     set({ baskets: { ...baskets, [pluginId]: next } });
+    saveBaskets();
+  },
+
+  knowWork(item: FindItem) {
+    const { pluginId, baskets, basketsFor } = get();
+    if (!pluginId || basketsFor !== useStore.getState().root) return;
+    const list = baskets[pluginId] ?? [];
+    const was = list.find((b) => b.id === item.id);
+    if (!was || (was.pages >= item.pages && (was.tags.length || !item.tags.length))) return;
+    set({ baskets: { ...baskets, [pluginId]: list.map((b) => (b.id === item.id ? knownBest(b, item) : b)) } });
     saveBaskets();
   },
 

@@ -339,8 +339,8 @@ export interface ImportRequest {
   works?: { files: string[]; folder: string; album?: boolean }[];
   /** Where the works came from: the platform's name, as its plugin gives it. */
   from?: string;
-  /** Once they are in: each downloaded file and where it landed. */
-  placed?: (pairs: [string, string][]) => void;
+  /** Once they are in: each downloaded file and where it landed, and those that didn't (stopped, failed). */
+  placed?: (pairs: [string, string][], missed: string[]) => void;
   /** As the dialog closes, whether or not anything came in. */
   closed?: () => void;
 }

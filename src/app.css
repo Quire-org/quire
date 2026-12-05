@@ -9129,6 +9129,33 @@ button.source-pic:focus-visible {
   font-size: 10px;
 }
 
+/* All of an album's pages at once: scrolled through, each picked by its number or read from. */
+.find-page-grid {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(120px, 1fr));
+  align-content: start;
+  gap: 10px;
+  padding: 12px;
+}
+.find-page-grid .find-strip-pic {
+  width: 100%;
+  height: auto;
+  aspect-ratio: 5 / 7;
+}
+.find-page-grid .find-page-keep {
+  height: 24px;
+  font-size: 11px;
+}
+.find-grid-hint {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 /* ---------- People ---------- */
 .people-body {
   flex: 1;

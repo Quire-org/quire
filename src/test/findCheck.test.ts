@@ -1,9 +1,9 @@
 import { describe, expect, it } from "vitest";
-import { findInLibrary, likeness, LIKE_MATCH, sigOf, SURE_MATCH } from "../lib/findCheck";
+import { featureless, findInLibrary, likeness, LIKE_MATCH, sigOf, SURE_MATCH } from "../lib/findCheck";
 import type { ImageHashResult, ItemSource, MediaItem } from "../lib/types";
 
 const item = (key: string, kind: MediaItem["kind"] = "image"): MediaItem => ({ key, primary: `/vol/${key}`, files: [`/vol/${key}`], kind, name: key.split("/").pop()!.replace(/\.[^.]+$/, ""), dir: key.includes("/") ? key.slice(0, key.lastIndexOf("/")) : "", size: 100, modified: 1, hasRaw: false, hasVideo: false });
-const hash = (phash: string, quads = [phash, phash, phash, phash]): ImageHashResult => ({ phash, quads, dhash: "0000000000000000", width: 10, height: 10 }) as ImageHashResult;
+const hash = (phash: string, quads = [phash, phash, phash, phash], dhash = "0f0f0f0f0f0f0f0f"): ImageHashResult => ({ phash, quads, dhash, width: 10, height: 10 }) as ImageHashResult;
 const cached = (h: ImageHashResult) => ({ size: 100, modified: 1, image: h });
 const source: ItemSource = { platform: "example", id: "12345678", url: "", title: "", author: { id: "7", name: "A" }, tags: [], date: null, adult: false, added: 0 };
 
@@ -31,6 +31,22 @@ describe("do I have this?", () => {
     const work = hash("0f0f0f0f0f0f0f0f", [q, q, q, "0000000000000000"]);
     const lib = hash("f0f0f0f0f0f0f0f0", [q, q, q, "ffffffffffffffff"]);
     expect(findInLibrary({ platform: "example", id: "1" }, [work], [items[0]], {}, { "Private/a.png": cached(lib) }).matches).toHaveLength(1);
+  });
+
+  it("takes no blank page for the work, and a work of several pages only when two of its pages are had", () => {
+    const blank = hash("8000000000000000", undefined, "0000000000000000");
+    expect(featureless(blank)).toBe(true);
+    expect(featureless(hash("ffff0000ffff0000"))).toBe(false);
+    const a = hash("ffff0000ffff0000");
+    const b = hash("0000ffff0000ffff");
+    const c = hash("ff00ff00ff00ff00");
+    const lib = (cache: Record<string, ImageHashResult>) => findInLibrary({ platform: "example", id: "1" }, [blank, a, b, c], items, {}, Object.fromEntries(Object.entries(cache).map(([k, h]) => [k, cached(h)]))).matches.map((m) => m.item.key);
+    // A blank page in the library, and one page of the album: not had.
+    expect(lib({ "Loose/d.png": blank, "Private/a.png": a })).toEqual([]);
+    // Two of its pages: had.
+    expect(lib({ "Private/a.png": a, "Albums/x/b.png": b })).toEqual(["Private/a.png", "Albums/x/b.png"]);
+    // A picture of one page only: had by itself.
+    expect(findInLibrary({ platform: "example", id: "1" }, [a], items, {}, { "Private/a.png": cached(a) }).matches).toHaveLength(1);
   });
 
   it("ignores fingerprints of a file that changed since, and short ids in names", () => {

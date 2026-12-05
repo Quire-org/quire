@@ -5,7 +5,7 @@ import { Modal } from "./Modal";
 import { Select } from "./Select";
 import { useStore } from "../store";
 import { api, fileSrc } from "../lib/api";
-import { PART, dayOf, exactCopies, filedFolder, folderName, folderUnder, madeFromKnown, partOf, planParts, sizeCandidates, typedFolders, within, type Duplicate, type Incoming } from "../lib/filing";
+import { PART, albumsWhole, dayOf, exactCopies, filedFolder, folderName, folderUnder, madeFromKnown, partOf, planParts, sizeCandidates, typedFolders, within, type Duplicate, type Incoming } from "../lib/filing";
 import { folderLabel, useOwnFolders } from "./OwnFolderPicker";
 import { useVersions } from "../versionsStore";
 import { naturalCompare } from "../lib/format";
@@ -39,10 +39,25 @@ export function ImportDialog() {
   const buckets = useMemo(() => library?.targets.filter((t) => t.bucket) ?? [], [library]);
   // Whether an import ran: what asked for it hears so as the dialog closes.
   const ran = useRef(false);
-  const close = (back = true) => {
-    useStore.setState({ importOpen: null });
+  // Looking through or importing: closing only hides the dialog. The work carries on in Activity
+  // (stopped there, not here), and what asked hears once it is over: Find's downloads are cleared
+  // only after they are in.
+  const busy = useRef(false);
+  const hidden = useRef(false);
+  const over = (back: boolean) => {
     if (ran.current) req?.done?.(back);
     req?.closed?.();
+  };
+  const close = (back = true) => {
+    useStore.setState({ importOpen: null });
+    if (busy.current) hidden.current = true;
+    else over(back);
+  };
+  /** The dialog's work done: if it was closed meanwhile, what asked hears now. */
+  const settle = () => {
+    busy.current = false;
+    if (hidden.current) over(false);
+    return hidden.current;
   };
   // Picks from Find: their files are the sources; a work of several pages chosen as an album is one of its own, every other page a single picture.
   const works = req?.works;
@@ -109,6 +124,7 @@ export function ImportDialog() {
   const look = async () => {
     if (!root || !library) return;
     setStep({ at: "looking" });
+    busy.current = true;
     try {
       const incoming = await api.importScan(root, sources, library.trashDir);
       if (!incoming.length) {
@@ -132,13 +148,17 @@ export function ImportDialog() {
             const v = madeFrom.versionOf.get(d.of);
             return v ? { ...d, of: `${root}/${v.of}`, where: "version" as const, note: v.note } : d;
           });
+          // A work coming in as an album: not split up over a page or two the library has (a blank one).
+          dupes = albumsWhole(dupes, several.map((w) => ({ files: w.files, dir: `${root}/${severalIn}/${folderName(w.folder) || "Untitled"}` })));
         }
       }
+      // Closed while it looked: nothing to review it in, so nothing comes in.
+      if (settle()) return void useStore.getState().toast("Nothing imported: it was closed before what comes in was shown", "warn");
       setKeep(new Set());
       setStep({ at: "review", incoming, dupes });
     } catch (e) {
       if (String(e) !== "stopped") useStore.getState().toast(`Could not look through it: ${String(e)}`, "error");
-      setStep({ at: "choose" });
+      if (!settle()) setStep({ at: "choose" });
     }
   };
 
@@ -146,6 +166,7 @@ export function ImportDialog() {
     const s = useStore.getState();
     if (!root || !s.library) return;
     setStep({ at: "importing" });
+    busy.current = true;
     try {
       const skipped = new Set(dupes.filter((d) => !keep.has(d.path)).map((d) => d.path));
       const files = incoming.filter((f) => !skipped.has(f.path)).map((f) => f.path);
@@ -172,7 +193,10 @@ export function ImportDialog() {
       }
       plan = [...plan, ...own, ...pdfPlan];
       const placed = await api.importFiles(root, plan);
-      req?.placed?.(plan.map((p, i) => [p.src, placed[i]] as [string, string | null]).filter((m): m is [string, string] => !!m[1]));
+      req?.placed?.(
+        plan.map((p, i) => [p.src, placed[i]] as [string, string | null]).filter((m): m is [string, string] => !!m[1]),
+        plan.filter((_, i) => !placed[i]).map((p) => p.src),
+      );
       // Those moved from inside the library: their ratings, tags and the rest go with them.
       const inside = new Set(incoming.filter((f) => f.inside).map((f) => f.path));
       const moved = plan.map((p, i) => [p.src, placed[i]] as [string, string | null]).filter((m): m is [string, string] => !!m[1] && inside.has(m[0]));
@@ -189,10 +213,10 @@ export function ImportDialog() {
       const count = placed.filter(Boolean).length;
       s.toast(`Imported ${count} file${count === 1 ? "" : "s"}${skipped.size ? `, ${skipped.size} duplicate${skipped.size === 1 ? "" : "s"} left out` : ""}`, "ok");
       ran.current = true;
-      setStep({ at: "done", folders: [...new Set(plan.map((p) => p.dest))], count });
+      if (!settle()) setStep({ at: "done", folders: [...new Set(plan.map((p) => p.dest))], count });
     } catch (e) {
       s.toast(`Import stopped: ${String(e)}`, "error");
-      setStep({ at: "choose" });
+      if (!settle()) setStep({ at: "choose" });
     }
   };
 
@@ -369,7 +393,7 @@ export function ImportDialog() {
           />
         )}
 
-        {step.at === "importing" && <div className="dim">Importing… (in Activity, where it can be paused or stopped)</div>}
+        {step.at === "importing" && <div className="dim">Importing… It carries on in Activity if you close this, and can be paused or stopped there.</div>}
 
         {step.at === "done" && (
           <div className="import-done">

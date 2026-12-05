@@ -32,3 +32,23 @@ describe("Find opened at an artist's works on another platform", () => {
     expect(list.mock.calls.every(([, a]) => a.section === "artist")).toBe(true);
   });
 });
+
+describe("Back from an artist's works", () => {
+  it("goes back where they were opened from: the basket, a search", async () => {
+    const { BASKET } = await import("../findStore");
+    vi.spyOn(finder, "list").mockImplementation(async () => ({ items: [], artists: [], artist: null, next: null, title: null, total: null }));
+    const s = () => useFind.getState();
+    s().open({ section: BASKET });
+    s().open({ section: "artist", author: { id: "7", name: "Kaze" } });
+    // Another of their tags, or another artist from there: still back to the basket.
+    s().open({ tag: "x" });
+    s().open({ section: "artist", author: { id: "8", name: "Mori" } });
+    expect(s().cameFrom?.section).toBe(BASKET);
+    s().open(s().cameFrom!);
+    expect(s().view.section).toBe(BASKET);
+    expect(s().cameFrom).toBeNull();
+    s().open({ section: "rec", query: "cats" });
+    s().open({ section: "artist", author: { id: "7", name: "Kaze" } });
+    expect(s().cameFrom).toMatchObject({ section: "rec", query: "cats" });
+  });
+});

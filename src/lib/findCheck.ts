@@ -51,14 +51,24 @@ export function likeness(a: ImageSig, b: ImageSig): number {
   return near >= 3 ? LIKE_MATCH + 0.1 : near === 2 && whole <= 20 ? LIKE_MATCH : 0;
 }
 
+/** A picture with nothing in it (a blank page): no brightness steps across it at all, or next to none. */
+export function featureless(h: ImageHashResult): boolean {
+  let bits = 0;
+  for (const c of h.dhash) bits += [0, 1, 1, 2, 1, 2, 2, 3, 1, 2, 2, 3, 2, 3, 3, 4][parseInt(c, 16)] ?? 0;
+  return bits <= 2;
+}
+
 export function findInLibrary(work: { platform: string; id: string }, hashes: ImageHashResult[], items: MediaItem[], sources: Record<string, ItemSource>, cache: SigCache): HaveResult {
   const found = new Map<string, HaveMatch>();
   const byKey = new Map(items.map((i) => [i.key, i]));
   const add = (item: MediaItem | undefined, why: HaveMatch["why"], score?: number) => item && !found.has(item.key) && found.set(item.key, { item, why, ...(score != null ? { score } : {}) });
   for (const [k, s] of Object.entries(sources)) if (hasWork(s, work)) add(byKey.get(k), "imported");
-  const sigs = hashes.map(sigOf);
+  // A blank page is like every other blank page: no sign of the work.
+  const sigs = hashes.filter((h) => !featureless(h)).map(sigOf);
   let pictures = 0;
   let fingerprinted = 0;
+  const alike: { item: MediaItem; best: number }[] = [];
+  const pagesMet = new Set<number>();
   for (const it of items) {
     if (it.kind === "video") continue;
     pictures++;
@@ -66,9 +76,16 @@ export function findInLibrary(work: { platform: string; id: string }, hashes: Im
     if (!cacheValid(c, it) || !c.image) continue;
     fingerprinted++;
     const mine = sigOf(c.image);
-    const best = Math.max(0, ...sigs.map((s) => likeness(s, mine)));
-    if (best >= LIKE_MATCH) add(it, "picture", best);
+    let best = 0;
+    sigs.forEach((s, i) => {
+      const l = likeness(s, mine);
+      if (l >= LIKE_MATCH) pagesMet.add(i);
+      best = Math.max(best, l);
+    });
+    if (best >= LIKE_MATCH) alike.push({ item: it, best });
   }
+  // A work of several pages: had only when two of its pages are (one page alike may be by chance).
+  if (pagesMet.size >= Math.min(2, sigs.length)) for (const a of alike) add(a.item, "picture", a.best);
   // A platform's id in a file's name, standing alone (12345678_1.png, art_12345678_2026…): long
   // enough not to be a picture number.
   if (/^\d{6,}$/.test(work.id)) {

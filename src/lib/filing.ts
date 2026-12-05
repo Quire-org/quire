@@ -213,6 +213,27 @@ export interface Duplicate {
   note?: string;
 }
 
+/**
+ * An album comes in whole. Its pages are copies of each other when they are alike (two blank pages),
+ * never left out for it; and left out as copies of the library's only when much of the album is had
+ * already (two pages at least, and half of it), not because one page (a blank one) is. Pages already
+ * in the folder it goes to (an import of it stopped part way) are left out always: it is filled in.
+ */
+export function albumsWhole(dupes: Duplicate[], albums: { files: string[]; dir: string }[]): Duplicate[] {
+  const albumOf = new Map<string, number>();
+  albums.forEach((a, i) => a.files.forEach((f) => albumOf.set(f, i)));
+  const inOwn = (d: Duplicate) => d.where === "library" && d.of.slice(0, d.of.lastIndexOf("/")) === albums[albumOf.get(d.path)!].dir;
+  const others = dupes.filter((d) => !albumOf.has(d.path) || albumOf.get(d.of) !== albumOf.get(d.path));
+  const had = new Map<number, number>();
+  for (const d of others) if (albumOf.has(d.path)) had.set(albumOf.get(d.path)!, (had.get(albumOf.get(d.path)!) ?? 0) + 1);
+  return others.filter((d) => {
+    const a = albumOf.get(d.path);
+    if (a == null) return true;
+    const n = had.get(a)!;
+    return inOwn(d) || (n >= 2 && n * 2 >= albums[a].files.length);
+  });
+}
+
 /** Where the pictures versions were made from stand among the library's files: by fingerprint only, after every real file. */
 const MADE_FROM = "\uffffmade-from:";
 

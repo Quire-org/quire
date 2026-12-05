@@ -2,7 +2,7 @@ import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { ConnectGate } from "../components/ConnectGate";
 import { useMayGoOnline } from "../lib/online";
 import { openUrl } from "@tauri-apps/plugin-opener";
-import { ArrowLeft, ArrowSquareOut, Basket, Check, CornersOut, DownloadSimple, FilmStrip, Heart, LinkSimple, MagnifyingGlass, PaintBrush, Plus, PuzzlePiece, SignOut, Sparkle, Stack, Star, UserCircle, X } from "@phosphor-icons/react";
+import { ArrowLeft, ArrowSquareOut, Basket, BookOpen, Check, CornersOut, DownloadSimple, FilmStrip, Heart, LinkSimple, MagnifyingGlass, PaintBrush, Plus, PuzzlePiece, SignOut, Sparkle, SquaresFour, Stack, Star, UserCircle, X } from "@phosphor-icons/react";
 import { useJobs } from "../lib/jobs";
 import { useShallow } from "zustand/react/shallow";
 import { TopNav } from "../components/TopNav";
@@ -693,6 +693,7 @@ function Results({ shown, focus, setFocus, keyed, setKeyed, onOpen, onContext, s
   }, [focus, rows, shown.length, setFocus, setKeyed, kind]);
 
   const onlyNew = useFind((s) => s.onlyNew);
+  const cameFrom = useFind((s) => s.cameFrom);
   const heading = basket ? "Basket" : f.view.section === "artist" ? (f.artist?.name ?? f.title ?? f.view.author?.name ?? "Artist") : (finder.sections.find((s) => s.id === f.view.section)?.label ?? "");
   const count = kind === "artists" ? f.artists.length : shown.length;
 
@@ -701,7 +702,7 @@ function Results({ shown, focus, setFocus, keyed, setKeyed, onOpen, onContext, s
       <SearchBar searchRef={searchRef} />
       <div className="browse-head find-head">
         {f.view.section === "artist" && (
-          <button className="btn sm ghost" onClick={() => f.open({ section: finder.sections[0].id })} title="Back to the sections">
+          <button className="btn sm ghost" onClick={() => f.open(cameFrom ?? { section: finder.sections[0].id })} title={cameFrom?.section === BASKET ? "Back to the basket" : "Back"}>
             <ArrowLeft />
           </button>
         )}
@@ -1175,7 +1176,12 @@ function Preview({ item: listed, index, count, depth, onClose, onBack, onMove, o
   useEffect(() => {
     let live = true;
     askFinder.work(f.pluginId!, item.id).then(
-      (view) => live && setWork({ view, error: null }),
+      (view) => {
+        if (!live) return;
+        setWork({ view, error: null });
+        // In the basket: kept there as its page knows it (its pages counted, its tags).
+        useFind.getState().knowWork(view.item);
+      },
       (e) => live && setWork({ view: null, error: String(e).replace(/^Error: /, "") }),
     );
     return () => {
@@ -1410,11 +1416,20 @@ const readsRtl = (pluginId: string | null) => {
   }
 };
 
+/** Whether a platform's albums open on all their pages at once, as last chosen (else a page at a time). */
+const readsGrid = (pluginId: string | null) => {
+  try {
+    return localStorage.getItem(`quire.find.grid.${pluginId}`) === "1";
+  } catch {
+    return false;
+  }
+};
+
 /**
  * A work read as an album: a page at a time, turned as the theme's sticker book turns its pages
  * (when page turns are on), the way it reads (right to left unless said otherwise: ← and → go its
  * way, a click on a side too); its pages small below, each kept or left out; after the last, what
- * is related to it.
+ * is related to it. Or all its pages at once, to scroll through and pick from (G).
  */
 function AlbumPages({ pages, picked, onToggle, error, children }: { pages: FindWorkView["pages"]; picked: (i: number) => boolean; onToggle: (i: number) => void; error: string | null; children: React.ReactNode }) {
   const pluginId = useFind((s) => s.pluginId);
@@ -1422,6 +1437,21 @@ function AlbumPages({ pages, picked, onToggle, error, children }: { pages: FindW
   const turns = useStore((s) => s.pageTurns);
   const [at, setAt] = useState(0);
   const [rtl, setRtlNow] = useState(() => readsRtl(pluginId));
+  const [grid, setGridNow] = useState(() => readsGrid(pluginId));
+  const gridRef = useRef<HTMLDivElement>(null);
+  const setGrid = (v: boolean) => {
+    setGridNow(v);
+    try {
+      localStorage.setItem(`quire.find.grid.${pluginId}`, v ? "1" : "0");
+    } catch {
+      /* no storage */
+    }
+  };
+  // All its pages: opened where the reading was.
+  useEffect(() => {
+    if (grid) gridRef.current?.querySelector(`[data-page="${at}"]`)?.scrollIntoView({ block: "center" });
+  }, [grid]);
+  const pickedCount = pages.reduce((n, _, i) => n + (picked(i) ? 1 : 0), 0);
   const [turn, setTurn] = useState<{ id: number; src: string; forward: boolean; ms: number } | null>(null);
   const lastTurn = useRef(0);
   const endRef = useRef<HTMLDivElement>(null);
@@ -1454,6 +1484,8 @@ function AlbumPages({ pages, picked, onToggle, error, children }: { pages: FindW
     const onKey = (e: KeyboardEvent) => {
       if (e.metaKey || e.ctrlKey || e.altKey || e.shiftKey || isTypingTarget(e.target)) return;
       const k = e.key;
+      if (k.toLowerCase() === "g") return void (e.preventDefault(), setGrid(!grid));
+      if (grid) return;
       const forward = rtl ? "ArrowLeft" : "ArrowRight";
       const back = rtl ? "ArrowRight" : "ArrowLeft";
       if (k === forward) go(at + 1);
@@ -1479,6 +1511,13 @@ function AlbumPages({ pages, picked, onToggle, error, children }: { pages: FindW
   const setPageOnly = useFind((s) => s.setPageOnly);
   return (
     <div className={`find-reader ${rtl ? "rtl" : ""}`}>
+      {grid ? (
+        <div className="find-page-grid" ref={gridRef}>
+          {pages.map((p, i) => (
+            <StripPage key={i} thumb={p.thumb ?? p.preview} index={i} on={i === at} picked={picked(i)} onOpen={() => (setAt(i), setGrid(false))} onToggle={() => onToggle(i)} root={gridRef} margin="600px 0px" />
+          ))}
+        </div>
+      ) : (
       <div
         className="find-reader-stage"
         onClick={(e) => {
@@ -1517,43 +1556,53 @@ function AlbumPages({ pages, picked, onToggle, error, children }: { pages: FindW
         )}
         {turn && <Leaf key={turn.id} src={turn.src} motion={bookOf(theme).motion} away={away} ms={turn.ms} fit="fit" onDone={() => setTurn(null)} />}
       </div>
+      )}
       {error && <div className="find-note find-error">{error}</div>}
       <div className="find-reader-bar">
-        <button className="btn sm ghost" onClick={() => setRtl(!rtl)} title="Which way its pages read">
-          {rtl ? "Right to left" : "Left to right"}
+        {!grid && (
+          <button className="btn sm ghost" onClick={() => setRtl(!rtl)} title="Which way its pages read">
+            {rtl ? "Right to left" : "Left to right"}
+          </button>
+        )}
+        <button className="btn sm ghost" onClick={() => setGrid(!grid)} title={grid ? "A page at a time (G)" : "All its pages, to scroll through and pick from (G)"}>
+          {grid ? <BookOpen /> : <SquaresFour />} {grid ? "Read" : "All pages"}
         </button>
-        <span className="mono small">{end ? "End" : `${at + 1} / ${pages.length}`}</span>
-        {IS_MOBILE ? (
+        <span className="mono small">{grid ? `${pages.length} pages${pickedCount ? `, ${pickedCount} picked` : ""}` : end ? "End" : `${at + 1} / ${pages.length}`}</span>
+        {grid ? (
+          <span className="faint small find-grid-hint">{IS_MOBILE ? "Tap" : "Click"} a number to pick that page, a page to read from it</span>
+        ) : IS_MOBILE ? (
           <button className="btn sm ghost find-page-only" onClick={() => (setPageOnly(true), useStore.getState().toast("Tap the middle of the page for everything again"))}>
             <CornersOut /> Only the page
           </button>
         ) : (
-          <span className="faint small">{rtl ? "← next · → back" : "→ next · ← back"} · P picks this page · ⇧ another work · H only the page</span>
+          <span className="faint small">{rtl ? "← next · → back" : "→ next · ← back"} · P picks this page · ⇧ another work · G all pages · H only the page</span>
         )}
       </div>
-      <div className="find-strip" ref={strip}>
-        {pages.map((p, i) => (
-          <StripPage key={i} thumb={p.thumb ?? p.preview} index={i} on={i === at} picked={picked(i)} onOpen={() => go(i)} onToggle={() => onToggle(i)} root={strip} />
-        ))}
-      </div>
+      {!grid && (
+        <div className="find-strip" ref={strip}>
+          {pages.map((p, i) => (
+            <StripPage key={i} thumb={p.thumb ?? p.preview} index={i} on={i === at} picked={picked(i)} onOpen={() => go(i)} onToggle={() => onToggle(i)} root={strip} />
+          ))}
+        </div>
+      )}
     </div>
   );
 }
 
-/** A page small in the reader's strip, loaded once in view: click to turn to it, its tick to pick it (to come in on its own, as a single picture). */
-function StripPage({ thumb, index, on, picked, onOpen, onToggle, root }: { thumb: string | null; index: number; on: boolean; picked: boolean; onOpen: () => void; onToggle: () => void; root: React.RefObject<HTMLDivElement | null> }) {
+/** A page small in the reader's strip (or all its pages), loaded once near view: click to turn to it, its tick to pick it (to come in on its own, as a single picture). */
+function StripPage({ thumb, index, on, picked, onOpen, onToggle, root, margin = "0px 400px" }: { thumb: string | null; index: number; on: boolean; picked: boolean; onOpen: () => void; onToggle: () => void; root: React.RefObject<HTMLDivElement | null>; margin?: string }) {
   const pluginId = useFind((s) => s.pluginId);
   const box = useRef<HTMLDivElement>(null);
   const [seen, setSeen] = useState(false);
   useEffect(() => {
     if (seen || !box.current || typeof IntersectionObserver === "undefined") return void (typeof IntersectionObserver === "undefined" && setSeen(true));
-    const io = new IntersectionObserver((e) => e.some((x) => x.isIntersecting) && setSeen(true), { root: root.current, rootMargin: "0px 400px" });
+    const io = new IntersectionObserver((e) => e.some((x) => x.isIntersecting) && setSeen(true), { root: root.current, rootMargin: margin });
     io.observe(box.current);
     return () => io.disconnect();
-  }, [seen, root]);
+  }, [seen, root, margin]);
   const img = useFindImage(pluginId, thumb, seen);
   return (
-    <div ref={box} className={`find-strip-page ${on ? "on" : ""} ${picked ? "picked" : ""}`}>
+    <div ref={box} data-page={index} className={`find-strip-page ${on ? "on" : ""} ${picked ? "picked" : ""}`}>
       <button className="find-strip-pic" onClick={onOpen} title={`Page ${index + 1}`}>
         {img.src ? <img src={img.src} alt="" draggable={false} /> : <span className="find-ph" />}
       </button>
@@ -1789,9 +1838,17 @@ function PickBar({ shown }: { shown: FindItem[] }) {
   const f = useFind(useShallow((s) => ({ picks: s.picks, pulling: s.pulling, clearPicks: s.clearPicks, pull: s.pull, baskets: s.baskets, pluginId: s.pluginId, inBasket: s.view.section === BASKET })));
   const basket = (f.baskets[f.pluginId!] ?? []) as BasketItem[];
   const finder = useFinders((s) => s.finders[f.pluginId!]);
-  const onlyOf = (id: string) => basket.find((b) => b.id === id)?.only;
-  const files = f.picks.reduce((n, p) => n + (p.kind === "animation" ? 1 : (onlyOf(p.id)?.length ?? p.pages)), 0);
-  const albums = f.picks.filter((p) => (basket.find((b) => b.id === p.id)?.album ?? finder.albums) && (onlyOf(p.id)?.length ?? p.pages) > 1).length;
+  // What comes in: a work as an album (on an album platform, a gallery with no pages picked: whole,
+  // however many pages a list said, as a site's list says none), or its pages each a single picture.
+  let albums = 0;
+  let files = 0;
+  for (const p of f.picks) {
+    const entry = basket.find((b) => b.id === p.id);
+    const n = p.kind === "animation" ? 1 : (entry?.only?.length ?? Math.max(p.pages, entry?.pages ?? 0));
+    const whole = finder.albums && !entry?.only && p.kind !== "animation";
+    if (whole || ((entry?.album ?? finder.albums) && n > 1)) albums++;
+    else files += n;
+  }
   const all = f.inBasket && shown.length > 0 && shown.every((it) => f.picks.some((p) => p.id === it.id));
   return (
     <div className="find-pickbar panel">
@@ -1799,10 +1856,7 @@ function PickBar({ shown }: { shown: FindItem[] }) {
         <b>
           {f.picks.length} of {basket.length} chosen
         </b>
-        <span className="dim small">
-          {files} file{files === 1 ? "" : "s"}
-          {albums ? `, ${albums} as album${albums === 1 ? "" : "s"}` : ""}
-        </span>
+        <span className="dim small">{[albums ? `${albums} whole, as album${albums === 1 ? "" : "s"}` : "", files ? `${files} single picture${files === 1 ? "" : "s"}` : ""].filter(Boolean).join(", ")}</span>
       </span>
       <span className="grow" />
       {f.inBasket && !all && (

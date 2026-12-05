@@ -54,7 +54,7 @@ vi.mock("../lib/api", () => ({
 vi.mock("@tauri-apps/api/core", () => ({ convertFileSrc: (p: string) => p, invoke: vi.fn() }));
 vi.mock("@tauri-apps/plugin-dialog", () => ({ open: vi.fn(async () => null) }));
 
-const { PART, dayOf, exactCopies, filedFolder, folderName, partOf, planParts, sizeCandidates } = await import("../lib/filing");
+const { PART, albumsWhole, dayOf, exactCopies, filedFolder, folderName, partOf, planParts, sizeCandidates } = await import("../lib/filing");
 const { useStore } = await import("../store");
 const { ImportDialog } = await import("../components/ImportDialog");
 const { OrganiseDialog } = await import("../components/OrganiseDialog");
@@ -124,6 +124,19 @@ describe("filing", () => {
       { path: "/card/a.jpg", of: "/vol/beach.jpg", where: "library" },
       { path: "/card/x/b.jpg", of: "/card/b.jpg", where: "import" },
     ]);
+    // An album comes in whole: not over a blank page the library has, nor one like another of its own.
+    const album = ["/dl/g/01.jpg", "/dl/g/02.jpg", "/dl/g/03.jpg", "/dl/g/04.jpg"];
+    const blankHad = { path: "/dl/g/02.jpg", of: "/vol/blank.png", where: "library" as const };
+    const blankTwice = { path: "/dl/g/04.jpg", of: "/dl/g/02.jpg", where: "import" as const };
+    const single = { path: "/dl/x.jpg", of: "/vol/x.jpg", where: "library" as const };
+    const g = { files: album, dir: "/vol/Albums/g" };
+    expect(albumsWhole([blankHad, blankTwice, single], [g])).toEqual([single]);
+    // Half of it in the library already: those pages are copies.
+    const had = [blankHad, { path: "/dl/g/03.jpg", of: "/vol/g/03.jpg", where: "library" as const }];
+    expect(albumsWhole(had, [g])).toEqual(had);
+    // Imported part way before: the pages already in its folder are left out, the rest fill it in.
+    const begun = { path: "/dl/g/01.jpg", of: "/vol/Albums/g/01.jpg", where: "library" as const };
+    expect(albumsWhole([begun], [g])).toEqual([begun]);
     // Moving within the library: a file isn't a copy of itself.
     expect(exactCopies([{ path: "/vol/beach.jpg", size: 100, inside: true }], new Map([["/vol/beach.jpg", "F1"]]), lib)).toEqual([]);
   });
@@ -165,6 +178,40 @@ describe("importing", () => {
       { src: "/card/DCIM/IMG_0003.JPG", dest: "Private/Lisbon/2026/2026-10-28" },
     ]);
     expect(document.querySelector(".import-done")?.textContent).toContain("2 files in Private/Lisbon/2026/2026-10-28");
+    root.unmount();
+    vi.useRealTimers();
+  });
+
+  it("closed while importing, it carries on: what asked hears only once it is over", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date(2026, 9, 28, 12));
+    const { api } = await import("../lib/api");
+    let finish = () => {};
+    vi.mocked(api.importFiles).mockImplementationOnce(async (_r, items) => {
+      await new Promise<void>((r) => (finish = r));
+      be.imported = items;
+      return items.map((it) => `/vol/${it.dest}/${it.src.split("/").pop()}`);
+    });
+    const closed = vi.fn();
+    const placed = vi.fn();
+    useStore.setState({ root: "/vol", library: library([{ id: "p", name: "Private", path: "Private", hotkey: "1", bucket: true }]), allItems: [beach], allLoaded: true, allStale: false, importOpen: { sources: ["/card/DCIM"], closed, placed } } as never);
+    const { root } = mount();
+    await act(async () => root.render(createElement(ImportDialog)));
+    await act(async () => settle());
+    await act(async () => button("Next").click());
+    await act(async () => settle());
+    await act(async () => button("Import 2 files").click());
+    await act(async () => settle());
+    // Closed mid-way: gone from the screen, the import still going, nothing cleared yet.
+    await act(async () => window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" })));
+    await act(async () => settle());
+    expect(useStore.getState().importOpen).toBeNull();
+    expect(closed).not.toHaveBeenCalled();
+    await act(async () => finish());
+    await act(async () => settle());
+    expect(be.imported).toHaveLength(2);
+    expect(placed).toHaveBeenCalledOnce();
+    expect(closed).toHaveBeenCalledOnce();
     root.unmount();
     vi.useRealTimers();
   });
