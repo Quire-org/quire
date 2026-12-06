@@ -4,6 +4,7 @@ import React from "react";
 import ReactDOM from "react-dom/client";
 import "./look";
 import App from "./App";
+import { showMoon } from "./themes/moon";
 import { applyLook, loadModeId, loadThemeId } from "./themes";
 
 async function bootstrap() {
@@ -13,6 +14,7 @@ async function bootstrap() {
     await import("./dev/mock");
   }
   applyLook(loadThemeId(), loadModeId());
+  showMoon();
 
   // The app is keyboard driven; the browser context menu only gets in the way.
   document.addEventListener("contextmenu", (e) => e.preventDefault());

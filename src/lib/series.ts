@@ -32,6 +32,20 @@ export function joined(series: readonly Series[], keys: readonly string[]): Seri
   return one.length > 1 ? [...rest, one] : rest;
 }
 
+/** The series holding `keys`' pictures put in that order (`keys` is the whole of it, reordered). */
+export function ordered(series: readonly Series[], keys: readonly string[]): Series[] {
+  const same = (s: Series) => s.length === keys.length && s.every((k) => keys.includes(k));
+  return series.map((s) => (same(s) ? [...keys] : s));
+}
+
+/** `keys` with the one at `from` moved to `to`. */
+export function moveIn<T>(keys: readonly T[], from: number, to: number): T[] {
+  const out = [...keys];
+  const [k] = out.splice(from, 1);
+  out.splice(Math.max(0, Math.min(out.length, to)), 0, k);
+  return out;
+}
+
 /** The series without `keys`; one left with a single picture is none. */
 export function without(series: readonly Series[], keys: readonly string[]): Series[] {
   const gone = new Set(keys);

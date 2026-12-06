@@ -15,7 +15,9 @@ import { useVersionInfo } from "../versionsStore";
 import { showWork } from "../findStore";
 import { useFinders } from "../plugins/find";
 import { seriesCount, seriesIndex } from "../lib/series";
-import { formatBytes, formatDate } from "../lib/format";
+import { formatBytes, formatDate, formatTime } from "../lib/format";
+import { statsOn, useAlbumStats, useItemStats } from "../lib/stats";
+import { LABEL } from "./TopNav";
 import type { Album, FaceView, ItemSource, MediaInfo, MediaItem, VersionLink } from "../lib/types";
 
 /**
@@ -129,6 +131,64 @@ function Rows({ rows }: { rows: [string, ReactNode][] }) {
         </div>
       ))}
     </dl>
+  );
+}
+
+const times = (n: number) => (n === 1 ? "once" : n === 2 ? "twice" : `${n.toLocaleString("en-GB")} times`);
+/** So long, in words a glance takes in: "42 s", "3 min 20 s", "2 h 05 min". */
+const lasted = (ms: number) => {
+  const s = Math.round(ms / 1000);
+  if (s < 60) return `${s} s`;
+  if (s < 3600) return `${Math.floor(s / 60)} min ${String(s % 60).padStart(2, "0")} s`;
+  return `${Math.floor(s / 3600)} h ${String(Math.floor((s % 3600) / 60)).padStart(2, "0")} min`;
+};
+const none = (what: string) => <div className="small faint">{statsOn() ? `Nothing logged of ${what} yet.` : "The viewing statistics are off (Settings)."}</div>;
+
+/** What the viewing statistics say of a picture or video (lib/stats). */
+function Viewing({ itemKey }: { itemKey: string }) {
+  const s = useItemStats(itemKey);
+  if (s === undefined) return null;
+  const v = s?.video;
+  const from = Object.entries(s?.from ?? {}).sort((a, b) => b[1] - a[1]);
+  return (
+    <Section label="Viewing">
+      {s ? (
+        <Rows
+          rows={[
+            ["Seen in Browse", s.seen ? `${times(s.seen)}, last ${formatDate(s.lastSeen ?? 0)}` : null],
+            ["Opened", s.opens ? `${times(s.opens)}, last ${formatDate(s.lastOpen ?? 0)}` : s.seen ? "never" : null],
+            ["From", from.length ? from.map(([f, n]) => `${f === "sort" ? "Sort" : (LABEL[f] ?? f)} ${n}`).join(" · ") : null],
+            ["On show", s.ms ? `${lasted(s.ms)} in all` : null],
+            ["Stopped at", v ? `${formatTime(v.at)} of ${formatTime(v.of)}${v.furthest > v.at ? `, furthest ${formatTime(v.furthest)}` : ""}` : null],
+            ["Played", v ? `${lasted(v.played * 1000)} in all${v.ends ? `, to its end ${times(v.ends)}` : ""}${v.seeks ? `, skipped about ${times(v.seeks)}` : ""}` : null],
+          ]}
+        />
+      ) : (
+        none("it")
+      )}
+    </Section>
+  );
+}
+
+/** What the viewing statistics say of an album: how often it was read in, and how far. */
+function Reading({ albumKey }: { albumKey: string }) {
+  const s = useAlbumStats(albumKey);
+  if (s === undefined) return null;
+  return (
+    <Section label="Reading">
+      {s ? (
+        <Rows
+          rows={[
+            ["Read", `${times(s.reads)}, last ${formatDate(s.lastRead)}`],
+            ["Furthest", `page ${s.furthest} of ${s.pages}${s.furthest >= s.pages ? " (to the end)" : ` (${Math.round((s.furthest / Math.max(1, s.pages)) * 100)}%)`}`],
+            ["Left on", `page ${s.at}`],
+            ["Time", `${lasted(s.ms)} in all`],
+          ]}
+        />
+      ) : (
+        none("it being read")
+      )}
+    </Section>
   );
 }
 
@@ -358,6 +418,7 @@ function ItemInfo({ item, onClose }: { item: MediaItem; onClose: () => void }) {
         <Section label="Tags">
           <TagChips tags={itemTags} />
         </Section>
+        <Viewing itemKey={item.key} />
         <Section label="File">
           <Rows
             rows={[
@@ -644,6 +705,7 @@ function AlbumInfo({ album, onClose }: { album: Album; onClose: () => void }) {
             ]}
           />
         </Section>
+        <Reading albumKey={album.key} />
         <Suggestions keyOf={key} autoKey={null} have={albumTags} />
       </div>
     </>

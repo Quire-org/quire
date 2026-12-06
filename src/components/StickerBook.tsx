@@ -105,6 +105,7 @@ export const BOOKS: BookKind[] = [
   { id: "sunset", motion: "leaf", title: "Travel journal", count: (n) => plural(n, "souvenir", "souvenirs"), askew: true },
   { id: "manga", motion: "leaf", rtl: true, title: "Stickers vol. 1", count: (n) => plural(n, "panel", "panels"), askew: false },
   { id: "gallery", motion: "leaf", title: "The collection", count: (n) => plural(n, "work", "works"), askew: false },
+  { id: "paper", motion: "leaf", title: "Zine no. 1", count: (n) => `${plural(n, "clipping", "clippings")} pasted in`, askew: true },
 ];
 
 /** The book of a theme (the scrapbook one for a theme without its own). */

@@ -53,7 +53,7 @@ const { default: App } = await import("../App");
 
 afterAll(() => vi.dynamicImportSettled());
 
-const block = (id: string, x: number, y: number, w: number, h: number, type: import("../home/board").BlockType = "random") => ({ id, type, x, y, w, h });
+const block = (id: string, x: number, y: number, w: number, h: number, type: import("../home/board").BlockType = "source") => ({ id, type, x, y, w, h });
 
 describe("the Home's board", () => {
   it("makes room for a block moved onto others, and closes up behind one taken off", () => {
@@ -79,14 +79,14 @@ describe("the Home's board", () => {
     const into = board.add(blocks, "import");
     expect(into.blocks.find((b) => b.id === into.id)).toMatchObject({ x: 6, y: 0, w: 3, h: 2 });
     const full = [block("a", 0, 0, 12, 4)];
-    const foot = board.add(full, "random");
+    const foot = board.add(full, "source");
     expect(foot.blocks.find((b) => b.id === foot.id)).toMatchObject({ x: 0, y: 4 });
     const dropped = board.add(blocks, "who", { x: 0, y: 0 });
     expect(dropped.blocks.find((b) => b.id === dropped.id)).toMatchObject({ x: 0, y: 0 });
     expect(dropped.blocks.find((b) => b.id === "a")!.y).toBeGreaterThanOrEqual(3);
   });
 
-  it("comes in presets whose blocks never overlap, Everything having every kind once", () => {
+  it("comes in presets whose blocks never overlap, Everything having every kind", () => {
     for (const p of board.PRESETS) {
       const blocks = board.presetBlocks(p.id);
       for (const a of blocks) for (const b of blocks) if (a !== b) expect(a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h, `${p.id}: ${a.type} and ${b.type}`).toBe(false);
@@ -120,11 +120,37 @@ describe("the Home's board", () => {
     expect(moved.blocks[0]).toMatchObject({ pinned: "Hidden/a.jpg", filter: { folders: ["Hidden/x"], album: "Hidden/book" } });
   });
 
+  it("keeps its filters by what tags, people and artists are called now: renamed, joined, or gone", () => {
+    const doc = {
+      ...board.emptyDoc(),
+      blocks: [
+        { ...block("a", 0, 0, 4, 4), filter: { tags: ["motives/sea", "motives/hill"], tagsOut: ["motives/sea"], people: ["p1", "p2"], artists: ["a1"] } },
+        { ...block("b", 4, 0, 4, 4), type: "stat", chart: { of: "tags", as: "bars", tagType: "motives" }, numbers: [{ id: "n", measure: "pictures", filter: { tags: ["motives/sea"] } }] },
+      ],
+      stickers: [{ id: "s", random: { filter: { people: ["p1"] } }, aspect: 1, look: "original", outline: false, x: 0, y: 0, w: 0.1, rot: 0 }],
+    } as never;
+    // The folder "motives" renamed "subjects": every tag in it, and the chart's folder.
+    const renamed = board.followIds(doc, "tags", (id) => id.replace(/^motives\//, "subjects/"), (t) => (t === "motives" ? "subjects" : t));
+    expect(renamed.blocks[0].filter).toMatchObject({ tags: ["subjects/sea", "subjects/hill"], tagsOut: ["subjects/sea"], people: ["p1", "p2"] });
+    expect(renamed.blocks[1]).toMatchObject({ chart: { tagType: "subjects" }, numbers: [{ filter: { tags: ["subjects/sea"] } }] });
+    // A tag merged into another that is there already is there once; one deleted goes.
+    expect(board.followIds(doc, "tags", (id) => (id === "motives/hill" ? "motives/sea" : id)).blocks[0].filter!.tags).toEqual(["motives/sea"]);
+    expect(board.followIds(doc, "tags", (id) => (id === "motives/sea" ? null : id)).blocks[0].filter).toMatchObject({ tags: ["motives/hill"], tagsOut: [] });
+    // Two people joined, in a block's filter and a random sticker's; an artist removed.
+    const joined = board.followIds(doc, "people", (id) => (id === "p1" ? "p2" : id));
+    expect([joined.blocks[0].filter!.people, joined.stickers![0].random!.filter!.people]).toEqual([["p2"], ["p2"]]);
+    expect(board.followIds(doc, "artists", () => null).blocks[0].filter!.artists).toEqual([]);
+  });
+
   it("turns a block's one source (from before filters) into its filter, and forgets hide-when-empty", () => {
-    const old = { ...board.emptyDoc(), blocks: [{ ...block("a", 0, 0, 4, 4, "source"), source: { kind: "person", id: "pe1" } }, { ...block("b", 4, 0, 4, 4, "favourites"), minRating: 9, hideEmpty: true }, { ...block("c", 8, 0, 4, 4, "source"), source: { kind: "album", id: "Manga/v1" } }] } as never;
+    const old = { ...board.emptyDoc(), blocks: [{ ...block("a", 0, 0, 4, 4, "source"), source: { kind: "person", id: "pe1" } }, { ...block("b", 4, 0, 4, 4), type: "favourites", minRating: 9, hideEmpty: true }, { ...block("c", 8, 0, 4, 4, "source"), source: { kind: "album", id: "Manga/v1" } }] } as never;
     const blocks = board.upgrade(old).blocks;
     expect(blocks.map((b) => b.filter)).toEqual([{ people: ["pe1"] }, { minRating: 9 }, { album: "Manga/v1" }]);
     expect(blocks.some((b) => "hideEmpty" in b)).toBe(false);
+    // Favourites was a kind of its own: it is Pictures now, set up as it was (its own rating kept).
+    expect(blocks[1]).toMatchObject({ type: "source", title: "Favourites", order: "random", filter: { minRating: 9 } });
+    const kinds = board.upgrade({ ...board.emptyDoc(), blocks: ["newest", "random", "unseen", "favourites"].map((type, i) => ({ ...block(String(i), 0, i, 4, 1), type })) } as never).blocks;
+    expect(kinds.map((b) => [b.type, b.title, b.order, b.filter])).toEqual([["source", "Newest", undefined, undefined], ["source", "A random handful", "random", undefined], ["source", "Rediscover", "random", undefined], ["source", "Favourites", "random", { minRating: 8 }]]);
   });
 
   it("lays pictures out as a mosaic: rows filling the box edge to edge, each picture its own shape, trimmed a little at most", () => {
@@ -144,8 +170,8 @@ describe("the Home's board", () => {
     // Too small a box, or nothing to show: a grid does better.
     expect(board.justify(list, 50, 400)).toBeNull();
     expect(board.justify([], 600, 400)).toBeNull();
-    expect(board.canMosaic({ ...block("a", 0, 0, 4, 3), type: "random" })).toBe(true);
-    expect(board.canMosaic({ ...block("a", 0, 0, 3, 3), type: "random" })).toBe(false);
+    expect(board.canMosaic({ ...block("a", 0, 0, 4, 3), type: "source" })).toBe(true);
+    expect(board.canMosaic({ ...block("a", 0, 0, 3, 3), type: "source" })).toBe(false);
     expect(board.canMosaic({ ...block("a", 0, 0, 6, 6), type: "activity" })).toBe(false);
   });
 
@@ -173,7 +199,7 @@ describe("the Home's board", () => {
     // Each keeps its shape, up to the trim.
     for (const t of two) expect(Math.abs(t.w / t.h / list.find((p) => p.key === t.key)!.a - 1)).toBeLessThanOrEqual(0.15 + 1e-9);
     // The kinds with rows of pictures can be capped; the others have none.
-    expect(board.GALLERY_KINDS).toEqual(expect.arrayContaining(["random", "source", "sort", "basket"]));
+    expect(board.GALLERY_KINDS).toEqual(expect.arrayContaining(["source", "sort", "basket"]));
     expect(board.GALLERY_KINDS).not.toContain("activity");
   });
 
@@ -325,8 +351,13 @@ describe("the Home on screen", () => {
     const id = useHome.getState().addBlock("source")!;
     const { host, unmount } = await mount();
     const pics = () => Array.from(host.querySelectorAll(`[data-block="${id}"] .home-pic`)).map((b) => b.getAttribute("title"));
-    // No filter yet: it asks for one.
-    expect(host.querySelector(`[data-block="${id}"]`)?.textContent).toContain("Pick its pictures");
+    // No filter yet: its pictures are the library's, the newest first (as many as fit it).
+    expect(pics().length).toBeGreaterThan(0);
+    // A random handful has a button for others; the newest first has none.
+    const others = () => host.querySelector(`[data-block="${id}"] button[title="Others"]`);
+    expect(others()).toBeNull();
+    await act(async () => useHome.getState().updateBlock(id, { order: "random" }));
+    expect(others()).not.toBeNull();
     await act(async () => useHome.getState().updateBlock(id, { filter: { minRating: 9 } }));
     expect(pics()).toEqual(["sea.jpg"]);
     await act(async () => useHome.getState().updateBlock(id, { filter: { location: "t1" } }));

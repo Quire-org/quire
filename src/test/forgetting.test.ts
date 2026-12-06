@@ -8,7 +8,7 @@ vi.mock("../lib/api", () => ({
       tagsIndexLoad: async () => null,
       tagsIndexForget: async (_r: string, keys: string[]) => void be.forgotten.push(keys),
       artistsLoad: async () => ({ artists: { ar: { id: "ar", name: "Kaze" } }, items: { "Old/1.jpg": ["ar"], "album:Old": ["ar"], "Keep/2.jpg": ["ar"] }, notTheirs: ["ar|Old/3.jpg"] }),
-      homeLoad: async () => ({ version: 1, blocks: [{ id: "b", type: "random", x: 0, y: 0, w: 6, h: 4, filter: { album: "Old", folders: ["Old", "Keep"] }, pinned: "Old/1.jpg" }], folders: { mode: "all", list: ["Old"] }, opensOn: "home" }),
+      homeLoad: async () => ({ version: 1, blocks: [{ id: "b", type: "source", x: 0, y: 0, w: 6, h: 4, filter: { album: "Old", folders: ["Old", "Keep"] }, pinned: "Old/1.jpg" }], folders: { mode: "all", list: ["Old"] }, opensOn: "home" }),
       loadCache: async () => ({ version: 1, sigs: { "Old/1.jpg": {}, "Keep/2.jpg": {} }, ignored: [{ keys: ["Old/1.jpg", "Keep/2.jpg", "Keep/3.jpg"], fps: ["a", "b", "c"] }] }),
       viewsLoad: async (root: string) => be.views[root] ?? null,
       viewsSave: async (root: string, v: unknown) => void (be.views[root] = v),

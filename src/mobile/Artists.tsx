@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState, type MouseEvent } from "react";
 import { ArrowLeft, MagnifyingGlass, PencilSimple, Plus, Trash } from "@phosphor-icons/react";
-import { albumArtistKey, countsOf, useArtists, type LocalArtist } from "../artistsStore";
+import { albumArtistKey, countsOf, worksOf, useArtists, type LocalArtist } from "../artistsStore";
 import { ArtistIcon } from "../components/ArtistIcon";
 import { ask, askText } from "../components/Confirm";
 import { AlbumCard } from "../screens/Albums";
@@ -36,11 +36,12 @@ function Roster() {
   const [order, setOrder] = useState<Order>("pictures");
   const counts = useMemo(() => countsOf(doc), [doc]);
   const albumCounts = useMemo(() => countsOf(doc, true), [doc]);
+  const works = useMemo(() => worksOf(doc), [doc]);
   const list = useMemo(() => {
     const needle = q.trim().toLowerCase();
     const shown = Object.values(doc?.artists ?? {}).filter((x) => !needle || x.name.toLowerCase().includes(needle) || x.links.some((l) => l.account.toLowerCase().includes(needle)));
-    return shown.sort((x, y) => (order === "name" ? x.name.localeCompare(y.name) : order === "newest" ? y.added - x.added : (counts[y.id] ?? 0) - (counts[x.id] ?? 0) || x.name.localeCompare(y.name)));
-  }, [doc, q, order, counts]);
+    return shown.sort((x, y) => (order === "name" ? x.name.localeCompare(y.name) : order === "newest" ? y.added - x.added : (works[y.id] ?? 0) - (works[x.id] ?? 0) || x.name.localeCompare(y.name)));
+  }, [doc, q, order, works]);
   const add = async () => {
     const name = await askText({ title: "New artist", message: "Their name:", initial: "", confirm: "Add" });
     const id = name ? create(name) : null;
@@ -64,7 +65,7 @@ function Roster() {
       <div className="m-filters-row chips">
         {(["pictures", "name", "newest"] as Order[]).map((o) => (
           <button key={o} className={`btn sm ${order === o ? "active" : ""}`} onClick={() => setOrder(o)}>
-            {o}
+            {o === "pictures" ? "most works" : o}
           </button>
         ))}
         <span className="grow" />

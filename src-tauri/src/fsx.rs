@@ -30,6 +30,25 @@ pub fn records(bytes: &[u8]) -> Vec<&[u8]> {
     out
 }
 
+/// How much of a log is whole records: what follows (a write cut short) hides whatever is added after it.
+pub fn whole_records(bytes: &[u8]) -> usize {
+    records(bytes).iter().map(|r| 4 + r.len()).sum()
+}
+
+/// A log cut back to its whole records, where its last write was interrupted.
+pub fn mend_log(path: &Path) -> Result<(), String> {
+    let bytes = match fs::read(path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e.to_string()),
+    };
+    let whole = whole_records(&bytes);
+    if whole == bytes.len() {
+        return Ok(());
+    }
+    fs::OpenOptions::new().write(true).open(path).and_then(|f| f.set_len(whole as u64)).map_err(|e| e.to_string())
+}
+
 /// Write through a temp file and a rename. The temp name is unique per write, so two saves of the same
 /// file running at once (commands run in parallel) can't trip over each other's temp file.
 /// What a write refused beside a locked vault says (see `Ctx::not_beside_a_locked_vault`).
@@ -239,6 +258,72 @@ impl<'a> Ctx<'a> {
             }
         }
         items
+    }
+
+    /// A folder made: in a vault, kept there under a hidden empty file (`KEEP`), not made on the
+    /// drive, where its name would be there for anyone to read; else made on the drive.
+    pub fn make_dir(&mut self, dir: &Path) -> Result<(), String> {
+        let Some(rel) = self.rel(dir) else { return fs::create_dir_all(dir).map_err(|e| e.to_string()) };
+        let Some(v) = self.vault.as_deref_mut() else { return fs::create_dir_all(dir).map_err(|e| e.to_string()) };
+        let keep = format!("{rel}/{KEEP}");
+        if v.entry_by_rel(&keep).is_none() {
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0);
+            let sealed = v.keys().seal_stream(&mut std::io::empty(), now)?;
+            v.commit(sealed, &keep)?;
+        }
+        Ok(())
+    }
+
+    /// A folder deleted: what keeps it (and the folders in it) in the vault goes too.
+    pub fn forget_dir(&mut self, dir: &Path) -> Result<(), String> {
+        let Some(rel) = self.rel(dir) else { return Ok(()) };
+        let Some(v) = self.vault.as_deref_mut() else { return Ok(()) };
+        let prefix = format!("{rel}/");
+        let keeps: Vec<String> = v.entries_under(&prefix).filter(|e| e.rel.rsplit('/').next() == Some(KEEP)).map(|e| e.rel.clone()).collect();
+        for k in keeps {
+            v.remove(&k)?;
+        }
+        Ok(())
+    }
+
+    /// Folders on the drive with no file anywhere in them (made before folders were kept in the
+    /// vault): kept in the vault instead, and gone from the drive. How many.
+    pub fn keep_empty_dirs(&mut self) -> Result<usize, String> {
+        if self.vault.is_none() {
+            return Ok(0);
+        }
+        // One walk: every folder not hidden, and every folder with a file somewhere under it (hidden
+        // or not: a folder of the system's own stays).
+        let mut dirs: Vec<PathBuf> = Vec::new();
+        let mut holding: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
+        let hidden = |p: &Path| p.strip_prefix(&self.root).is_ok_and(|r| r.components().any(|c| c.as_os_str().to_string_lossy().starts_with('.')));
+        // Nothing at the top that is hidden (the vault itself, the library's own files).
+        let walk = walkdir::WalkDir::new(&self.root).min_depth(1).follow_links(false).into_iter().filter_entry(|e| e.depth() > 1 || !e.file_name().to_string_lossy().starts_with('.'));
+        for e in walk.filter_map(Result::ok) {
+            if e.file_type().is_dir() {
+                if !hidden(e.path()) {
+                    dirs.push(e.into_path());
+                }
+                continue;
+            }
+            let mut up = e.path().parent();
+            while let Some(d) = up.filter(|d| *d != self.root && holding.insert(d.to_path_buf())) {
+                up = d.parent();
+            }
+        }
+        let empty: Vec<PathBuf> = dirs.into_iter().filter(|d| !holding.contains(d)).collect();
+        // Only the deepest: a folder's own keeps those above it.
+        let leaves: Vec<&PathBuf> = empty.iter().filter(|d| !empty.iter().any(|o| o != *d && o.starts_with(d))).collect();
+        for d in &leaves {
+            self.make_dir(d)?;
+        }
+        // Deepest first, so each is empty when it goes.
+        let mut gone = empty.clone();
+        gone.sort_by_key(|d| std::cmp::Reverse(d.components().count()));
+        for d in &gone {
+            let _ = fs::remove_dir(d);
+        }
+        Ok(leaves.len())
     }
 
     /// Immediate subfolders of `dir` (disk and vault).
@@ -475,6 +560,16 @@ impl<'a> Ctx<'a> {
         }
     }
 
+    /// A metadata log whose last record was cut short (the write was interrupted) cut back to its
+    /// whole records: a record added after the stump would never be read.
+    pub fn mend_meta_log(&self, name: &str) -> Result<(), String> {
+        if let Some(v) = self.vault.as_deref() {
+            return v.mend_meta_log(name);
+        }
+        self.not_beside_a_locked_vault()?;
+        mend_log(&self.root.join(format!(".quire.{name}.log")))
+    }
+
     /// A metadata document gone, JSON, binary or log.
     pub fn remove_meta(&self, name: &str) -> Result<(), String> {
         if let Some(v) = self.vault.as_deref() {
@@ -527,6 +622,9 @@ impl<'a> Ctx<'a> {
 }
 
 /// A vault entry's path that is under a hidden folder, or is a hidden file.
+/// What keeps a folder in a vault: an empty hidden file in it (folders there exist through their files).
+pub const KEEP: &str = ".keep";
+
 fn hidden(rel: &str) -> bool {
     rel.split('/').any(|s| s.starts_with('.'))
 }
@@ -542,6 +640,37 @@ pub fn plaintext_files(root: &Path) -> Vec<FileRef> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_vaults_folders_are_kept_in_it_not_on_the_drive() {
+        let root = std::env::temp_dir().join(format!("ms-vaultdirs-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("Old bucket/2026")).unwrap();
+        // A folder with a file in it, even a hidden one deep down, is not an empty folder.
+        fs::create_dir_all(root.join("Kept/.cache/deep")).unwrap();
+        fs::write(root.join("Kept/.cache/deep/x"), b"x").unwrap();
+        let mut v = Vault::create(&root, "passphrase-123").unwrap();
+        let mut ctx = Ctx::new(&root, Some(&mut v));
+        // A new bucket: in the vault, shown, nothing of it (its name) on the drive.
+        ctx.make_dir(&root.join("Private trip")).unwrap();
+        assert!(!root.join("Private trip").exists());
+        assert!(ctx.subdirs(&root).contains(&root.join("Private trip")));
+        assert!(ctx.list_files(&root, &[]).is_empty());
+        // One an earlier version made on the drive: moved in.
+        assert_eq!(ctx.keep_empty_dirs().unwrap(), 1);
+        assert!(!root.join("Old bucket").exists());
+        assert!(root.join("Kept/.cache/deep/x").is_file());
+        assert!(ctx.subdirs(&root.join("Old bucket")).contains(&root.join("Old bucket/2026")));
+        // Deleted: gone from the vault too.
+        ctx.forget_dir(&root.join("Private trip")).unwrap();
+        assert!(!ctx.subdirs(&root).contains(&root.join("Private trip")));
+        let names: Vec<u8> = walk(&root).iter().flat_map(|p| p.to_string_lossy().into_owned().into_bytes()).collect();
+        assert!(!String::from_utf8_lossy(&names).contains("trip") && !String::from_utf8_lossy(&names).contains("bucket"));
+        // A second look finds nothing more to move.
+        assert_eq!(ctx.keep_empty_dirs().unwrap(), 0);
+        drop(ctx);
+        fs::remove_dir_all(&root).unwrap();
+    }
 
     #[test]
     fn binary_metadata_kept_hidden_or_encrypted_and_removed() {
@@ -581,6 +710,16 @@ mod tests {
         let mut f = fs::OpenOptions::new().append(true).open(root.join(".quire.tagjournal.3.log")).unwrap();
         std::io::Write::write_all(&mut f, &[9, 0, 0, 0, b'x']).unwrap();
         assert_eq!(plain.load_meta_records("tagjournal.3").unwrap(), vec![b"one".to_vec(), b"two".to_vec()]);
+        // The stump cut off before anything is added: what comes after it is read as it was written
+        // (added straight after the stump, it would be taken for the rest of that record).
+        plain.mend_meta_log("tagjournal.3").unwrap();
+        assert_eq!(fs::read(root.join(".quire.tagjournal.3.log")).unwrap().len(), 2 * (4 + 3));
+        plain.append_meta_record("tagjournal.3", b"three").unwrap();
+        assert_eq!(plain.load_meta_records("tagjournal.3").unwrap(), vec![b"one".to_vec(), b"two".to_vec(), b"three".to_vec()]);
+        // Whole, or not there at all: left as it is.
+        plain.mend_meta_log("tagjournal.3").unwrap();
+        assert_eq!(plain.load_meta_records("tagjournal.3").unwrap().len(), 3);
+        plain.mend_meta_log("nothing-there").unwrap();
         plain.remove_meta("tagjournal.3").unwrap();
         assert!(plain.load_meta_records("tagjournal.3").unwrap().is_empty());
         let mut v = Vault::create(&root, "passphrase-123").unwrap();

@@ -203,6 +203,8 @@ interface TagsStore {
   suggestedFor(tag: string, mode: TagMode): Promise<{ key: string; score: number; why: Suggestion["why"]; note?: string }[]>;
   /** Turn suggestions down: they stay off the tag's list. */
   deny(tag: string, keys: string[]): void;
+  /** A no taken back: they may be suggested for the tag again. */
+  undeny(tag: string, keys: string[]): void;
   /** Everything carrying any tag of a bundle. */
   bundleKeys(name: string): string[];
   /** A bundle's tags (none removes the bundle). */
@@ -552,6 +554,10 @@ export function withPlaces(d: TagData, items: MediaItem[], targets: Target[] = [
 let watchingPlaces = false;
 
 /** The screen showing a tag (its page or its grid) follows the tag when it is renamed or goes. */
+/** The Home's filters, and its charts' tag folders, go by tag ids too: told what each is now. */
+const tellHome = (to: (id: string) => string | null, folder?: (type: string) => string | null) =>
+  void import("./home/store").then(({ useHome }) => useHome.getState().refer("tags", to, folder)).catch(() => {});
+
 function followFilter(filter: string, f: (id: string) => string | null): string {
   if (filter.startsWith("tag:")) {
     const to = f(filter.slice(4));
@@ -762,6 +768,7 @@ export const useTags = create<TagsStore>((set, get) => ({
     if (!d || !t || from === t || d.types.includes(t)) return;
     const next = rewrite(d, (id) => (typeOf(id) === from ? `${t}/${nameOf(id)}` : id));
     const swap = (x: string) => (x === from ? t : x);
+    tellHome((id) => (typeOf(id) === from ? `${t}/${nameOf(id)}` : id), swap);
     const f0 = get().filter;
     const filter = f0 === `type:${from}` || f0 === `folder:${from}` || f0 === `conflicts:${from}` ? f0.replace(`:${from}`, `:${t}`) : followFilter(get().filter, (id) => (typeOf(id) === from ? `${t}/${nameOf(id)}` : id));
     set({
@@ -780,6 +787,7 @@ export const useTags = create<TagsStore>((set, get) => ({
     const d = get().data;
     if (!d) return;
     const next = rewrite(d, (id) => (typeOf(id) === name ? null : id));
+    tellHome((id) => (typeOf(id) === name ? null : id), (t) => (t === name ? null : t));
     const filter = [`type:${name}`, `folder:${name}`, `conflicts:${name}`].includes(get().filter) ? "overview" : followFilter(get().filter, (id) => (typeOf(id) === name ? null : id));
     set({
       data: {
@@ -824,6 +832,7 @@ export const useTags = create<TagsStore>((set, get) => ({
       },
       filter: followFilter(get().filter, (id) => (id === from ? to : id)),
     });
+    tellHome((id) => (id === from ? to : id));
     get().save();
   },
 
@@ -839,6 +848,7 @@ export const useTags = create<TagsStore>((set, get) => ({
       data: rewrite(d, (x) => (x === id ? null : x)),
       filter: followFilter(get().filter, (x) => (x === id ? null : x)),
     });
+    tellHome((x) => (x === id ? null : x));
     get().save();
   },
 
@@ -902,6 +912,7 @@ export const useTags = create<TagsStore>((set, get) => ({
       },
       filter: followFilter(get().filter, f),
     });
+    tellHome(f);
     get().save();
   },
 
@@ -1639,6 +1650,13 @@ export const useTags = create<TagsStore>((set, get) => ({
       [tag]: [...new Set([...(d.denied?.[tag] ?? []), ...keys])],
     };
     set({ data: { ...d, denied } });
+    get().save();
+  },
+
+  undeny(tag, keys) {
+    const d = get().data;
+    if (!d?.denied?.[tag]) return;
+    set({ data: { ...d, denied: { ...d.denied, [tag]: d.denied[tag].filter((k) => !keys.includes(k)) } } });
     get().save();
   },
 

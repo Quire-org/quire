@@ -10,6 +10,7 @@ import { linkedHints, useDupes, versionHints, withParents, type Sensitivity } fr
 import { useVersions } from "../versionsStore";
 import { usePlugins } from "../plugins/store";
 import { Thumb } from "../components/Thumb";
+import { NotDuplicates } from "../components/NotDuplicates";
 import { useStopWhenGone } from "../lib/video";
 import { TopNav, SideToggle } from "../components/TopNav";
 import { FolderPicker } from "../components/FolderPicker";
@@ -24,6 +25,7 @@ import { steppedJob } from "../lib/jobs";
 import { ask } from "../components/Confirm";
 
 export function Dupes() {
+  const [notDupes, setNotDupes] = useState(false);
   // Only what this screen shows: scan progress ticks and unrelated store changes don't re-render the list.
   const s = useStore(
     useShallow((x) => ({
@@ -361,11 +363,15 @@ export function Dupes() {
             <span className="dim">
               <span className="mono">{d.ignored.length}</span> group{d.ignored.length === 1 ? "" : "s"} marked not duplicates
             </span>
+            <button className="btn sm ghost" onClick={() => setNotDupes(true)} title="Look through them: pictures alike kept on purpose make a series">
+              Look through
+            </button>
             <button className="btn sm ghost" onClick={d.clearIgnored} title="Show those groups again">
               Clear
             </button>
           </div>
         )}
+        {notDupes && <NotDuplicates onClose={() => setNotDupes(false)} />}
         <div className="label">Remove exact duplicates</div>
         <div className="dim small">In every exact group the copy with the most pixels stays; on a tie, the one with the most tags. Tags of the copies that go move onto it. Videos and album pages are left alone.</div>
         {exactSpared > 0 && (

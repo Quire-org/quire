@@ -4,8 +4,9 @@ import { isPdfPage } from "./pdf";
 import type { Incoming } from "./filing";
 import { open } from "@tauri-apps/plugin-dialog";
 import { IS_MOBILE } from "./platform";
+import { formatBytes } from "./format";
 import type { DownloadProgress, EngineCatalog, FetchResponse, Inspected, Manifest, PluginInfo, UpdateCheck, StoreInfo } from "../plugins/types";
-import type { AppBuild, AppUpdate, VaultAdopted, IndexModels, IndexProgress, IndexedItem, MediaInfo, TagData, TagIndexView, TagName, Album, AlbumRename, BackupOutcome, BackupPlan, BackupProgress, Benchmark, DirEntryInfo, DriveInfo, EditOp, EditResult, EditTools, Hardware, History, ImageHashResult, VaultProgress, VaultStatus, Library, MediaItem, MoveResult, TrashInfo, VerifyProgress, VerifyResult, AlbumGuess, FaceView, FacesSorted, VersionInfo, VersionLink } from "./types";
+import type { AppBuild, AppUpdate, VaultAdopted, IndexModels, IndexProgress, IndexedItem, MediaInfo, TagData, TagIndexView, TagName, Album, AlbumRename, BackupOutcome, BackupPlan, BackupProgress, Benchmark, DirEntryInfo, DriveInfo, EditOp, EditResult, EditTools, Hardware, History, ImageHashResult, VaultProgress, VaultStatus, Library, MediaItem, MoveResult, TrashInfo, VerifyProgress, VerifyResult, WipePlan, WipeProgress, WipeResult, AlbumGuess, FaceView, FacesSorted, VersionInfo, VersionLink } from "./types";
 
 const nameOf = (rel: string) => rel.split("/").pop() ?? rel;
 /** A vault job's progress, for Activity: by bytes, with the file it is on. */
@@ -199,6 +200,8 @@ export const api = {
   facesMark: (root: string, item: MediaItem, kind: "photo" | "drawn" | null, area: [number, number, number, number]) => invoke<FaceView[]>("faces_mark", { root, key: item.key, path: item.primary, raw: item.kind === "raw", kind, area }),
   /** Faces matched to the people named (`named`: characters the tagger names in a face's picture, `ruledOut`: ones it surely doesn't) and the rest grouped. */
   facesSort: (root: string, labels: { assigned: [number, string, boolean][]; no: number[]; not: [number, string][]; named?: [number, string[]][]; ruledOut?: [number, string[]][] }) => invoke<FacesSorted>("faces_sort", { root, labels }),
+  /** Who each of these faces (put aside) looks most like, where it looks like anyone. */
+  facesLike: (root: string, labels: { assigned: [number, string, boolean][]; no: number[]; not: [number, string][] }, faces: number[]) => invoke<FacesSorted["matches"]>("faces_like", { root, labels, faces }),
   facesRename: (root: string, pairs: [string, string][]) => invoke<void>("faces_rename", { root, pairs }),
   facesForget: (root: string, prefix: string) => invoke<void>("faces_forget", { root, prefix }),
   /** People: who they are and which faces are whose, kept with the library. */
@@ -368,6 +371,33 @@ export const api = {
     };
     return { done: invoke<VerifyResult>("verify_readability", { root, job: id, onProgress: ch }).finally(job.finish), stop: () => void invoke("job_stop", { id }).catch(() => {}) };
   },
+  wipePlan: (root: string) => invoke<WipePlan>("wipe_plan", { root }),
+  /**
+   * The library's drive wiped (whole, formatted under `name`; or all but its vault), as an Activity
+   * job: paused and stopped there between steps. The library must be closed and its vault locked.
+   */
+  wipeDrive: (root: string, whole: boolean, name: string) => {
+    const drive = nameOf(root) || root;
+    const { job, id } = backendJob({ title: whole ? `Wiping ${drive}` : `Wiping ${drive} but its vault`, source: "Drive health", total: 100, percent: true });
+    // One bar for the steps: deleting and formatting are quick beside writing over the free space.
+    const span: Record<WipeProgress["phase"], [number, number, string]> = {
+      delete: [0, 4, "Deleting what isn't the vault"],
+      names: [4, 5, "Writing over the old names"],
+      format: [whole ? 0 : 5, whole ? 3 : 5, "Formatting"],
+      fill: [5, 99, "Writing random bytes over the free space"],
+      clean: [99, 100, "Tidying up"],
+    };
+    const ch = new Channel<WipeProgress>();
+    let filled = false;
+    ch.onmessage = (p) => {
+      filled ||= p.phase === "fill";
+      // The format after the fill is the end of it, not the start again.
+      const [from, to, words] = p.phase === "format" && filled ? [99, 100, "Formatting"] : span[p.phase];
+      const part = p.total ? Math.min(1, p.done / p.total) : 0;
+      job.update({ done: Math.round(from + (to - from) * part), detail: p.phase === "fill" && p.total ? `${words}: ${formatBytes(p.done)} of ${formatBytes(p.total)}` : words });
+    };
+    return invoke<WipeResult>("wipe_drive", { root, whole, name, job: id, onProgress: ch }).finally(job.finish);
+  },
   /** One of the drive maker's apps that driveInfo found. */
   driveOpenApp: (path: string) => invoke<void>("drive_open_app", { path }),
   backupPlan: (root: string, dest: string, library: Library, skipTrash: boolean) => invoke<BackupPlan>("backup_plan", { root, dest, library, skipTrash }),
@@ -394,6 +424,14 @@ export const api = {
   loadCache: (root: string) => invoke<unknown>("load_cache", { root }),
   loadHistory: (root: string) => invoke<History | null>("load_history", { root }),
   saveHistory: (root: string, history: History) => invoke<void>("save_history", { root, history }),
+  /** Viewing statistics (lib/stats): the summary as saved, whether its log is ahead of it, and the months there are logs of. */
+  statsStart: (root: string) => invoke<{ text: string | null; open: boolean; months: string[] } | null>("stats_start", { root }),
+  /** A batch of events added to its month's log (`first`: the first since the summary was saved). */
+  statsAppend: (root: string, month: string, batch: string, first: boolean) => invoke<void>("stats_append", { root, month, batch, first }),
+  /** A month's batches from the `from`th on (`mend`: a write cut short at its end cut off first). */
+  statsTail: (root: string, month: string, from: number, mend: boolean) => invoke<string[] | null>("stats_tail", { root, month, from, mend }),
+  statsSave: (root: string, text: string) => invoke<void>("stats_save", { root, text }),
+  statsClear: (root: string) => invoke<void>("stats_clear", { root }),
   saveCache: (root: string, cache: unknown) => invoke<void>("save_cache", { root, cache }),
   moveItem: (root: string, item: MediaItem, dest: string) =>
     invoke<MoveResult>("move_item", { root, item, dest }),
@@ -422,6 +460,8 @@ const currentRoot = () => rootForCommands;
 
 /** URL the webview can load a plain file from. */
 export const fileSrc = (path: string) => convertFileSrc(path);
+/** URL for one of Find's downloads waiting for Import: read through the key it was sealed with (staged.rs). */
+export const stagedSrc = (path: string) => convertFileSrc(path, "staged");
 
 /** URL for an item: through the vault protocol when encrypted, the asset protocol otherwise; a PDF's page drawn about as wide as the screen. */
 export const mediaUrl = (item: { primary: string; vaultId?: string; modified?: number }) =>

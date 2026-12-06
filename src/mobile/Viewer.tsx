@@ -3,6 +3,7 @@ import { useShallow } from "zustand/react/shallow";
 import { ArrowCounterClockwise, ArrowLeft, CaretDoubleLeft, CaretDoubleRight, ClockCounterClockwise, FolderOpen, Info, PaintBrush, Pause, Play, Shuffle, Sparkle, Star, Tag as TagIcon, Trash } from "@phosphor-icons/react";
 import { ArtistPicker } from "../components/ArtistPicker";
 import { MediaStage } from "../components/MediaStage";
+import { useViewStats } from "../lib/stats";
 import { Modal } from "../components/Modal";
 import { OwnFolderPicker } from "../components/OwnFolderPicker";
 import { PageTurn } from "../components/PageTurn";
@@ -79,6 +80,7 @@ export function MobileViewer({ over }: { over?: boolean }) {
     if (albumKey && !s.albumsLoaded) void s.loadAlbums();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [albumKey]);
+  useViewStats(current, videoRef);
   useEffect(() => {
     if (!current) return;
     const t = setTimeout(() => useStore.getState().recordView(current), 700);

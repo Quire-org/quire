@@ -75,12 +75,13 @@
 }
 
 /*
- * The night sky (the sticker book's star atlas) behind every screen: faint stars, two constellations,
- * a deeper blue here and there. Bars, panels and the viewer keep their plain ground, so pictures
- * stay what the eye goes to.
+ * The night sky (the sticker book's star atlas) behind every screen: the moon as it is tonight
+ * (`--moon`, from themes/moon.ts; low on the right, clear of the bars' words), faint stars, two constellations, a deeper blue here and there.
+ * Bars, panels and the viewer keep their plain ground, so pictures stay what the eye goes to.
  */
 [data-theme="midnight"] body {
   background:
+    var(--moon, none) right 6% bottom 36% / 96px 96px no-repeat,
     url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 120 80'%3E%3Cpath d='M8 60 30 44 52 50 70 24 96 30 112 12' fill='none' stroke='%23c9d4ea' stroke-opacity='.22' stroke-width='.5'/%3E%3Cg fill='%23fff' fill-opacity='.55'%3E%3Ccircle cx='8' cy='60' r='1.4'/%3E%3Ccircle cx='30' cy='44' r='1.1'/%3E%3Ccircle cx='52' cy='50' r='1.6'/%3E%3Ccircle cx='70' cy='24' r='1.1'/%3E%3Ccircle cx='96' cy='30' r='1.4'/%3E%3Ccircle cx='112' cy='12' r='1.8'/%3E%3C/g%3E%3C/svg%3E") right 7% bottom 9% / 300px auto no-repeat,
     url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 60'%3E%3Cpath d='M6 14 26 44 48 24 70 46 94 10' fill='none' stroke='%23c9d4ea' stroke-opacity='.2' stroke-width='.5'/%3E%3Cg fill='%23fff' fill-opacity='.5'%3E%3Ccircle cx='6' cy='14' r='1.5'/%3E%3Ccircle cx='26' cy='44' r='1.2'/%3E%3Ccircle cx='48' cy='24' r='1.7'/%3E%3Ccircle cx='70' cy='46' r='1.2'/%3E%3Ccircle cx='94' cy='10' r='1.5'/%3E%3C/g%3E%3C/svg%3E") left 6% top 18% / 200px auto no-repeat,
     radial-gradient(1.2px 1.2px at 20% 30%, rgba(255, 255, 255, 0.5), transparent) 0 0 / 140px 120px,
@@ -166,8 +167,10 @@
   --scanlines: radial-gradient(ellipse at center, transparent 65%, rgba(15, 26, 46, 0.1) 100%);
   --grain: 0.03;
 }
+/* The moon still up in the morning, pale. */
 [data-theme="midnight"][data-mode="light"] body {
   background:
+    var(--moon-day, none) right 6% bottom 36% / 96px 96px no-repeat,
     radial-gradient(ellipse at 22% 12%, #ffffff, transparent 55%),
     radial-gradient(ellipse at 82% 92%, #d6e2f3, transparent 55%),
     var(--bg);

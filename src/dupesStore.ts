@@ -99,6 +99,8 @@ interface DupesState {
   /** Keep all of a group: it is no duplicate, and won't be shown again. */
   ignoreGroup(group: DupeGroup): void;
   clearIgnored(): void;
+  /** One group said not to be duplicates shown again (looked for again with the rest). */
+  unignore(group: IgnoredGroup): void;
   rematch(): void;
   removeItem(key: string): void;
   /** Plugins' checks for versions they made (a cleaned page, say) that are on, as "pluginId:id". */
@@ -597,6 +599,14 @@ export const useDupes = create<DupesState>((set, get) => ({
     const entry: IgnoredGroup = { keys: group.members.map((m) => m.item.key), fps: group.members.map((m) => cache[m.item.key]?.fp).filter((f): f is string => !!f) };
     const ignored = [...get().ignored, entry];
     set({ ignored, groups: get().groups.filter((g) => g.id !== group.id) });
+    const root = useStore.getState().root;
+    if (root) void api.saveCache(root, { version: CACHE_VERSION, sigs: get().cache, ignored, matched: get().matched }).catch(() => {});
+  },
+
+  unignore(group) {
+    const ignored = get().ignored.filter((g) => g !== group);
+    set({ ignored });
+    get().rematch();
     const root = useStore.getState().root;
     if (root) void api.saveCache(root, { version: CACHE_VERSION, sigs: get().cache, ignored, matched: get().matched }).catch(() => {});
   },

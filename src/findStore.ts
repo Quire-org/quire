@@ -46,7 +46,23 @@ export const BASKET = "basket";
  * 0), and what "Do I have this?" last said of it (`seen`: when, and whether the library has it).
  */
 /** A work kept in the basket: the pages to import (`only`; all without it), whether its pages come in as an album of their own (else each a single picture), and what "Do I have this?" said. */
-export type BasketItem = FindItem & { only?: number[]; album?: boolean; seen?: { at: number; have: boolean } };
+/** How a work of several pages comes in: an album of its own, one series, or each page a single picture. */
+export type ImportAs = "album" | "series" | "singles";
+
+/**
+ * A work kept in the basket: the pages kept (`only`; all when not said), how it comes in (`as`;
+ * before there was a choice of three, `album` said it), and, its pages coming in as single pictures,
+ * which of them are series (`series`: page numbers, each list one series).
+ */
+export type BasketItem = FindItem & { only?: number[]; album?: boolean; as?: ImportAs; series?: number[][]; seen?: { at: number; have: boolean } };
+
+/** How a work comes in, as said in the basket, else as its platform's works do (an album platform's as albums). */
+export function importAsOf(entry: Pick<BasketItem, "as" | "album"> | undefined, albums: boolean): ImportAs {
+  return entry?.as ?? ((entry?.album ?? albums) ? "album" : "singles");
+}
+
+/** Series of pages with the pages not kept gone from them; one of a single page is none. */
+const seriesKept = (series: number[][] | undefined, kept: (i: number) => boolean) => (series ?? []).map((g) => g.filter(kept)).filter((g) => g.length > 1);
 const BASKET_MAX = 1000;
 
 interface FindState {
@@ -144,8 +160,10 @@ interface FindState {
   setPages(item: FindItem, only: number[] | null): void;
   /** A work as its own page knows it: its basket entry brought up to that, if it is in the basket. */
   knowWork(item: FindItem): void;
-  /** A work of several pages comes in as an album of its own, or (the default) each page a single picture; it goes into the basket for it. */
-  setAlbum(item: FindItem, on: boolean): void;
+  /** How a work of several pages comes in (an album, one series, single pictures); it goes into the basket for it. */
+  setImportAs(item: FindItem, as: ImportAs): void;
+  /** The series among a work's pages (page numbers, each list one), its pages coming in as single pictures. */
+  setSeries(item: FindItem, series: number[][]): void;
   /** Looks for a work in the library (also the result when asked again); kept on it in the basket. */
   check(item: FindItem): Promise<void>;
   /** "Do I have this?" for each work in the basket not asked yet (`again`: each one), in Activity. */
@@ -202,6 +220,17 @@ function knownBest(entry: BasketItem | undefined, item: FindItem): BasketItem {
     author: item.author.id ? item.author : entry.author,
     ...((item.language ?? entry.language) ? { language: item.language ?? entry.language } : {}),
   };
+}
+
+/** A work's basket entry changed by `fn` (as best known; put into the basket if it wasn't), and kept. */
+function putEntry(item: FindItem, fn: (e: BasketItem) => BasketItem) {
+  const { pluginId, baskets, basketsFor } = useFind.getState();
+  if (!pluginId || basketsFor !== useStore.getState().root) return;
+  const list = baskets[pluginId] ?? [];
+  const entry = fn(knownBest(list.find((b) => b.id === item.id), item));
+  const next = list.some((b) => b.id === item.id) ? list.map((b) => (b.id === item.id ? entry : b)) : [entry, ...list].slice(0, BASKET_MAX);
+  useFind.setState({ baskets: { ...baskets, [pluginId]: next } });
+  saveBaskets();
 }
 
 /** A platform's site changed (picked, or added): Find starts again there, from its first section. */
@@ -473,7 +502,8 @@ export const useFind = create<FindState>((set, get) => ({
     const done = () => set({ pulling: false });
     // Each pick's files: one question to the platform each, at its pace.
     const { job, gate } = steppedJob({ title: `Getting ${picks.length} ready from ${f.name}`, source: "Find", total: picks.length });
-    const ready: { item: FindItem; files: FindFiles; album: boolean }[] = [];
+    // Each work's files, whether it is an album, and its series (by place among its files).
+    const ready: { item: FindItem; files: FindFiles; album: boolean; series: number[][] }[] = [];
     const failed: string[] = [];
     try {
       for (const [i, item] of picks.entries()) {
@@ -484,8 +514,17 @@ export const useFind = create<FindState>((set, get) => ({
           const files = await finder.files(pluginId, item.id);
           // Only the pages kept, of a work of several: one left comes in as a single picture.
           const entry = (get().baskets[pluginId] ?? []).find((b) => b.id === item.id);
-          if (entry?.only && files.files.length > 1) files.files = files.files.filter((_, i) => entry.only!.includes(i));
-          ready.push({ item, files, album: entry?.album ?? !!useFinders.getState().finders[pluginId]?.albums });
+          const as = importAsOf(entry, !!f.albums);
+          const kept = entry?.only && files.files.length > 1 ? entry.only.filter((i) => i < files.files.length) : files.files.map((_, i) => i);
+          // Every page of it unticked: nothing of it to bring (an animation has no pages, only itself).
+          if (!kept.length && files.files.length) {
+            failed.push(`${item.title || item.id} (no page of it is ticked to keep)`);
+            continue;
+          }
+          files.files = kept.map((i) => files.files[i]);
+          const at = new Map(kept.map((page, j) => [page, j]));
+          const series = as === "series" ? [kept.map((_, j) => j)] : as === "singles" ? seriesKept(entry?.series, (p) => at.has(p)).map((g) => g.map((p) => at.get(p)!)) : [];
+          ready.push({ item, files, album: as === "album", series: series.filter((g) => g.length > 1) });
         } catch (e) {
           failed.push(`${item.title || item.id} (${String(e).replace(/^Error: /, "")})`);
         }
@@ -528,6 +567,14 @@ export const useFind = create<FindState>((set, get) => ({
           if (!root) return;
           const rel = (abs: string) => abs.slice(root.length).replace(/^\/+/, "");
           useStore.getState().addSources(pairs.flatMap(([src, to]) => (sourceOf.has(src) ? [[rel(to), sourceOf.get(src)!] as [string, ItemSource]] : [])));
+          // Its series, of the pages that came in: two at least make one.
+          const landed = new Map(pairs.map(([src, to]) => [src, rel(to)]));
+          for (const g of fetched) {
+            for (const series of byId.get(g.key)!.series) {
+              const keys = series.flatMap((j) => (g.files[j] && landed.has(g.files[j]) ? [landed.get(g.files[j])!] : []));
+              if (keys.length > 1) useStore.getState().makeSeries(keys);
+            }
+          }
           // In the library now: out of the picks and the basket. One cut short (stopped, or a file that
           // failed) stays in both, to import again: what came in of it is filled in, not doubled.
           const short = new Set(missed);
@@ -607,20 +654,19 @@ export const useFind = create<FindState>((set, get) => ({
   },
 
   setPages(item: FindItem, only: number[] | null) {
-    const { pluginId, baskets, basketsFor } = get();
-    if (!pluginId || basketsFor !== useStore.getState().root) return;
-    const list = baskets[pluginId] ?? [];
-    const entry = knownBest(list.find((b) => b.id === item.id), item);
+    // Kept, every platform alike: all pages to begin with; none kept is allowed while choosing (Tick
+    // none, then the few wanted), and such a work brings nothing in.
     const pages = [...new Set(only ?? [])].sort((a, b) => a - b);
-    if (useFinders.getState().finders[pluginId]?.albums) {
-      // An album platform's work comes in whole, as an album; pages picked from it come in instead, each a single picture.
-      if (pages.length) Object.assign(entry, { only: pages, album: false });
-      else (delete entry.only, delete entry.album);
-    } else if (!only || pages.length >= item.pages) delete entry.only;
-    else entry.only = pages;
-    const next = list.some((b) => b.id === item.id) ? list.map((b) => (b.id === item.id ? entry : b)) : [entry, ...list].slice(0, BASKET_MAX);
-    set({ baskets: { ...baskets, [pluginId]: next } });
-    saveBaskets();
+    putEntry(item, (e) => {
+      const out: BasketItem = { ...e };
+      // All of it, as best known (a list may say one page of thirty).
+      if (!only || pages.length >= e.pages) delete out.only;
+      else out.only = pages;
+      const series = seriesKept(e.series, (i) => !out.only || out.only.includes(i));
+      if (series.length) out.series = series;
+      else delete out.series;
+      return out;
+    });
   },
 
   knowWork(item: FindItem) {
@@ -633,15 +679,20 @@ export const useFind = create<FindState>((set, get) => ({
     saveBaskets();
   },
 
-  setAlbum(item: FindItem, on: boolean) {
-    const { pluginId, baskets, basketsFor } = get();
-    if (!pluginId || basketsFor !== useStore.getState().root) return;
-    const list = baskets[pluginId] ?? [];
+  setImportAs(item: FindItem, as: ImportAs) {
     // Said either way: on a platform whose works are albums, not an album is a choice too.
-    const entry: BasketItem = { ...knownBest(list.find((b) => b.id === item.id), item), album: on };
-    const next = list.some((b) => b.id === item.id) ? list.map((b) => (b.id === item.id ? entry : b)) : [entry, ...list].slice(0, BASKET_MAX);
-    set({ baskets: { ...baskets, [pluginId]: next } });
-    saveBaskets();
+    putEntry(item, (e) => ({ ...e, as, album: as === "album" }));
+  },
+
+  setSeries(item: FindItem, series: number[][]) {
+    putEntry(item, (e) => {
+      const kept = (i: number) => !e.only || e.only.includes(i);
+      const out: BasketItem = { ...e, series: seriesKept(series, kept) };
+      if (!out.series!.length) delete out.series;
+      // Series made among its pages: they come in as single pictures, those series among them.
+      if (out.series && importAsOf(e, !!useFinders.getState().finders[get().pluginId!]?.albums) !== "singles") Object.assign(out, { as: "singles", album: false });
+      return out;
+    });
   },
 
   async check(item: FindItem) {

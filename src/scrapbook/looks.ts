@@ -106,6 +106,11 @@ export const LOOKS: Look[] = [
     frame: { paper: "#ffffff", edge: "#1a1a1a", edgeWidth: 0.004, shadow: "soft", tape: "rgba(0, 0, 0, 0.12)" },
   },
   {
+    id: "paper", name: "Paper", font: "marker", fill: "#171411", stroke: "#f6f1e6", strokeWidth: 0.1, shadow: { color: "rgba(240, 80, 46, 0.75)", x: 0.05, y: 0.03 }, ink: "#171411", edge: "#f6f1e6",
+    background: { kind: "pattern", pattern: "tone", color: "#ece6d8", ink: "#cfc6b2" },
+    frame: { paper: "#f6f1e6", edge: "#171411", edgeWidth: 0.008, shadow: "hard", tint: "#171411", tape: "rgba(47, 78, 168, 0.5)" },
+  },
+  {
     id: "ghost", name: "Ghost", font: "rajdhani", fill: "#f0f0f0", stroke: "#0e0e0e", strokeWidth: 0.08, ink: "#f0f0f0", edge: "#0e0e0e",
     background: { kind: "pattern", pattern: "grid", color: "#111111", ink: "#262626" },
     frame: { paper: "#1c1c1c", edge: "#3a3a3a", edgeWidth: 0.006, shadow: "soft", tape: "rgba(255, 255, 255, 0.18)" },

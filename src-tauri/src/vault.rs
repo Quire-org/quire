@@ -926,6 +926,13 @@ impl Vault {
         f.write_all(&record).map_err(|e| e.to_string())
     }
 
+    /// See `fsx::Ctx::mend_meta_log`.
+    pub fn mend_meta_log(&self, name: &str) -> Result<(), String> {
+        let dir = self.meta_dir();
+        let _turn = crate::fsx::one_at_a_time(&dir);
+        crate::fsx::mend_log(&dir.join(format!("{name}.log")))
+    }
+
     pub fn read_meta_records(&self, name: &str) -> Result<Vec<Vec<u8>>, String> {
         let bytes = match fs::read(self.meta_dir().join(format!("{name}.log"))) {
             Ok(b) => b,

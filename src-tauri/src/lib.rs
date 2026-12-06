@@ -23,7 +23,9 @@ mod serve;
 mod thumbs;
 mod update;
 mod vault;
+mod staged;
 mod versions;
+mod wipe;
 
 use quire_tags::{faceindex, learn, tagindex};
 
@@ -214,6 +216,122 @@ async fn load_doc(vs: &VS<'_>, root: String, name: &'static str) -> Result<serde
 async fn save_doc(vs: &VS<'_>, root: String, name: &'static str, v: serde_json::Value) -> Result<(), String> {
     let vs = vs.share();
     blocking(move || save_json(&vs, &root, name, &v)).await
+}
+
+/* ---------------- Viewing statistics ---------------- */
+
+/// The summary of what was looked at (what the screens read), and the note that its log has more
+/// than it does (set when a sitting first adds to the log, gone once the summary has caught up).
+const STATS: &str = "stats";
+const STATS_OPEN: &str = "stats.open";
+
+/// A month's log of viewing: `stats.<yyyy-mm>`, a library document like the others (in the vault
+/// when there is one), each record a batch of events.
+fn stats_log(month: &str) -> Result<String, String> {
+    let b = month.as_bytes();
+    let ok = b.len() == 7 && b[4] == b'-' && b.iter().enumerate().all(|(i, c)| i == 4 || c.is_ascii_digit());
+    if ok { Ok(format!("stats.{month}")) } else { Err("not a month".into()) }
+}
+
+/// The library's documents named `stats` or `stats.…`: the summary, its note, and every log there is
+/// (whatever its name: an earlier version kept one a year).
+fn stats_docs(ctx: &Ctx) -> Vec<String> {
+    let names: Vec<String> = match ctx.vault.as_deref() {
+        Some(v) => v.meta_docs().into_iter().map(|(n, _)| n).collect(),
+        None => std::fs::read_dir(&ctx.root)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|e| {
+                let file = e.file_name().to_string_lossy().into_owned();
+                let rest = file.strip_prefix(".quire.")?;
+                Some(rest.strip_suffix(".json").or_else(|| rest.strip_suffix(".log"))?.to_string())
+            })
+            .collect(),
+    };
+    let mut out: Vec<String> = names.into_iter().filter(|n| n == STATS || n.starts_with("stats.")).collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// What the summary's reader needs to start: the summary as it was last saved (none yet: `None`),
+/// and whether the log has more than it (`open`: the last sitting ended without saving it; then, or
+/// with no summary, `months` are the logs there are, to take in what it lacks).
+#[derive(Serialize)]
+struct StatsStart {
+    text: Option<String>,
+    open: bool,
+    months: Vec<String>,
+}
+
+#[tauri::command]
+async fn stats_start(vs: VS<'_>, root: String) -> Result<StatsStart, String> {
+    let vs = vs.share();
+    blocking(move || {
+        with_ctx_read(&vs, Path::new(&root), |ctx| {
+            let text = ctx.load_meta(STATS)?;
+            let open = ctx.load_meta(STATS_OPEN)?.is_some();
+            let months = if open || text.is_none() { stats_docs(ctx).into_iter().filter_map(|n| n.strip_prefix("stats.").filter(|m| stats_log(m).is_ok()).map(str::to_string)).collect() } else { Vec::new() };
+            Ok(StatsStart { text, open, months })
+        })
+    })
+    .await
+}
+
+/// A batch of events added to the end of its month's log (nothing rewritten). `first`: the first of
+/// this sitting, so the note that the log is ahead of the summary is left before it.
+#[tauri::command]
+async fn stats_append(vs: VS<'_>, root: String, month: String, batch: String, first: bool) -> Result<(), String> {
+    let vs = vs.share();
+    blocking(move || {
+        let name = stats_log(&month)?;
+        with_ctx(&vs, Path::new(&root), |ctx| {
+            if first {
+                ctx.save_meta(STATS_OPEN, "{}")?;
+            }
+            ctx.append_meta_record(&name, batch.as_bytes())
+        })
+    })
+    .await
+}
+
+/// A month's batches from the `from`th on, as they were written: what a summary that stopped there
+/// lacks. `mend`: a record cut short at the log's end (a write interrupted) is cut off first, so
+/// what is added after it can be read.
+#[tauri::command]
+async fn stats_tail(vs: VS<'_>, root: String, month: String, from: usize, mend: bool) -> Result<Vec<String>, String> {
+    let vs = vs.share();
+    blocking(move || {
+        let name = stats_log(&month)?;
+        with_ctx(&vs, Path::new(&root), |ctx| {
+            if mend {
+                ctx.mend_meta_log(&name)?;
+            }
+            Ok(ctx.load_meta_records(&name)?.into_iter().skip(from).filter_map(|r| String::from_utf8(r).ok()).collect())
+        })
+    })
+    .await
+}
+
+/// The summary saved, caught up with its log: the note that it wasn't goes.
+#[tauri::command]
+async fn stats_save(vs: VS<'_>, root: String, text: String) -> Result<(), String> {
+    let vs = vs.share();
+    blocking(move || {
+        with_ctx(&vs, Path::new(&root), |ctx| {
+            ctx.save_meta(STATS, &text)?;
+            ctx.remove_meta(STATS_OPEN)
+        })
+    })
+    .await
+}
+
+/// Everything kept about viewing gone: the summary, its note and every log.
+#[tauri::command]
+async fn stats_clear(vs: VS<'_>, root: String) -> Result<(), String> {
+    let vs = vs.share();
+    blocking(move || with_ctx(&vs, Path::new(&root), |ctx| stats_docs(ctx).iter().try_for_each(|n| ctx.remove_meta(n)))).await
 }
 
 /* ---------------- Scrapbook ---------------- */
@@ -442,6 +560,8 @@ async fn empty_trash(vs: VS<'_>, root: String, library: Library) -> Result<usize
             for f in &files {
                 ctx.remove(&f.path)?;
             }
+            // The folders deleted with them, kept in a vault by a hidden file each.
+            ctx.forget_dir(&trash)?;
             // Also drop anything left on disk (non-media files) and empty dirs.
             if trash.is_dir() {
                 let _ = ops::purge_dir(&trash);
@@ -790,6 +910,44 @@ async fn verify_readability(root: String, job: Option<String>, on_progress: taur
     .map_err(|e| e.to_string())
 }
 
+/// What wiping the library's drive would do, and whether it may (see `wipe`).
+#[tauri::command]
+async fn wipe_plan(root: String) -> Result<wipe::WipePlan, String> {
+    blocking(move || Ok(wipe::plan(Path::new(&root)))).await
+}
+
+/// The library's drive wiped, as an Activity job (`job`: Pause and Stop reach it between steps):
+/// the whole of it (`whole`, formatted under `name`), or all but its vault and the library's own
+/// files. Only with the library closed and its vault locked: it is held meanwhile, so no copy of the
+/// app opens it while it goes.
+#[tauri::command]
+async fn wipe_drive(app: tauri::AppHandle, vs: VS<'_>, root: String, whole: bool, name: String, job: Option<String>, on_progress: tauri::ipc::Channel<wipe::WipeProgress>) -> Result<wipe::WipeResult, String> {
+    let vs = vs.share();
+    blocking(move || {
+        let root = PathBuf::from(root);
+        if vs.read().unwrap_or_else(|p| p.into_inner()).is_some() {
+            return Err("Lock the vault first: nothing is wiped while it is open.".into());
+        }
+        let dir = data_dir().ok_or("the app's data folder isn't known yet")?.join("open-libraries");
+        let claim = app.state::<Claim>();
+        {
+            let mut held = claim.0.lock().unwrap_or_else(|p| p.into_inner());
+            if held.is_some() {
+                return Err("Close the library first: nothing is wiped while it is open.".into());
+            }
+            take_claim(&mut held, &root, &dir)?;
+        }
+        let (_job, ctl) = control(job.as_deref());
+        let send = |p: wipe::WipeProgress| {
+            let _ = on_progress.send(p);
+        };
+        let out = if whole { wipe::whole(&root, &name, || ctl.go_on(), send) } else { wipe::keep_vault(&root, || ctl.go_on(), send) };
+        *claim.0.lock().unwrap_or_else(|p| p.into_inner()) = None;
+        out
+    })
+    .await
+}
+
 /// One of the drive maker's apps that `drive_info` found, opened.
 #[tauri::command]
 async fn drive_open_app(path: String) -> Result<(), String> {
@@ -852,7 +1010,8 @@ async fn vault_status(vs: VS<'_>, root: String) -> Result<VaultStatus, String> {
         let exists = vault::exists(&root);
         let guard = vs.write().unwrap_or_else(|p| p.into_inner());
         let unlocked = guard.as_ref().map(|v| v.root == root).unwrap_or(false);
-        let encrypted_files = guard.as_ref().filter(|v| v.root == root).map(|v| v.entries().len()).unwrap_or(0);
+        // Not what only keeps an empty folder there.
+        let encrypted_files = guard.as_ref().filter(|v| v.root == root).map(|v| v.entries().iter().filter(|e| e.rel.rsplit('/').next() != Some(fsx::KEEP)).count()).unwrap_or(0);
         let plain = if exists { fsx::plaintext_files(&root) } else { vec![] };
         Ok(VaultStatus {
             exists,
@@ -1028,6 +1187,10 @@ async fn vault_adopt(vs: VS<'_>, root: String) -> Result<libdocs::Moved, String>
             && let Err(e) = formerly::rename_vault_originals(v)
         {
             eprintln!("[vault] kept originals keep Media Sorter's folder name: {e}");
+        }
+        // Empty folders an earlier version made on the drive beside the vault: kept in it instead.
+        if let Err(e) = with_ctx(&vs, &root, |ctx| ctx.keep_empty_dirs()) {
+            eprintln!("[vault] empty folders stay on the drive: {e}");
         }
         let moved = {
             let g = vs.read().unwrap_or_else(|p| p.into_inner());
@@ -1466,10 +1629,8 @@ async fn fs_mkdir(vs: VS<'_>, root: String, dir: String, name: String) -> Result
     let target = library::confined(&root, &resolve(&root, &dir).join(name.trim()))?;
     let vs = vs.share();
     blocking(move || {
-        with_ctx(&vs, &root, |_ctx| {
-            // In a vault too: folders there exist only through their files, so a placeholder on disk
-            // lets the folder show up and take files.
-            std::fs::create_dir_all(&target).map_err(|e| e.to_string())?;
+        with_ctx(&vs, &root, |ctx| {
+            ctx.make_dir(&target)?;
             Ok(target.to_string_lossy().into_owned())
         })
     })
@@ -1569,6 +1730,7 @@ async fn fs_delete(vs: VS<'_>, root: String, paths: Vec<String>) -> Result<usize
                     ctx.remove(&f)?;
                     n += 1;
                 }
+                ctx.forget_dir(&p)?;
                 if p.is_dir() {
                     let _ = std::fs::remove_dir_all(&p);
                 }
@@ -1605,12 +1767,13 @@ async fn import_scan(vs: VS<'_>, root: String, sources: Vec<String>, trash: Stri
             let mut seen = std::collections::HashSet::new();
             for s in &sources {
                 let s = PathBuf::from(s);
-                let inside = s.starts_with(&root);
+                // A download is one even in a library that holds this computer's cache folder.
+                let inside = s.starts_with(&root) && !staged::is_staged(&s);
                 let is_dir = s.is_dir() || (inside && ctx.subdirs(s.parent().unwrap_or(&root)).iter().any(|d| d == &s));
                 let files = if is_dir {
                     if inside { ctx.list_files(&s, std::slice::from_ref(&trash)) } else { media::walk_files(&s, &[]) }
                 } else {
-                    let size = if inside { ctx.list_files(s.parent().unwrap_or(&root), &[]).into_iter().find(|f| f.path == s).map(|f| f.size) } else { std::fs::metadata(&s).ok().map(|m| m.len()) };
+                    let size = if inside { ctx.list_files(s.parent().unwrap_or(&root), &[]).into_iter().find(|f| f.path == s).map(|f| f.size) } else { staged::size_of(&s) };
                     size.map(|size| vec![media::FileRef { path: s.clone(), size, modified: 0 }]).unwrap_or_default()
                 };
                 for f in files {
@@ -1618,13 +1781,23 @@ async fn import_scan(vs: VS<'_>, root: String, sources: Vec<String>, trash: Stri
                     if (media::classify(&f.path).is_none() && !pdf::is_pdf(&f.path)) || !seen.insert(f.path.clone()) {
                         continue;
                     }
-                    out.push(Incoming { path: f.path.to_string_lossy().into_owned(), size: f.size, inside: f.path.starts_with(&root) });
+                    out.push(Incoming { path: f.path.to_string_lossy().into_owned(), size: f.size, inside: f.path.starts_with(&root) && !staged::is_staged(&f.path) });
                 }
             }
             Ok(out)
         })
     })
     .await
+}
+
+/// A download's fingerprint, read through its key: the same as the file's own once it is in.
+fn staged_fingerprint(p: &Path) -> Result<String, String> {
+    let mut s = staged::Staged::open(p)?;
+    dupes::fingerprint_with(s.size(), |off, buf| {
+        let got = s.read_range(off, off + buf.len() as u64)?;
+        buf[..got.len()].copy_from_slice(&got);
+        Ok(got.len())
+    })
 }
 
 /// Fingerprints (size and sampled content) of files in the library (a vault's too) or outside it, to
@@ -1643,7 +1816,7 @@ async fn import_fingerprints(vs: VS<'_>, root: String, paths: Vec<String>, job: 
                     return Err("stopped".into());
                 }
                 let p = PathBuf::from(p);
-                out.push(if p.starts_with(&root) { ctx.fingerprint(&p) } else { dupes::file_fingerprint(&p) }.ok());
+                out.push(if staged::is_staged(&p) { staged_fingerprint(&p) } else if p.starts_with(&root) { ctx.fingerprint(&p) } else { dupes::file_fingerprint(&p) }.ok());
             }
             Ok(out)
         })
@@ -1669,7 +1842,7 @@ async fn import_files(vs: VS<'_>, root: String, items: Vec<ImportItem>, job: Opt
 
 fn import_all(vs: &VaultLock, root: PathBuf, items: Vec<ImportItem>, job: Option<String>, on_progress: tauri::ipc::Channel<VaultProgress>) -> Result<Vec<Option<String>>, String> {
     let (_job, ctl) = control(job.as_deref());
-    let total_bytes: u64 = items.iter().filter_map(|it| std::fs::metadata(&it.src).ok()).map(|m| m.len()).sum();
+    let total_bytes: u64 = items.iter().filter_map(|it| staged::size_of(Path::new(&it.src))).sum();
     let mut bytes = 0u64;
     let mut out = Vec::with_capacity(items.len());
     for (i, it) in items.iter().enumerate() {
@@ -1679,12 +1852,12 @@ fn import_all(vs: &VaultLock, root: PathBuf, items: Vec<ImportItem>, job: Option
             break;
         }
         let dest_dir = resolve(&root, &it.dest);
-        let placed = if src.starts_with(&root) {
+        let placed = if src.starts_with(&root) && !staged::is_staged(&src) {
             with_ctx(vs, &root, |ctx| ctx.move_group(std::slice::from_ref(&src), &dest_dir)).map(|v| v[0].clone())
         } else {
             copy_in(vs, &root, &src, &dest_dir)
         };
-        bytes += std::fs::metadata(&src).map(|m| m.len()).unwrap_or(0);
+        bytes += staged::size_of(&src).unwrap_or(0);
         out.push(placed.ok().map(|p| p.to_string_lossy().into_owned()));
     }
     let _ = on_progress.send(VaultProgress { done: items.len(), total: items.len(), bytes, total_bytes, current: String::new() });
@@ -1709,7 +1882,14 @@ fn copy_in(vs: &VaultLock, root: &Path, src: &Path, dest_dir: &Path) -> Result<P
     if vaulted {
         let sealed = {
             let g = vs.read().unwrap_or_else(|p| p.into_inner());
-            g.as_ref().filter(|v| v.root == root).ok_or("vault is locked")?.seal(src)?
+            let v = g.as_ref().filter(|v| v.root == root).ok_or("vault is locked")?;
+            if staged::is_staged(src) {
+                // A download: from its key to the vault's, never in the clear between.
+                let mtime = std::fs::metadata(src).and_then(|m| m.modified()).ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_millis() as u64).unwrap_or(0);
+                v.keys().seal_stream(&mut staged::open(src)?, mtime)?
+            } else {
+                v.seal(src)?
+            }
         };
         let mut g = vs.write().unwrap_or_else(|p| p.into_inner());
         let v = g.as_mut().filter(|v| v.root == root).ok_or("vault is locked")?;
@@ -1731,7 +1911,16 @@ fn copy_plain(src: &Path, dest_dir: &Path) -> Result<PathBuf, String> {
         k += 1;
     }
     std::fs::create_dir_all(dest_dir).map_err(|e| e.to_string())?;
-    std::fs::copy(src, &t).map_err(|e| format!("copy {}: {e}", src.display()))?;
+    if staged::is_staged(src) {
+        // A download: written out through its key.
+        let copied = std::fs::File::create(&t).map_err(|e| e.to_string()).and_then(|mut f| std::io::copy(&mut staged::open(src)?, &mut f).map_err(|e| e.to_string()));
+        if let Err(e) = copied {
+            let _ = std::fs::remove_file(&t);
+            return Err(format!("copy {}: {e}", src.display()));
+        }
+    } else {
+        std::fs::copy(src, &t).map_err(|e| format!("copy {}: {e}", src.display()))?;
+    }
     if let Ok(m) = std::fs::metadata(src).and_then(|m| m.modified())
         && let Ok(f) = std::fs::File::options().write(true).open(&t)
     {
@@ -2945,6 +3134,20 @@ async fn faces_sort(vs: VS<'_>, root: String, labels: faceindex::Labels) -> Resu
     .await
 }
 
+/// Who each of these faces looks most like, if anyone: for the faces put aside, which the sort passes over.
+#[tauri::command]
+async fn faces_like(vs: VS<'_>, root: String, labels: faceindex::Labels, faces: Vec<u64>) -> Result<Vec<faceindex::Match>, String> {
+    let vs = vs.share();
+    blocking(move || {
+        let rootp = PathBuf::from(&root);
+        with_faces(&vs, &rootp, false, |_| ())?;
+        let g = faces_lock();
+        let x = g.as_ref().filter(|x| x.root == rootp).ok_or("the face index changed libraries")?;
+        Ok(x.ix.like(&labels, &faces))
+    })
+    .await
+}
+
 /// Pictures moved (in the app or found moved): their faces go with them.
 #[tauri::command]
 async fn faces_rename(vs: VS<'_>, root: String, pairs: Vec<(String, String)>) -> Result<(), String> {
@@ -3235,10 +3438,31 @@ const MAX_FRAMES: u64 = 4 * 1024 * 1024 * 1024;
 /// An animation: its frames' zip downloaded and unpacked, then played at their timings into an MP4.
 fn find_animation(granted: &[String], headers: &std::collections::BTreeMap<String, String>, anim: &FindAnimation, dir: &Path, ctl: &std::sync::Arc<jobctl::Control>) -> Result<(PathBuf, u64), String> {
     let frames_dir = dir.join("frames");
-    std::fs::create_dir_all(&frames_dir).map_err(|e| e.to_string())?;
     let zip_path = dir.join("frames.zip");
-    let got = plugins::download_to(granted, &anim.zip, headers, &zip_path, |_| ctl.go_on())?;
-    let mut zip = zip::ZipArchive::new(std::fs::File::open(&zip_path).map_err(|e| e.to_string())?).map_err(|e| format!("the frames didn't unpack: {e}"))?;
+    // ffmpeg reads its frames from files and writes a file: those are in the clear for the moment it
+    // takes. However it ends (stopped, a frame missing, ffmpeg failing), they go before this returns;
+    // the video is kept encrypted as the rest.
+    let out = dir.join(safe_file_name(&anim.name));
+    let clear = dir.join(format!("clear-{}", safe_file_name(&anim.name)));
+    let made = animation_in_the_clear(granted, headers, anim, &frames_dir, &zip_path, &clear, ctl);
+    let _ = std::fs::remove_dir_all(&frames_dir);
+    let _ = std::fs::remove_file(&zip_path);
+    let got = match made {
+        Ok(got) => got,
+        Err(e) => {
+            let _ = std::fs::remove_file(&clear);
+            return Err(e);
+        }
+    };
+    staged::seal_file(&clear, &out)?;
+    Ok((out, got))
+}
+
+/// The frames unpacked into `frames_dir` and played into `clear`; how much was downloaded.
+fn animation_in_the_clear(granted: &[String], headers: &std::collections::BTreeMap<String, String>, anim: &FindAnimation, frames_dir: &Path, zip_path: &Path, clear: &Path, ctl: &std::sync::Arc<jobctl::Control>) -> Result<u64, String> {
+    std::fs::create_dir_all(frames_dir).map_err(|e| e.to_string())?;
+    let got = plugins::download_to(granted, &anim.zip, headers, zip_path, |_| ctl.go_on())?;
+    let mut zip = zip::ZipArchive::new(std::io::Cursor::new(staged::read_all(zip_path)?)).map_err(|e| format!("the frames didn't unpack: {e}"))?;
     // A frame not there by its name is taken by its place among the zip's pictures (a platform that
     // keeps the frames but not their names gives them by number).
     let mut pictures: Vec<String> = zip.file_names().filter_map(|n| n.ok()).filter(|n| !n.ends_with('/') && media::classify(Path::new(n.as_ref())) == Some(media::MediaKind::Image)).map(|n| n.into_owned()).collect();
@@ -3262,11 +3486,8 @@ fn find_animation(granted: &[String], headers: &std::collections::BTreeMap<Strin
         }
         frames.push((name, f.delay));
     }
-    let out = dir.join(safe_file_name(&anim.name));
-    edit::frames_to_mp4(&frames_dir, &frames, &out, ctl)?;
-    let _ = std::fs::remove_dir_all(&frames_dir);
-    let _ = std::fs::remove_file(&zip_path);
-    Ok((out, got))
+    edit::frames_to_mp4(frames_dir, &frames, clear, ctl)?;
+    Ok(got)
 }
 
 /// Find's downloads, once Import has them (or they aren't wanted): gone from this computer.
@@ -5427,10 +5648,10 @@ pub fn run() {
                 pdf::bundled_in(dir);
             }
             formerly::adopt_app_folders(app);
-            // Find's downloads waiting for Import are gone with the app: any left (it quit or
-            // crashed while they waited) go now.
+            // Find's downloads waiting for Import are gone with the app, as is the key they were
+            // sealed with: any left (it quit or crashed while they waited) go now.
             if let Ok(dir) = find_staging(app.handle()) {
-                let _ = std::fs::remove_dir_all(dir);
+                staged::set_dir(dir);
             }
             if let Ok(dir) = app.path().app_data_dir() {
                 let _ = DATA_DIR.set(dir);
@@ -5482,6 +5703,25 @@ pub fn run() {
                 responder.respond(reply.body(body).unwrap());
             });
         })
+        // A download waiting for Import, shown in its review: read through its key (see staged.rs).
+        .register_asynchronous_uri_scheme_protocol("staged", |_ctx, request, responder| {
+            if !own_window_asked(request.headers()) {
+                return responder.respond(refused());
+            }
+            let path = PathBuf::from(percent_encoding::percent_decode_str(request.uri().path().trim_start_matches('/')).decode_utf8_lossy().into_owned());
+            let cors = own_cors(request.headers());
+            tauri::async_runtime::spawn_blocking(move || {
+                let (status, mime, body) = match staged::read_all(&path) {
+                    Ok(b) => (200, content_type(&path.to_string_lossy()), b),
+                    Err(e) => (404, "text/plain", e.into_bytes()),
+                };
+                let mut reply = tauri::http::Response::builder().status(status).header("Content-Type", mime).header("Cache-Control", "no-store");
+                if let Some(origin) = cors {
+                    reply = reply.header("Access-Control-Allow-Origin", origin);
+                }
+                responder.respond(reply.body(body).unwrap());
+            });
+        })
         .register_asynchronous_uri_scheme_protocol("vault", |ctx, request, responder| {
             if !own_window_asked(request.headers()) {
                 return responder.respond(refused());
@@ -5510,6 +5750,11 @@ pub fn run() {
             save_library,
             load_history,
             save_history,
+            stats_start,
+            stats_append,
+            stats_tail,
+            stats_save,
+            stats_clear,
             load_cache,
             save_cache,
             scan_unsorted,
@@ -5531,6 +5776,8 @@ pub fn run() {
             drive_info,
             read_benchmark,
             verify_readability,
+            wipe_plan,
+            wipe_drive,
             drive_open_app,
             pdf_pages,
             pdf_comic,
@@ -5598,6 +5845,7 @@ pub fn run() {
             faces_scan,
             faces_mark,
             faces_sort,
+            faces_like,
             faces_rename,
             faces_forget,
             people_load,
@@ -5735,6 +5983,37 @@ mod import_tests {
         assert_eq!(std::fs::read(&b).unwrap(), b"picture");
         assert!(src.is_file());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_download_goes_into_the_library_from_its_key_never_in_the_clear() {
+        let staging = staged::test_dir("import");
+        let src = staging.join("0/001.jpg");
+        std::fs::create_dir_all(src.parent().unwrap()).unwrap();
+        let mut w = staged::Writer::create(&src).unwrap();
+        std::io::Write::write_all(&mut w, b"SECRET-PICTURE from a platform").unwrap();
+        w.finish().unwrap();
+        let lib = std::env::temp_dir().join(format!("ms-import-staged-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&lib);
+        std::fs::create_dir_all(&lib).unwrap();
+        // A plain library: the picture as it was, and the same fingerprint as the file once in.
+        let vs: VaultLock = RwLock::new(None);
+        let plain = copy_in(&vs, &lib, &src, &lib.join("Plain")).unwrap();
+        assert_eq!(std::fs::read(&plain).unwrap(), b"SECRET-PICTURE from a platform");
+        assert_eq!(staged_fingerprint(&src).unwrap(), dupes::file_fingerprint(&plain).unwrap());
+        // A vault: in it, and nowhere on the drive in the clear.
+        let vault_root = lib.join("vaulted");
+        std::fs::create_dir_all(&vault_root).unwrap();
+        let vs: VaultLock = RwLock::new(Some(Vault::create(&vault_root, "passphrase-123").unwrap()));
+        let at = copy_in(&vs, &vault_root, &src, &vault_root.join("Private")).unwrap();
+        let g = vs.read().unwrap();
+        let v = g.as_ref().unwrap();
+        let e = v.entry_by_rel(&media::rel_key(&vault_root, &at)).unwrap();
+        assert_eq!(v.read_all(&e.id).unwrap(), b"SECRET-PICTURE from a platform");
+        let on_disk: Vec<u8> = walkdir::WalkDir::new(&vault_root).into_iter().chain(walkdir::WalkDir::new(&staging)).filter_map(Result::ok).filter(|e| e.file_type().is_file()).flat_map(|e| std::fs::read(e.path()).unwrap()).collect();
+        assert!(!on_disk.windows(14).any(|x| x == b"SECRET-PICTURE"));
+        drop(g);
+        let _ = std::fs::remove_dir_all(&lib);
     }
 }
 
@@ -6048,6 +6327,34 @@ mod document_safety_tests {
         let clear: Vec<String> = fs::read_dir(&root).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).filter(|n| n != vault::VAULT_DIR).collect();
         assert!(clear.is_empty(), "written in the clear: {clear:?}");
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn the_viewing_statistics_are_found_and_cleared_by_name_in_the_clear_and_in_a_vault() {
+        for vaulted in [false, true] {
+            let root = tmp(if vaulted { "stats-vault" } else { "stats-plain" });
+            let vs: VaultLock = RwLock::new(vaulted.then(|| Vault::create(&root, "a long enough passphrase").unwrap()));
+            with_ctx(&vs, &root, |ctx| {
+                ctx.save_meta(STATS, "{}").unwrap();
+                ctx.save_meta(STATS_OPEN, "{}").unwrap();
+                ctx.append_meta_record(&stats_log("2026-12").unwrap(), b"one").unwrap();
+                ctx.append_meta_record(&stats_log("2027-01").unwrap(), b"two").unwrap();
+                // One an earlier version kept by the year, and documents that only begin alike.
+                ctx.append_meta_record("stats.2026", b"old").unwrap();
+                ctx.save_meta("statsother", "{}").unwrap();
+                ctx.save_meta("tags", "{}").unwrap();
+                assert_eq!(stats_docs(ctx), ["stats", "stats.2026", "stats.2026-12", "stats.2027-01", "stats.open"]);
+                stats_docs(ctx).iter().try_for_each(|n| ctx.remove_meta(n)).unwrap();
+                assert!(stats_docs(ctx).is_empty());
+                assert!(ctx.load_meta("tags").unwrap().is_some() && ctx.load_meta("statsother").unwrap().is_some());
+                assert!(ctx.load_meta_records("stats.2026-12").unwrap().is_empty());
+            });
+            let _ = fs::remove_dir_all(&root);
+        }
+        assert!(stats_log("2026-12").is_ok());
+        for bad in ["2026", "2026-1", "../../x", "2026-12/..", "abcd-ef"] {
+            assert!(stats_log(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]

@@ -86,6 +86,20 @@ describe("series, as kept", () => {
   });
 });
 
+describe("a series' order", () => {
+  it("is set whole: Sort shows it so, the picture on show staying on show", async () => {
+    const { ordered, moveIn } = await import("../lib/series");
+    expect(moveIn(["a", "b", "c"], 2, 0)).toEqual(["c", "a", "b"]);
+    expect(ordered([["x", "y"], ["a", "b", "c"]], ["c", "a", "b"])).toEqual([["x", "y"], ["c", "a", "b"]]);
+    const [a, b, c, z] = ["U/a.jpg", "U/b.jpg", "U/c.jpg", "U/z.jpg"].map(pic);
+    useStore.setState({ root: "/vol", library: library({ series: [[a.key, b.key, c.key]] }), queue: [a, b, c, z], index: 1, saveLibrary: vi.fn() } as never);
+    useStore.getState().orderSeries([c.key, a.key, b.key]);
+    expect(useStore.getState().library!.series).toEqual([[c.key, a.key, b.key]]);
+    expect(useStore.getState().queue.map((q) => q.key)).toEqual([c.key, a.key, b.key, z.key]);
+    expect(useStore.getState().queue[useStore.getState().index].key).toBe(b.key);
+  });
+});
+
 describe("series in Sort", () => {
   beforeEach(() => {
     be.restored = [];

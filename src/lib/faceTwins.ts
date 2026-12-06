@@ -66,6 +66,21 @@ export function faceTwins(faces: readonly FaceView[], items: readonly MediaItem[
   return twins;
 }
 
+/**
+ * A list with each face's twins left out (the first of them kept): the same face on two versions of
+ * an album is asked about once, and what is said of it is said of both (`mirrored`). `kept` carries
+ * over from one list to the next (a face kept in one group leaves its twin out of the others).
+ */
+export function oneOfTwins<T>(list: readonly T[], face: (t: T) => number, twins: ReadonlyMap<number, number[]>, kept = new Set<number>()): T[] {
+  if (!twins.size) return [...list];
+  return list.filter((t) => {
+    const f = face(t);
+    if ((twins.get(f) ?? []).some((x) => kept.has(x))) return false;
+    kept.add(f);
+    return true;
+  });
+}
+
 type Said = Pick<PeopleDoc, "faces" | "no" | "not">;
 
 const sameFace = (a: Said["faces"][string] | undefined, b: Said["faces"][string] | undefined) => a === b || (!!a && !!b && a.p === b.p && !!a.ok === !!b.ok && !!a.auto === !!b.auto);

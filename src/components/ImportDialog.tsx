@@ -4,7 +4,7 @@ import { ArrowLeft, Books, Copy, File as FileIcon, FolderOpen, Plus, Tray, X } f
 import { Modal } from "./Modal";
 import { Select } from "./Select";
 import { useStore } from "../store";
-import { api, fileSrc } from "../lib/api";
+import { api, fileSrc, stagedSrc } from "../lib/api";
 import { PART, albumsWhole, dayOf, exactCopies, filedFolder, folderName, folderUnder, madeFromKnown, partOf, planParts, sizeCandidates, typedFolders, within, type Duplicate, type Incoming } from "../lib/filing";
 import { folderLabel, useOwnFolders } from "./OwnFolderPicker";
 import { useVersions } from "../versionsStore";
@@ -129,7 +129,7 @@ export function ImportDialog() {
       const incoming = await api.importScan(root, sources, library.trashDir);
       if (!incoming.length) {
         useStore.getState().toast("No pictures or videos in what was chosen", "warn");
-        setStep({ at: "choose" });
+        if (!settle()) setStep({ at: "choose" });
         return;
       }
       let dupes: Duplicate[] = [];
@@ -451,7 +451,7 @@ function Review({ incoming, dupes, keep, setKeep, trashDupes, setTrashDupes, onB
             {dupes.map((d) => (
               <label key={d.path} className={`import-dupe ${keep.has(d.path) ? "kept" : ""}`}>
                 <input type="checkbox" checked={keep.has(d.path)} onChange={() => toggle(d.path)} />
-                <span className="import-thumb">{IMAGE.test(d.path) ? <img src={fileSrc(d.path)} alt="" loading="lazy" draggable={false} /> : <FileIcon />}</span>
+                <span className="import-thumb">{IMAGE.test(d.path) ? <img src={from ? stagedSrc(d.path) : fileSrc(d.path)} alt="" loading="lazy" draggable={false} /> : <FileIcon />}</span>
                 <span className="grow ellipsis">
                   <span className="mono small" title={d.path}>
                     {base(d.path)}

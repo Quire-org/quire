@@ -63,7 +63,7 @@ async function show(time: number, paused: boolean, video = fakeVideo()) {
 describe("faces in a video", () => {
   it("are listed in time with their moments; a click goes there, paused, the faces of that frame outlined", async () => {
     setUp();
-    useFaceMode.setState({ on: true, marking: false, picked: null, moment: null });
+    useFaceMode.setState({ on: true, marking: false, picked: [], moment: null });
     const v = await show(0, false);
     expect(v.host.querySelector(".btn .mono")?.textContent).toBe("1"); // one face named, on the bar's button
     const rows = Array.from(document.querySelectorAll(".faces-panel .faces-row")) as HTMLElement[];
@@ -73,7 +73,7 @@ describe("faces in a video", () => {
     expect(Array.from(document.querySelectorAll(".faces-panel button")).some((b) => b.textContent?.includes("Mark a face"))).toBe(false);
     // The second face: to 0:12, paused, picked, and both faces of that frame outlined.
     await act(async () => rows[1].click());
-    expect([v.video.currentTime, v.video.paused, useFaceMode.getState().picked]).toEqual([12, true, 22]);
+    expect([v.video.currentTime, v.video.paused, useFaceMode.getState().picked]).toEqual([12, true, [22]]);
     await v.rerender(12, true);
     const boxes = Array.from(document.querySelectorAll(".face-box")) as HTMLElement[];
     expect(boxes.map((b) => b.textContent)).toEqual(["2", "3"]);
@@ -92,17 +92,17 @@ describe("faces in a video", () => {
 
   it("opened from People, the video is at the face's moment, paused, the face picked", async () => {
     setUp();
-    useFaceMode.setState({ on: false, marking: false, picked: null, moment: null });
+    useFaceMode.setState({ on: false, marking: false, picked: [], moment: null });
     atItsMoment(face(21, 12, 0.6));
-    expect(useFaceMode.getState()).toMatchObject({ on: true, picked: 21 });
+    expect(useFaceMode.getState()).toMatchObject({ on: true, picked: [21] });
     const v = await show(0, false);
     expect([v.video.currentTime, v.video.paused]).toEqual([12, true]);
-    expect(useFaceMode.getState()).toMatchObject({ picked: 21, moment: null });
+    expect(useFaceMode.getState()).toMatchObject({ picked: [21], moment: null });
     expect(document.querySelector(".faces-row.active")?.textContent).toContain("0:12");
     v.unmount();
     // A face in a picture opens the picture as before.
-    useFaceMode.setState({ on: false, picked: null, moment: null });
+    useFaceMode.setState({ on: false, picked: [], moment: null });
     atItsMoment({ ...face(30, 0, 0.1), at: undefined });
-    expect(useFaceMode.getState()).toMatchObject({ on: false, picked: null, moment: null });
+    expect(useFaceMode.getState()).toMatchObject({ on: false, picked: [], moment: null });
   });
 });

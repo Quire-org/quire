@@ -14,7 +14,7 @@ import { dialogOpen, isTypingTarget } from "../lib/hotkeys";
 import { useTags } from "../tagsStore";
 import { usePeople } from "../peopleStore";
 import { useArtists } from "../artistsStore";
-import { COLS, GROUPS, KINDS, MOBILE_KINDS, NARROW_COLS, PRESETS, RANDOM_BOARD, canMosaic, move, narrow, readingOrder, resize, type Block, type BlockFilter, type BlockType, type FolderFilter, type HomeDoc, type HomeSticker, MINE, GALLERY_KINDS } from "../home/board";
+import { BREAKDOWNS, CHART_SHAPES, DEFAULT_CHART, DEFAULT_NUMBERS, MEASURES, type Breakdown, type Measure, type StatChart, type StatLine, COLS, GROUPS, KINDS, MOBILE_KINDS, NARROW_COLS, PRESETS, RANDOM_BOARD, canMosaic, move, narrow, readingOrder, resize, type Block, type BlockFilter, type BlockType, type FolderFilter, type HomeDoc, type HomeSticker, MINE, GALLERY_KINDS } from "../home/board";
 import { homeCols, useHome } from "../home/store";
 import { HOME_DEVICE, IS_MOBILE } from "../lib/platform";
 import { actionOf, BlockBody, canShuffle, defaultSearches, defaultShortcuts, useBlockTitle, useBoards, usePool, useSalt, useSharedPanels, useShortcutOptions } from "../home/blocks";
@@ -579,7 +579,34 @@ function BlockSettings({ block, title, onDone }: { block: Block; title: string; 
           </div>
         </div>
       )}
-      {k.sourced && <BlockFilters block={block} />}
+      {block.type === "source" && (
+        <div className="home-field">
+          <span className="label">Which first</span>
+          <div className="btn-group">
+            <button className={`btn sm ${block.order === "random" ? "ghost" : "active"}`} onClick={() => set({ order: undefined })} title="The newest first">
+              Newest
+            </button>
+            <button className={`btn sm ${block.order === "random" ? "active" : "ghost"}`} onClick={() => set({ order: "random" })} title="A random handful, with a button for others">
+              Random
+            </button>
+          </div>
+        </div>
+      )}
+      {block.type === "stat" && (
+        <div className="home-field">
+          <span className="label">Shows</span>
+          <div className="btn-group">
+            <button className={`btn sm ${block.chart ? "ghost" : "active"}`} onClick={() => set({ chart: undefined })} title="Figures, as many as you add">
+              Numbers
+            </button>
+            <button className={`btn sm ${block.chart ? "active" : "ghost"}`} onClick={() => set({ chart: block.chart ?? DEFAULT_CHART })} title="The library split up: a pie, bars or a line">
+              A chart
+            </button>
+          </div>
+        </div>
+      )}
+      {block.type === "stat" && (block.chart ? <ChartSettings block={block} chart={block.chart} /> : <NumbersSettings block={block} />)}
+      {k.sourced && (block.type !== "stat" || (block.chart && BREAKDOWNS[block.chart.of].filtered)) && <BlockFilters block={block} />}
       {block.type === "picture" && block.pinned && (
         <button className="btn sm" onClick={() => set({ pinned: undefined })}>
           Let it change each day
@@ -609,6 +636,120 @@ function BlockSettings({ block, title, onDone }: { block: Block; title: string; 
         </button>
       </div>
     </div>
+  );
+}
+
+/** Numbers: each its measure, as a count or a share, its own words under it, and the pictures it counts. */
+function NumbersSettings({ block }: { block: Block }) {
+  const lines = block.numbers ?? DEFAULT_NUMBERS;
+  const set = (numbers: StatLine[]) => useHome.getState().updateBlock(block.id, { numbers });
+  const patch = (id: string, p: Partial<StatLine>) => set(lines.map((l) => (l.id === id ? { ...l, ...p } : l)));
+  return (
+    <div className="home-field">
+      <span className="label">Numbers</span>
+      {lines.map((l) => {
+        const m = MEASURES[l.measure];
+        return (
+          <div key={l.id} className="home-stat-line">
+            <div className="row">
+              <Select compact value={l.measure} onChange={(v) => patch(l.id, { measure: v as Measure, share: undefined, period: undefined })} options={(Object.keys(MEASURES) as Measure[]).map((id) => ({ value: id, label: MEASURES[id].name }))} />
+              {m.share && (
+                <div className="btn-group">
+                  <button className={`btn sm ${l.share ? "ghost" : "active"}`} onClick={() => patch(l.id, { share: undefined })} title="How many">
+                    123
+                  </button>
+                  <button className={`btn sm ${l.share ? "active" : "ghost"}`} onClick={() => patch(l.id, { share: true })} title="As a share">
+                    %
+                  </button>
+                </div>
+              )}
+              {l.measure === "time" && (
+                <Select
+                  compact
+                  value={l.period ?? ""}
+                  onChange={(v) => patch(l.id, { period: (v || undefined) as StatLine["period"] })}
+                  options={[
+                    { value: "", label: "In all" },
+                    { value: "month", label: "This month" },
+                    { value: "week", label: "This week" },
+                  ]}
+                />
+              )}
+              <span className="grow" />
+              <button className="btn sm ghost" onClick={() => set(lines.filter((x) => x.id !== l.id))} title="Take this number off" aria-label="Take this number off">
+                <X />
+              </button>
+            </div>
+            <input className="input" defaultValue={l.caption ?? ""} placeholder={`Under it: ${l.share && m.share ? m.share : m.caption}`} onBlur={(e) => patch(l.id, { caption: e.target.value.trim() || undefined })} onKeyDown={(e) => (e.stopPropagation(), e.key === "Enter" && e.currentTarget.blur())} />
+            {m.filtered && (
+              <details className="home-stat-filter">
+                <summary className="small dim">Of which pictures{l.filter && Object.keys(l.filter).length ? " (narrowed)" : ": all"}</summary>
+                <FilterEditor label="Counts" filter={l.filter} onChange={(filter) => patch(l.id, { filter })} />
+              </details>
+            )}
+          </div>
+        );
+      })}
+      <button className="btn sm" onClick={() => set([...lines, { id: Math.random().toString(36).slice(2, 8), measure: "pictures" }])}>
+        <Plus /> Another number
+      </button>
+    </div>
+  );
+}
+
+/** A chart: what it splits the library by, and drawn how. */
+function ChartSettings({ block, chart }: { block: Block; chart: StatChart }) {
+  const types = useTags((t) => t.data?.types);
+  const set = (p: Partial<StatChart>) => useHome.getState().updateBlock(block.id, { chart: { ...chart, ...p } });
+  useEffect(() => void useTags.getState().load(), []);
+  return (
+    <>
+      <div className="home-field">
+        <span className="label">Shows</span>
+        <Select value={chart.of} onChange={(v) => set({ of: v as Breakdown, as: CHART_SHAPES[v as Breakdown][0] })} options={(Object.keys(BREAKDOWNS) as Breakdown[]).map((id) => ({ value: id, label: BREAKDOWNS[id].name }))} />
+      </div>
+      <div className="home-field">
+        <span className="label">As</span>
+        <div className="btn-group">
+          {CHART_SHAPES[chart.of].map((as) => (
+            <button key={as} className={`btn sm ${chart.as === as ? "active" : "ghost"}`} onClick={() => set({ as })}>
+              {{ pie: "A pie", bars: "Bars", line: "A line" }[as]}
+            </button>
+          ))}
+        </div>
+      </div>
+      {BREAKDOWNS[chart.of].sized && (
+        <div className="home-field">
+          <span className="label">Measured by</span>
+          <div className="btn-group">
+            <button className={`btn sm ${chart.bytes ? "ghost" : "active"}`} onClick={() => set({ bytes: undefined })}>
+              How many
+            </button>
+            <button className={`btn sm ${chart.bytes ? "active" : "ghost"}`} onClick={() => set({ bytes: true })}>
+              Room on the drive
+            </button>
+          </div>
+        </div>
+      )}
+      {chart.of === "tags" && (types?.length ?? 0) > 0 && (
+        <div className="home-field">
+          <span className="label">Tag folder</span>
+          <Select value={chart.tagType ?? types![0]} onChange={(v) => set({ tagType: v })} options={types!.map((t) => ({ value: t, label: t }))} />
+        </div>
+      )}
+      {chart.of === "people" && (
+        <div className="home-field">
+          <span className="label">Who</span>
+          <div className="btn-group">
+            {([undefined, "person", "character"] as const).map((who) => (
+              <button key={who ?? "all"} className={`btn sm ${chart.who === who ? "active" : "ghost"}`} onClick={() => set({ who })}>
+                {who === "person" ? "People" : who === "character" ? "Characters" : "Everyone"}
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
+    </>
   );
 }
 
@@ -681,7 +822,6 @@ function BlockFilters({ block }: { block: Block }) {
     <FilterEditor
       label="Pictures"
       filter={block.filter}
-      defaults={block.type === "favourites" ? { minRating: 8 } : {}}
       onChange={(filter) => useHome.getState().updateBlock(block.id, { filter })}
     />
   );

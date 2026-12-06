@@ -23,7 +23,7 @@
       }
     ],
     "security": {
-      "csp": "default-src 'self'; img-src 'self' asset: http://asset.localhost vault: http://vault.localhost thumb: http://thumb.localhost blob: data:; media-src 'self' asset: http://asset.localhost vault: http://vault.localhost blob:; style-src 'self' 'unsafe-inline'; font-src 'self' data:; connect-src 'self' ipc: http://ipc.localhost vault: http://vault.localhost; frame-src msplugin: http://msplugin.localhost",
+      "csp": "default-src 'self'; img-src 'self' asset: http://asset.localhost vault: http://vault.localhost thumb: http://thumb.localhost staged: http://staged.localhost blob: data:; media-src 'self' asset: http://asset.localhost vault: http://vault.localhost blob:; style-src 'self' 'unsafe-inline'; font-src 'self' data:; connect-src 'self' ipc: http://ipc.localhost vault: http://vault.localhost; frame-src msplugin: http://msplugin.localhost",
       "assetProtocol": {
         "enable": true,
         "scope": {

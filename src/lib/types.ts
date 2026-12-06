@@ -190,6 +190,8 @@ export interface LibrarySettings {
   slideshow?: { interval: number; hideUi: boolean };
   pageTurns?: boolean;
   seriesTogether?: boolean;
+  /** Viewing statistics kept (lib/stats); on unless false. */
+  stats?: boolean;
   boardPictures?: "copy" | "link";
   /** How a new photo or note on a board is held up (null: neither). */
   boardFix?: { kind: "pin" | "tape"; where: "one" | "top" | "all" } | null;
@@ -354,6 +356,36 @@ export interface VerifyResult {
   cancelled: boolean;
 }
 
+/** What wiping the library's drive would do (see wipe.rs), and whether it may. */
+export interface WipePlan {
+  mount: string;
+  fileSystem: string | null;
+  totalBytes: number;
+  freeBytes: number;
+  wholeRefused: string | null;
+  keepVaultRefused: string | null;
+  goneFiles: number;
+  goneBytes: number;
+  goneTop: string[];
+  goneMore: number;
+  keptTop: string[];
+  journaled: boolean;
+}
+
+export interface WipeProgress {
+  phase: "delete" | "names" | "format" | "fill" | "clean";
+  done: number;
+  total: number;
+}
+
+export interface WipeResult {
+  mount: string;
+  deleted: number;
+  written: number;
+  stopped: boolean;
+  left: string[];
+}
+
 export interface MoveResult {
   moved: [string, string][];
   item: MediaItem;
@@ -488,6 +520,8 @@ export interface FacesSorted {
   matches: { face: number; person: string; score: number }[];
   /** Faces given a person but not checked that are like none of their others (`score`: the closest). */
   doubts?: { face: number; person: string; score: number }[];
+  /** Faces said not to be someone, with how close the closest of that person's faces is (`score`), the closest first. */
+  turnedDown?: { face: number; person: string; score: number }[];
   /** `scores`: how close each face is to its group as a whole, in the order of `faces`. */
   groups: { kind: "photo" | "drawn"; faces: number[]; scores: number[] }[];
 }

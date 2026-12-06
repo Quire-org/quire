@@ -29,4 +29,5 @@ import "./themes/midnight.css";
 import "./themes/sunset.css";
 import "./themes/gallery.css";
 import "./themes/manga.css";
+import "./themes/paper.css";
 import "./app.css";

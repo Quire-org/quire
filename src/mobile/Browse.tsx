@@ -217,7 +217,7 @@ export function MobileBrowse() {
                       <Stack /> {members.length}
                     </span>
                   )}
-                  <Thumb item={it} eager aspect={p.ratio} onAspect={layout === "masonry" ? onAspect : undefined} rating={ratings[it.key]} label={it.targetId ? targetName[it.targetId] : undefined} selected={members.every((m) => selected.has(m.key))} onClick={() => onTile(i)} />
+                  <Thumb item={it} eager seenIn="browse" aspect={p.ratio} onAspect={layout === "masonry" ? onAspect : undefined} rating={ratings[it.key]} label={it.targetId ? targetName[it.targetId] : undefined} selected={members.every((m) => selected.has(m.key))} onClick={() => onTile(i)} />
                 </div>
               );
             })}

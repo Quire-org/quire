@@ -75,6 +75,13 @@ export const THEME_SOUNDS: Record<string, ThemeSounds> = {
     lowpass: 2400,
     cues: { open: ["select_005"], close: ["select_002", 0.6], select: ["click_001"], toggle: ["click_001"], error: ["error_008"], rate: ["click_001"], move: ["select_007"], trash: ["back_003"] },
   },
+  // Paper: a sheet set down, softly; only what is thrown away is torn.
+  paper: {
+    gain: 0.4,
+    pitch: 0.85,
+    lowpass: 1800,
+    cues: { open: ["back_002", 0.5], close: ["back_002", 0.3], select: ["click_005", 0.6], toggle: ["click_001"], error: ["error_007"], rate: ["click_001"], move: ["back_004"], trash: ["scratch_004", 0.6] },
+  },
   // Ghost: less than that.
   ghost: {
     gain: 0.3,

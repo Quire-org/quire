@@ -20,14 +20,10 @@ export type BlockType =
   | "shared"
   | "reading"
   | "viewed"
-  | "newest"
   | "last"
   | "jumpin"
   | "onthisday"
-  | "random"
-  | "favourites"
   | "source"
-  | "unseen"
   | "slideshow"
   | "picture"
   | "scrapbook"
@@ -37,7 +33,78 @@ export type BlockType =
   | "drive"
   | "backup"
   | "shortcuts"
-  | "theme";
+  | "theme"
+  | "stat";
+
+/** What a number on the Home counts. */
+export type Measure = "pictures" | "videos" | "albums" | "size" | "viewed" | "read" | "time" | "people" | "characters" | "tags" | "artists";
+/**
+ * One number of a statistic: what it counts, of which pictures (its own filters), as the count
+ * or as a share (of the library's, for pictures and videos; of the pictures counted, for viewed; of
+ * the albums, for read), under its own words. `period`: time spent over the last week or month only.
+ */
+export interface StatLine {
+  id: string;
+  measure: Measure;
+  share?: boolean;
+  caption?: string;
+  filter?: BlockFilter;
+  period?: "week" | "month";
+}
+/** What a chart splits the library by. */
+export type Breakdown = "types" | "folders" | "ratings" | "added" | "tags" | "people" | "artists" | "kinds" | "time";
+/** A chart: what it splits by, drawn how; `bytes`: by room on the drive, not by how many; `tagType`: the tag folder shown; `who`: people, characters or both. */
+export interface StatChart {
+  of: Breakdown;
+  as: "pie" | "bars" | "line";
+  bytes?: boolean;
+  tagType?: string;
+  who?: "person" | "character";
+}
+/** The shapes each split can take, the first its own. */
+export const CHART_SHAPES: Record<Breakdown, StatChart["as"][]> = {
+  types: ["pie", "bars"],
+  folders: ["pie", "bars"],
+  ratings: ["bars", "pie"],
+  added: ["line", "bars"],
+  tags: ["bars", "pie"],
+  people: ["bars", "pie"],
+  artists: ["bars", "pie"],
+  kinds: ["pie", "bars"],
+  time: ["line", "bars"],
+};
+export const MEASURES: Record<Measure, { name: string; caption: string; share?: string; filtered?: boolean }> = {
+  pictures: { name: "Pictures", caption: "pictures", share: "of the pictures", filtered: true },
+  videos: { name: "Videos", caption: "videos", share: "of the videos", filtered: true },
+  albums: { name: "Albums", caption: "albums" },
+  size: { name: "Size on the drive", caption: "of pictures and videos", filtered: true },
+  viewed: { name: "Viewed", caption: "viewed", share: "viewed", filtered: true },
+  read: { name: "Albums read", caption: "albums read", share: "of the albums read" },
+  time: { name: "Time spent", caption: "looking", filtered: true },
+  people: { name: "People", caption: "people" },
+  characters: { name: "Characters", caption: "characters" },
+  tags: { name: "Tags", caption: "tags" },
+  artists: { name: "Artists", caption: "artists" },
+};
+export const BREAKDOWNS: Record<Breakdown, { name: string; filtered?: boolean; sized?: boolean }> = {
+  types: { name: "File types", filtered: true, sized: true },
+  folders: { name: "Top folders", filtered: true, sized: true },
+  ratings: { name: "Ratings", filtered: true },
+  added: { name: "Added over time", filtered: true },
+  tags: { name: "Tags, by how much carries each", filtered: true },
+  people: { name: "People, by their pictures", filtered: true },
+  artists: { name: "Artists, by their works", filtered: true },
+  kinds: { name: "People and characters" },
+  time: { name: "Time spent, by week" },
+};
+/** A statistic's numbers as it comes, and the chart it starts with when it is made one. */
+export const DEFAULT_NUMBERS: StatLine[] = [
+  { id: "a", measure: "pictures" },
+  { id: "b", measure: "videos" },
+  { id: "c", measure: "albums" },
+  { id: "d", measure: "people" },
+];
+export const DEFAULT_CHART: StatChart = { of: "types", as: "pie" };
 
 /**
  * Which pictures a block shows: Browse's filters (tags, people, artists, rating, folders, type,
@@ -76,6 +143,11 @@ export interface Block {
   layout?: "mosaic";
   /** Its pictures in at most this many rows, however tall the block: fewer, bigger ones. */
   maxRows?: number;
+  /** Pictures: a random handful of them (shuffled for more); else the newest first. */
+  order?: "random";
+  /** A statistic: the chart it shows; without one, its numbers, one after the other (`DEFAULT_NUMBERS` if none are set). */
+  chart?: StatChart;
+  numbers?: StatLine[];
 }
 
 /** Which folders the Home's pictures may come from: all, all but these, or only these. */
@@ -132,13 +204,14 @@ export const NARROW_COLS = 6;
 export const phoneCols = NARROW_COLS;
 
 /** The kinds of block that can be on a phone's or a tablet's Home: what shows what it can do there. */
-export const MOBILE_KINDS: BlockType[] = ["sort", "findnew", "basket", "shared", "reading", "viewed", "newest", "last", "jumpin", "onthisday", "random", "favourites", "source", "unseen", "slideshow", "picture", "activity", "shortcuts", "theme"];
+export const MOBILE_KINDS: BlockType[] = ["sort", "findnew", "basket", "shared", "reading", "viewed", "last", "jumpin", "onthisday", "source", "slideshow", "picture", "activity", "shortcuts", "theme", "stat"];
 
-export type BlockGroup = "work" | "pickup" | "rediscover" | "status" | "utility";
+export type BlockGroup = "work" | "pickup" | "rediscover" | "stats" | "status" | "utility";
 export const GROUPS: { id: BlockGroup; name: string }[] = [
   { id: "work", name: "Work waiting" },
   { id: "pickup", name: "Pick up" },
   { id: "rediscover", name: "Rediscover" },
+  { id: "stats", name: "Statistics" },
   { id: "status", name: "Status" },
   { id: "utility", name: "Shortcuts" },
 ];
@@ -169,14 +242,10 @@ export const KINDS: Record<BlockType, Kind> = {
   shared: { name: "From extensions", about: "What extensions share on the Home: a panel they fill together, each in a row under its icon.", group: "work", w: 6, h: 3, minW: 2, minH: 2 },
   reading: { name: "Continue reading", about: "The albums you were reading, at the page you got to.", group: "pickup", w: 3, h: 4, minW: 2, minH: 3 },
   viewed: { name: "Recently viewed", about: "What you looked at last.", group: "pickup", w: 6, h: 3, minW: 2, minH: 2 },
-  newest: { name: "Newest", about: "The pictures most lately added or changed.", group: "pickup", w: 6, h: 3, minW: 2, minH: 2, sourced: true },
   last: { name: "Where you were", about: "The screen you were on when you left.", group: "pickup", w: 3, h: 2, minW: 2, minH: 2 },
   jumpin: { name: "Jump in", about: "Saved searches you pick, from any platform: one click runs it in Find.", group: "pickup", w: 4, h: 2, minW: 2, minH: 2 },
   onthisday: { name: "On this day", about: "Pictures from this day in other years.", group: "rediscover", w: 6, h: 4, minW: 3, minH: 2, sourced: true },
-  random: { name: "A random handful", about: "A few pictures picked at random; shuffle for more.", group: "rediscover", w: 6, h: 4, minW: 2, minH: 2, sourced: true },
-  favourites: { name: "Favourites", about: "Pictures you rated highly (8 up, unless its rating filter says).", group: "rediscover", w: 6, h: 4, minW: 2, minH: 2, sourced: true },
-  source: { name: "Pictures you choose", about: "Any pictures, narrowed by Browse's filters (tags, people, artists, rating, folders and more) or one album.", group: "rediscover", w: 4, h: 4, minW: 2, minH: 2, sourced: true },
-  unseen: { name: "Not seen in a while", about: "Pictures you haven't opened in a year or more.", group: "rediscover", w: 6, h: 3, minW: 2, minH: 2, sourced: true },
+  source: { name: "Pictures", about: "Pictures of the library, the newest first or a random handful (shuffle for more), narrowed by Browse's filters (tags, people, artists, rating, folders and more) or one album: your favourites, a person, a folder.", group: "rediscover", w: 6, h: 4, minW: 2, minH: 2, sourced: true },
   slideshow: { name: "Slideshow", about: "One picture at a time, changing slowly; Play opens them full screen.", group: "rediscover", w: 4, h: 5, minW: 2, minH: 3, sourced: true },
   picture: { name: "One picture", about: "A picture you pin, or a new one each day.", group: "rediscover", w: 3, h: 4, minW: 2, minH: 2, sourced: true },
   scrapbook: { name: "Scrapbook", about: "The album covers you made in the Scrapbook.", group: "rediscover", w: 6, h: 4, minW: 2, minH: 3 },
@@ -187,6 +256,7 @@ export const KINDS: Record<BlockType, Kind> = {
   backup: { name: "Backup", about: "When the library was last backed up.", group: "status", w: 3, h: 2, minW: 2, minH: 2 },
   shortcuts: { name: "Shortcuts", about: "Buttons to the screens you use most.", group: "utility", w: 3, h: 3, minW: 2, minH: 2 },
   theme: { name: "Theme", about: "The app's look, each theme shown in its own: pick one here. Its key goes to the next.", group: "utility", w: 4, h: 3, minW: 2, minH: 2 },
+  stat: { name: "A statistic", about: "The library in figures: numbers (pictures, videos, albums, people, tags, size, what you viewed, time spent; as counts or shares, of the pictures you choose), or a chart of it split up (file types, folders, ratings, tags, people, artists, added over time, time spent) as a pie, bars or a line.", group: "stats", w: 4, h: 3, minW: 2, minH: 2, sourced: true },
 };
 
 /**
@@ -220,25 +290,25 @@ export const PRESETS: { id: PresetId; name: string; about: string; blocks: Spot[
   {
     id: "everything",
     name: "Everything",
-    about: "Every kind of block once, to keep what you like.",
+    about: "Every kind of block, to keep what you like.",
     blocks: [
       at("sort", 0, 0, 6, 5),
       at("who", 6, 0, 3, 3),
       at("reading", 9, 0, 3, 3),
       at("onthisday", 6, 3, 6, 5),
       at("activity", 0, 5, 3, 3),
-      at("favourites", 3, 5, 3, 3),
+      at("stat", 3, 5, 3, 3),
       at("findnew", 0, 8, 6, 3),
       at("dupes", 6, 8, 3, 3),
       at("faces", 9, 8, 3, 3),
-      at("random", 0, 11, 6, 4),
+      at("stat", 0, 11, 6, 4, { chart: { of: "types", as: "pie" } }),
       at("slideshow", 6, 11, 3, 4),
       at("picture", 9, 11, 3, 4),
       at("viewed", 0, 15, 6, 3),
-      at("newest", 6, 15, 6, 3),
-      at("unseen", 0, 18, 6, 3),
+      at("source", 6, 15, 6, 3, { title: "Newest" }),
+      at("source", 0, 18, 6, 3, { title: "Favourites", filter: { minRating: 8 }, order: "random" }),
       at("scrapbook", 6, 18, 6, 3),
-      at("source", 0, 21, 4, 3),
+      at("source", 0, 21, 4, 3, { title: "A random handful", order: "random" }),
       at("series", 4, 21, 4, 3),
       at("artists", 8, 21, 4, 3),
       at("import", 0, 24, 3, 2),
@@ -266,7 +336,7 @@ export const PRESETS: { id: PresetId; name: string; about: string; blocks: Spot[
       at("series", 0, 5, 4, 3),
       at("dupes", 4, 5, 4, 3),
       at("faces", 8, 5, 4, 3),
-      at("newest", 0, 8, 8, 3),
+      at("source", 0, 8, 8, 3, { title: "Newest" }),
       at("drive", 8, 8, 4, 2),
       at("backup", 8, 10, 4, 2),
     ],
@@ -280,7 +350,7 @@ export const PRESETS: { id: PresetId; name: string; about: string; blocks: Spot[
       at("scrapbook", 4, 0, 8, 6),
       at("viewed", 0, 6, 8, 3),
       at("last", 8, 6, 4, 3),
-      at("random", 0, 9, 12, 3),
+      at("source", 0, 9, 12, 3, { title: "A random handful", order: "random" }),
     ],
   },
   {
@@ -294,7 +364,7 @@ export const PRESETS: { id: PresetId; name: string; about: string; blocks: Spot[
       at("sort", 0, 7, 6, 4),
       at("dupes", 6, 7, 3, 4),
       at("activity", 9, 7, 3, 4),
-      at("newest", 0, 11, 12, 3),
+      at("source", 0, 11, 12, 3, { title: "Newest" }),
     ],
   },
   {
@@ -304,10 +374,10 @@ export const PRESETS: { id: PresetId; name: string; about: string; blocks: Spot[
     blocks: [
       at("slideshow", 0, 0, 7, 6),
       at("onthisday", 7, 0, 5, 6),
-      at("favourites", 0, 6, 6, 4),
-      at("unseen", 6, 6, 6, 4),
+      at("source", 0, 6, 6, 4, { title: "Favourites", filter: { minRating: 8 }, order: "random" }),
+      at("source", 6, 6, 6, 4, { title: "Rediscover", order: "random" }),
       at("picture", 0, 10, 4, 4),
-      at("random", 4, 10, 8, 4),
+      at("source", 4, 10, 8, 4, { title: "A random handful", order: "random" }),
     ],
   },
 ];
@@ -405,7 +475,29 @@ export function followMoves(doc: HomeDoc, pairs: [string, string][]): HomeDoc {
   return {
     ...doc,
     folders: { ...doc.folders, list: doc.folders.list.map(moved) },
-    blocks: doc.blocks.map((b) => ({ ...b, filter: keyed(b.filter), pinned: b.pinned && moved(b.pinned) })),
+    blocks: doc.blocks.map((b) => ({ ...b, filter: keyed(b.filter), pinned: b.pinned && moved(b.pinned), ...(b.numbers ? { numbers: b.numbers.map((n) => (n.filter ? { ...n, filter: keyed(n.filter) } : n)) } : {}) })),
+    ...(doc.stickers ? { stickers: doc.stickers.map((s) => (s.random?.filter ? { ...s, random: { ...s.random, filter: keyed(s.random.filter) } } : s)) } : {}),
+  };
+}
+
+/**
+ * A board with the tags, people or artists in its filters as they are called now (`to`: an id's new
+ * one, null when it is gone: renamed, merged, moved to another folder, deleted), and its charts' tag
+ * folders (`folder`: a folder's new name, null when it is gone).
+ */
+export function followIds(doc: HomeDoc, of: "tags" | "people" | "artists", to: (id: string) => string | null, folder: (type: string) => string | null = (t) => t): HomeDoc {
+  const list = (ids: string[] | undefined) => ids && [...new Set(ids.flatMap((id) => to(id) ?? []))];
+  const keyed = (f: BlockFilter | undefined): BlockFilter | undefined => {
+    if (!f) return f;
+    if (of !== "tags") return f[of] ? { ...f, [of]: list(f[of]) } : f;
+    return f.tags || f.tagsOut ? { ...f, ...(f.tags ? { tags: list(f.tags) } : {}), ...(f.tagsOut ? { tagsOut: list(f.tagsOut) } : {}) } : f;
+  };
+  return {
+    ...doc,
+    blocks: doc.blocks.map((b) => {
+      const chart = of === "tags" && b.chart?.tagType ? { ...b.chart, tagType: folder(b.chart.tagType) ?? undefined } : b.chart;
+      return { ...b, filter: keyed(b.filter), ...(chart ? { chart } : {}), ...(b.numbers ? { numbers: b.numbers.map((n) => (n.filter ? { ...n, filter: keyed(n.filter) } : n)) } : {}) };
+    }),
     ...(doc.stickers ? { stickers: doc.stickers.map((s) => (s.random?.filter ? { ...s, random: { ...s.random, filter: keyed(s.random.filter) } } : s)) } : {}),
   };
 }
@@ -420,12 +512,20 @@ export function forgetGone(doc: HomeDoc, gone: (key: string) => boolean): HomeDo
   return {
     ...doc,
     folders: { ...doc.folders, list: doc.folders.list.filter((x) => !gone(x)) },
-    blocks: doc.blocks.map((b) => ({ ...b, filter: keep(b.filter), pinned: b.pinned && !gone(b.pinned) ? b.pinned : undefined })),
+    blocks: doc.blocks.map((b) => ({ ...b, filter: keep(b.filter), pinned: b.pinned && !gone(b.pinned) ? b.pinned : undefined, ...(b.numbers ? { numbers: b.numbers.map((n) => (n.filter ? { ...n, filter: keep(n.filter) } : n)) } : {}) })),
     ...(doc.stickers ? { stickers: doc.stickers.map((s) => (s.random?.filter ? { ...s, random: { ...s.random, filter: keep(s.random.filter) } } : s)) } : {}),
   };
 }
 
 /** A board as kept, made current: a block's one source (before filters) becomes its filter. */
+/** The kinds of block that Pictures took the place of, and how each is set up as one. */
+const MERGED: Record<string, { title: string; as: Partial<Block>; filter?: BlockFilter }> = {
+  newest: { title: "Newest", as: {} },
+  random: { title: "A random handful", as: { order: "random" } },
+  favourites: { title: "Favourites", as: { order: "random" }, filter: { minRating: 8 } },
+  unseen: { title: "Rediscover", as: { order: "random" } },
+};
+
 export function upgrade(doc: HomeDoc): HomeDoc {
   const toFilter = (s: OldSource): BlockFilter | undefined => {
     if (!s.id) return undefined;
@@ -445,7 +545,11 @@ export function upgrade(doc: HomeDoc): HomeDoc {
   };
   return {
     ...doc,
-    blocks: doc.blocks.map((b) => {
+    blocks: doc.blocks.map((was) => {
+      // Newest, a random handful, favourites and not seen in a while were kinds of their own: each is Pictures, set up so.
+      const merged = MERGED[(was as { type: string }).type];
+      // (Its own rating from before filters is taken in below, in place of the one it came with.)
+      const b = merged ? ({ ...was, title: was.title ?? merged.title, ...merged.as, type: "source", ...(merged.filter && (was as { minRating?: number }).minRating == null ? { filter: { ...merged.filter, ...was.filter } } : {}) } as Block) : was;
       // "Hide when empty" is gone: it left holes in the board.
       const { hideEmpty: _gone, ...kept } = b as Block & { hideEmpty?: boolean };
       const old = kept as Block & { source?: OldSource; minRating?: number };
@@ -525,7 +629,7 @@ export function pickStable<T extends { key: string }>(items: T[], n: number, see
 export const today = (now = new Date()) => now.getFullYear() * 1000 + Math.floor((now.getTime() - new Date(now.getFullYear(), 0, 1).getTime()) / 86_400_000);
 
 /** The kinds that show a grid of pictures, which can be a mosaic instead. */
-export const MOSAIC_KINDS: BlockType[] = ["viewed", "newest", "onthisday", "random", "favourites", "source", "unseen"];
+export const MOSAIC_KINDS: BlockType[] = ["viewed", "onthisday", "source"];
 /** A mosaic needs room for a few pictures of each shape: a block at least this many cells. */
 export const MOSAIC_MIN = { w: 4, h: 3 };
 export const canMosaic = (b: Block) => MOSAIC_KINDS.includes(b.type) && b.w >= MOSAIC_MIN.w && b.h >= MOSAIC_MIN.h;

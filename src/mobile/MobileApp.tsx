@@ -23,6 +23,7 @@ import { useStore, type Screen } from "../store";
 import { themes } from "../themes";
 import { MobileAlbums } from "./Albums";
 import { MobileArtists } from "./Artists";
+import { MobilePeople } from "./People";
 import { MobileBrowse } from "./Browse";
 import { useLock, watchApp } from "./lifecycle";
 import { MobileLock } from "./Lock";
@@ -35,9 +36,9 @@ import { MobileWelcome } from "./Welcome";
 let startupHandled = false;
 
 /** The screens a phone or tablet has; a way to any other (a person's name in Info, say) stays where it is. */
-const HERE = new Set<Screen>(["welcome", "home", "viewer", "browse", "albums", "tags", "artists", "scrapbook", "find", "activity"]);
+const HERE = new Set<Screen>(["welcome", "home", "viewer", "browse", "albums", "tags", "people", "artists", "scrapbook", "find", "activity"]);
 /** The screens a picture opened from one lies over: still there, as they were, behind it. */
-const UNDER = new Set<Screen>(["browse", "albums", "tags", "artists"]);
+const UNDER = new Set<Screen>(["browse", "albums", "tags", "people", "artists"]);
 
 /** The library last open, its folder opened again (or, on the simulator, the one given by QUIRE_ROOT). */
 async function reopen() {
@@ -101,6 +102,7 @@ export default function MobileApp() {
             {shown === "browse" && <MobileBrowse />}
             {shown === "albums" && <MobileAlbums />}
             {shown === "tags" && <MobileTags />}
+            {shown === "people" && <MobilePeople />}
             {shown === "artists" && <MobileArtists />}
             {shown === "scrapbook" && <MobileScrapbook />}
             {shown === "find" && <Find />}

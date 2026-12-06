@@ -188,12 +188,16 @@ pub struct Group {
 }
 
 #[derive(Serialize, Debug, Default)]
+#[serde(rename_all = "camelCase")]
 pub struct Sorted {
     /// Faces no one has named that are close enough to a person to go with them.
     pub matches: Vec<Match>,
     /// Faces given a person, not checked, that are like none of their others (the score: how close
     /// the closest of them is): perhaps someone else, so they don't stand for them until checked.
     pub doubts: Vec<Match>,
+    /// Faces the user said aren't someone, each with how close the closest of that person's faces
+    /// is: a no worth another look when it is close.
+    pub turned_down: Vec<Match>,
     /// The rest, in groups of two or more alike, biggest group first.
     pub groups: Vec<Group>,
 }
@@ -205,6 +209,51 @@ const EXEMPLARS: usize = 32;
 const REFERENCE: usize = 64;
 /// At most this many faces of each kind are grouped at once (the best of them): the rest wait for the next look.
 const GROUPED: usize = 4000;
+
+/// The faces that stand for each person when matching (the user's own first, then the biggest), and
+/// the doubts: one given them, not checked, that is like none of their others (a tagged picture's
+/// only face being someone else's, say) doesn't stand for them, as it would bring in more like it.
+fn standing<'l, 'f>(labels: &'l Labels, by_id: &HashMap<u64, &'f Face>) -> (Vec<(&'l str, Vec<&'f Face>)>, Vec<Match>) {
+    let mut people: HashMap<&str, Vec<(&Face, bool)>> = HashMap::new();
+    for (f, p, said) in &labels.assigned {
+        if let Some(face) = by_id.get(f) {
+            people.entry(p.as_str()).or_default().push((face, *said));
+        }
+    }
+    let mut doubts = Vec::new();
+    let exemplars = people
+        .into_iter()
+        .map(|(p, mut faces)| {
+            faces.sort_by(|a, b| b.1.cmp(&a.1).then(b.0.size.cmp(&a.0.size)));
+            let reference: Vec<&Face> = faces.iter().take(REFERENCE).map(|(f, _)| *f).collect();
+            let mut stand = Vec::new();
+            for (f, said) in faces {
+                let closest = reference.iter().filter(|r| r.id != f.id && r.kind == f.kind).map(|r| r.dot(f)).fold(None, |m: Option<(f32, usize)>, s| Some(m.map_or((s, 1), |(b, n)| (b.max(s), n + 1))));
+                match closest {
+                    Some((best, n)) if !said && n >= 2 && best < f.kind.same() => doubts.push(Match { face: f.id, person: p.to_string(), score: best }),
+                    _ => stand.push(f),
+                }
+            }
+            (p, stand.into_iter().take(EXEMPLARS).collect())
+        })
+        .collect();
+    (exemplars, doubts)
+}
+
+/// How close the closest of a person's standing faces is to a face (of its kind, itself aside).
+fn closest(ex: &[&Face], f: &Face) -> Option<f32> {
+    ex.iter().filter(|e| e.kind == f.kind && e.id != f.id).map(|e| e.dot(f)).reduce(f32::max)
+}
+
+/// Something worked out for each face, shared out over the cores, in order: every face against
+/// everyone's faces is most of the work.
+fn over_cores<'f, T: Send>(faces: &[&'f Face], each: impl Fn(&&'f Face) -> T + Sync) -> Vec<T> {
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
+    std::thread::scope(|s| {
+        let parts: Vec<_> = faces.chunks(faces.len().div_ceil(threads).max(512)).map(|part| s.spawn(|| part.iter().map(&each).collect::<Vec<_>>())).collect();
+        parts.into_iter().flat_map(|h| h.join().expect("a matching thread doesn't fail")).collect()
+    })
+}
 
 impl FaceIndex {
     /// A picture looked at: its faces, in place of any it had.
@@ -306,41 +355,26 @@ impl FaceIndex {
     /// Faces close to a person named already, and the rest in groups alike. Drawn faces waiting to be
     /// looked at again with the newer model are left out: their numbers don't compare.
     pub fn sort(&self, labels: &Labels) -> Sorted {
-        let current = |f: &&Face| !(f.kind == Kind::Drawn && self.redo.contains(&f.key));
-        let by_id: HashMap<u64, &Face> = self.faces.iter().filter(current).map(|f| (f.id, f)).collect();
+        let by_id: HashMap<u64, &Face> = self.faces.iter().filter(|f| self.current(f)).map(|f| (f.id, f)).collect();
         let assigned: HashSet<u64> = labels.assigned.iter().map(|(f, _, _)| *f).collect();
         let no: HashSet<u64> = labels.no.iter().copied().collect();
         let mut not: HashMap<u64, HashSet<&str>> = HashMap::new();
         for (f, p) in &labels.not {
             not.entry(*f).or_default().insert(p.as_str());
         }
-        // Each person's faces: the user's own first, then the biggest.
-        let mut people: HashMap<&str, Vec<(&Face, bool)>> = HashMap::new();
-        for (f, p, said) in &labels.assigned {
-            if let Some(face) = by_id.get(f) {
-                people.entry(p.as_str()).or_default().push((face, *said));
+        let (exemplars, doubts) = standing(labels, &by_id);
+        let mut out = Sorted { doubts, ..Default::default() };
+        // Each no with how like them the face is all the same (said twice, it is one no).
+        let of: HashMap<&str, &Vec<&Face>> = exemplars.iter().map(|(p, ex)| (*p, ex)).collect();
+        for (f, people) in &not {
+            let Some(face) = by_id.get(f) else { continue };
+            for p in people {
+                if let Some(score) = of.get(p).and_then(|ex| closest(ex, face)) {
+                    out.turned_down.push(Match { face: *f, person: p.to_string(), score });
+                }
             }
         }
-        let mut out = Sorted::default();
-        // The faces that stand for each person. One not checked that is like none of their others
-        // (a tagged picture's only face being someone else's, say) doesn't: it would bring in more
-        // like it. It is a doubt, to check.
-        let exemplars: Vec<(&str, Vec<&Face>)> = people
-            .into_iter()
-            .map(|(p, mut faces)| {
-                faces.sort_by(|a, b| b.1.cmp(&a.1).then(b.0.size.cmp(&a.0.size)));
-                let reference: Vec<&Face> = faces.iter().take(REFERENCE).map(|(f, _)| *f).collect();
-                let mut stand = Vec::new();
-                for (f, said) in faces {
-                    let closest = reference.iter().filter(|r| r.id != f.id && r.kind == f.kind).map(|r| r.dot(f)).fold(None, |m: Option<(f32, usize)>, s| Some(m.map_or((s, 1), |(b, n)| (b.max(s), n + 1))));
-                    match closest {
-                        Some((best, n)) if !said && n >= 2 && best < f.kind.same() => out.doubts.push(Match { face: f.id, person: p.to_string(), score: best }),
-                        _ => stand.push(f),
-                    }
-                }
-                (p, stand.into_iter().take(EXEMPLARS).collect())
-            })
-            .collect();
+        out.turned_down.sort_by(|a, b| b.score.total_cmp(&a.score).then(a.face.cmp(&b.face)));
         // The faces the user said aren't each person (the biggest, so many): a face more like one of
         // those than like any of theirs isn't theirs either (a sister's other pictures, once one is
         // turned down).
@@ -358,7 +392,7 @@ impl FaceIndex {
         for (f, ps) in &labels.ruled_out {
             not.entry(*f).or_default().extend(ps.iter().map(String::as_str));
         }
-        let open: Vec<&Face> = self.faces.iter().filter(current).filter(|f| !assigned.contains(&f.id) && !no.contains(&f.id)).collect();
+        let open: Vec<&Face> = self.faces.iter().filter(|f| self.current(f) && !assigned.contains(&f.id) && !no.contains(&f.id)).collect();
         // Close to one of the person's faces, and a second one agreeing that it's them (where they
         // have two): one face alone, perhaps a wrong one, doesn't bring others in. And not as close to
         // a face said not to be them. Close enough: `joins`, or `same` when the tagger names them in
@@ -382,13 +416,7 @@ impl FaceIndex {
                 })
                 .max_by(|a, b| a.1.total_cmp(&b.1))
         };
-        // Every open face against everyone's faces is most of the work: shared out over the cores, in
-        // order.
-        let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
-        let best: Vec<Option<(&str, f32)>> = std::thread::scope(|s| {
-            let parts: Vec<_> = open.chunks(open.len().div_ceil(threads).max(512)).map(|part| s.spawn(|| part.iter().map(&best_of).collect::<Vec<_>>())).collect();
-            parts.into_iter().flat_map(|h| h.join().expect("a matching thread doesn't fail")).collect()
-        });
+        let best = over_cores(&open, best_of);
         let mut matched = HashSet::new();
         for (f, b) in open.iter().zip(best) {
             if let Some((p, s)) = b {
@@ -404,6 +432,33 @@ impl FaceIndex {
         }
         out.groups.sort_by_key(|g| std::cmp::Reverse(g.faces.len()));
         out
+    }
+
+    /// Drawn faces waiting to be looked at again with the newer model are left out of matching:
+    /// their numbers don't compare.
+    fn current(&self, f: &Face) -> bool {
+        !(f.kind == Kind::Drawn && self.redo.contains(&f.key))
+    }
+
+    /// Who each of these faces looks most like, where it is as close to one of someone's faces as
+    /// one person's are to each other: for the faces put aside, which the sort passes over.
+    pub fn like(&self, labels: &Labels, faces: &[u64]) -> Vec<Match> {
+        let by_id: HashMap<u64, &Face> = self.faces.iter().filter(|f| self.current(f)).map(|f| (f.id, f)).collect();
+        let (exemplars, _) = standing(labels, &by_id);
+        let mut not: HashMap<u64, HashSet<&str>> = HashMap::new();
+        for (f, p) in &labels.not {
+            not.entry(*f).or_default().insert(p.as_str());
+        }
+        let asked: Vec<&Face> = faces.iter().filter_map(|f| by_id.get(f).copied()).collect();
+        let best = over_cores(&asked, |f| {
+            exemplars
+                .iter()
+                .filter(|(p, _)| !not.get(&f.id).is_some_and(|n| n.contains(p)))
+                .filter_map(|(p, ex)| closest(ex, f).map(|s| (*p, s)))
+                .max_by(|a, b| a.1.total_cmp(&b.1))
+                .filter(|(_, s)| *s >= f.kind.same())
+        });
+        asked.iter().zip(best).filter_map(|(f, b)| b.map(|(p, score)| Match { face: f.id, person: p.to_string(), score })).collect()
     }
 
     /* ---------- on disk: "MSF1", the length of a JSON header, the header, then the faces ---------- */
@@ -692,6 +747,28 @@ mod tests {
         assert_eq!(suggested(&lena(vec![])), vec![4, 5, 6], "Mia's pictures look like Lena's");
         // One of Mia's turned down: the other goes too, Lena's own new one stays.
         assert_eq!(suggested(&lena(vec![(4, "lena".into())])), vec![6]);
+    }
+
+    #[test]
+    fn a_no_is_kept_with_how_like_them_the_face_is_and_a_face_put_aside_can_say_who_it_is_like() {
+        let mut ix = FaceIndex::default();
+        for (i, by) in [0.05, 0.1, 0.15].iter().enumerate() {
+            ix.put(&format!("lena{i}.jpg"), stamp(), vec![found(Kind::Photo, vec_of(0, 1, *by))]);
+        }
+        // 4: almost her; 5: no one like her; 6: a drawing, never compared with photos.
+        ix.put("near.jpg", stamp(), vec![found(Kind::Photo, vec_of(0, 2, 0.1))]);
+        ix.put("far.jpg", stamp(), vec![found(Kind::Photo, vec_of(7, 8, 0.1))]);
+        ix.put("drawn.jpg", stamp(), vec![found(Kind::Drawn, vec_of(0, 1, 0.1))]);
+        let lena = |no: Vec<u64>, not: Vec<u64>| Labels { assigned: (1..=3).map(|f| (f, "lena".to_string(), true)).collect(), no, not: not.into_iter().map(|f| (f, "lena".to_string())).collect(), ..Default::default() };
+        // Turned down, the most like her first; the drawing has nothing of hers to be like.
+        let sorted = ix.sort(&lena(vec![], vec![5, 4, 6, 4]));
+        assert_eq!(sorted.turned_down.iter().map(|m| (m.face, m.person.as_str())).collect::<Vec<_>>(), vec![(4, "lena"), (5, "lena")]);
+        assert!(sorted.turned_down[0].score > 0.9 && sorted.turned_down[1].score < 0.2, "{:?}", sorted.turned_down);
+        assert!(sorted.matches.is_empty(), "a no stays a no");
+        // Put aside: the one like her says so, the other says nothing; one said not to be her doesn't either.
+        let like = ix.like(&lena(vec![4, 5], vec![]), &[4, 5, 6, 99]);
+        assert_eq!(like.iter().map(|m| (m.face, m.person.as_str())).collect::<Vec<_>>(), vec![(4, "lena")]);
+        assert!(ix.like(&lena(vec![4], vec![4]), &[4]).is_empty());
     }
 
     #[test]

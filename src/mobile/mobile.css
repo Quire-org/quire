@@ -584,7 +584,8 @@ textarea {
 }
 
 .faces-panel .btn,
-.faces-row {
+.faces-row,
+.name-option {
   min-height: 44px;
 }
 
@@ -1259,6 +1260,24 @@ textarea {
   display: none;
 }
 
+/* Settings stays where it is under a finger: its list and its page scroll up and down only, as Find's do. */
+.settings-nav,
+.settings-page {
+  overflow-x: hidden;
+  overscroll-behavior: contain;
+  touch-action: pan-y;
+}
+
+.settings-nav-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.settings-nav-close {
+  display: none;
+}
+
 @media (max-width: 699px) {
   .settings-screen {
     display: block !important;
@@ -1277,13 +1296,14 @@ textarea {
     display: none;
   }
 
+  /* The list of pages: the screen Settings opens on, a page going back to it. */
   .settings-nav {
     position: fixed;
     top: 0;
     bottom: 0;
     left: 0;
     z-index: 30;
-    width: min(86vw, 320px);
+    width: 100%;
     padding-top: calc(14px + env(safe-area-inset-top));
     padding-bottom: calc(14px + env(safe-area-inset-bottom));
   }
@@ -1293,6 +1313,10 @@ textarea {
     padding: env(safe-area-inset-top) 12px calc(12px + env(safe-area-inset-bottom));
     overflow-y: auto;
     -webkit-overflow-scrolling: touch;
+  }
+
+  .settings-nav-close {
+    display: inline-flex;
   }
 
   .settings-page h1 {
@@ -1308,5 +1332,241 @@ textarea {
     top: calc(5px + env(safe-area-inset-top));
     right: 6px;
     z-index: 2;
+  }
+}
+
+/* ---------- People on a phone: everyone named, round, with how much waits to be reviewed ---------- */
+.m-people-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(104px, 1fr));
+  gap: 14px 8px;
+}
+
+.m-person {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  align-items: center;
+  min-width: 0;
+  padding: 4px 0;
+  color: var(--fg);
+  font: inherit;
+  text-align: center;
+  background: none;
+  border: 0;
+}
+
+.m-person-name {
+  display: -webkit-box;
+  max-width: 100%;
+  overflow: hidden;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+}
+
+.m-review {
+  width: calc(100% - 16px);
+  min-height: 44px;
+  margin: 8px;
+  justify-content: center;
+}
+
+/* ---------- Suggestions, one at a time: right is a yes, left a no ---------- */
+.swipe-deck {
+  position: fixed;
+  inset: 0;
+  z-index: 95;
+  display: flex;
+  flex-direction: column;
+  padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left);
+  overscroll-behavior: contain;
+  background: var(--bg);
+  /* The room the picture has: the screen less the head, the caption and the buttons. */
+  --swipe-pic: calc(100dvh - 300px - env(safe-area-inset-top) - env(safe-area-inset-bottom));
+}
+
+.swipe-head {
+  display: flex;
+  flex: none;
+  gap: 8px;
+  align-items: center;
+  padding: 6px 12px 6px 6px;
+}
+
+.swipe-title {
+  flex: 1;
+  min-width: 0;
+  font-weight: 700;
+}
+
+.swipe-stage {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  margin: 4px 14px;
+}
+
+.swipe-card {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  align-items: center;
+  justify-content: center;
+  padding: 12px;
+  overflow: hidden;
+  touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
+  background: var(--bg-2);
+  transition: transform 180ms ease-out;
+  will-change: transform;
+}
+
+.swipe-card.held {
+  transition: none;
+}
+
+.swipe-card.next {
+  transform: scale(0.96);
+  opacity: 0.6;
+}
+
+.swipe-card.off {
+  pointer-events: none;
+  animation: swipe-off 220ms ease-in forwards;
+}
+
+.swipe-card.off.yes {
+  --to: 130vw;
+  --turn: 14deg;
+}
+
+.swipe-card.off.no {
+  --to: -130vw;
+  --turn: -14deg;
+}
+
+@keyframes swipe-off {
+  from {
+    transform: translateX(var(--from, 0));
+  }
+
+  to {
+    transform: translateX(var(--to)) rotate(var(--turn));
+    opacity: 0;
+  }
+}
+
+.swipe-pic {
+  position: relative;
+  flex: none;
+  max-width: 100%;
+  height: var(--swipe-pic);
+}
+
+.swipe-pic[style] {
+  height: auto;
+}
+
+.swipe-pic img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+  object-fit: contain;
+  border-radius: calc(var(--radius) / 2);
+}
+
+.swipe-caption {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  align-items: center;
+  max-width: 100%;
+  text-align: center;
+  overflow-wrap: anywhere;
+}
+
+.swipe-stamp {
+  position: absolute;
+  top: 18px;
+  padding: 2px 12px;
+  font-size: 22px;
+  font-weight: 800;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  pointer-events: none;
+  background: var(--bg);
+  border: 3px solid currentcolor;
+  border-radius: calc(var(--radius) / 2);
+}
+
+.swipe-stamp.yes {
+  left: 18px;
+  color: var(--ok);
+  transform: rotate(-10deg);
+}
+
+.swipe-stamp.no {
+  right: 18px;
+  color: var(--danger);
+  transform: rotate(10deg);
+}
+
+.swipe-done {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+  text-align: center;
+}
+
+.swipe-foot {
+  display: flex;
+  flex: none;
+  gap: 28px;
+  align-items: center;
+  justify-content: center;
+  padding: 10px 12px 14px;
+}
+
+.swipe-btn {
+  display: grid;
+  place-items: center;
+  width: 64px;
+  height: 64px;
+  font-size: 26px;
+  background: var(--bg-2);
+  border: 2px solid currentcolor;
+  border-radius: 999px;
+}
+
+.swipe-btn.yes {
+  color: var(--ok);
+}
+
+.swipe-btn.no {
+  color: var(--danger);
+}
+
+.swipe-btn:disabled {
+  opacity: 0.35;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .swipe-card {
+    transition: none;
+  }
+
+  .swipe-card.off {
+    animation-duration: 1ms;
   }
 }

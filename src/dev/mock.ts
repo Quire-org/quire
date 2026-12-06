@@ -90,6 +90,7 @@ let items: MediaItem[] = seed.map((e) => toItem(e.files.map((f) => `${ROOT}/${f}
 const emptyDirs = new Set<string>();
 let pickCount = 0;
 let mockVault = { exists: false, unlocked: false, remembered: false };
+let mockStats: { text: string | null; open: boolean; logs: Record<string, string[]> } = { text: null, open: false, logs: {} };
 // The local engine's models, as `quire-engine --models` lists them (plugins' own join them, `declareOwn`).
 const mockModels: { id: string; kind: string; name: string; note: string; size: number | null; downloaded: boolean }[] = [
   { id: "base", kind: "base", name: "Text finder and clean-up", note: "Finds text and balloons in pictures, paints the original text out and letters new text in. Needed with every text reader and language model.", size: 767_871_972, downloaded: true },
@@ -787,6 +788,27 @@ async function invoke(cmd: string, args: Record<string, unknown> = {}): Promise<
       // For the end-to-end tests: every still fingerprinted (as the duplicate check would have).
       // In the demo, the example library's (its copies and look-alikes found at once).
       return E2E || DEMO ? { version: 1, sigs: Object.fromEntries(items.filter((i) => i.kind !== "video").map((i) => [i.key, { size: i.size, modified: i.modified, image: DEMO ? demoSig(i) : mockSig(i) }])) } : null;
+    case "stats_start":
+      // The viewing statistics, kept while the preview is open: the summary as last saved, and each month's batches.
+      return { text: mockStats.text, open: mockStats.open, months: Object.keys(mockStats.logs) };
+    case "stats_append":
+      if (args.first) mockStats.open = true;
+      (mockStats.logs[String(args.month)] ??= []).push(String(args.batch));
+      return null;
+    case "stats_tail":
+      return (mockStats.logs[String(args.month)] ?? []).slice(Number(args.from));
+    case "stats_save":
+      mockStats.text = String(args.text);
+      mockStats.open = false;
+      return null;
+    case "stats_clear":
+      mockStats = { text: null, open: false, logs: {} };
+      return null;
+    case "wipe_plan":
+      // The made-up drive is a card of its own with no vault on it: the whole of it can be wiped, nothing can be kept.
+      return { mount: "/Volumes/CANON_64", fileSystem: "exfat", totalBytes: 64e9, freeBytes: 41e9, wholeRefused: null, keepVaultRefused: "Encrypt the library first: there is no vault on this drive to keep.", goneFiles: 0, goneBytes: 0, goneTop: [], goneMore: 0, keptTop: [], journaled: false };
+    case "wipe_drive":
+      throw "mock: nothing is wiped in the preview";
     case "load_history":
       return history;
     case "save_history":
@@ -956,7 +978,18 @@ async function invoke(cmd: string, args: Record<string, unknown> = {}): Promise<
       const out = sorted.map(([label, faces]) => ({ kind: kindOf(label), faces: [...faces], scores: faces.map((f) => 0.8 + ((f * 13) % 18) / 100) }));
       const intruder = out[0] && sorted.slice(1).find(([label]) => kindOf(label) === out[0].kind)?.[1][0];
       if (out[0] && intruder) (out[0].faces.push(intruder), out[0].scores.push(0.31), out[1].faces.splice(out[1].faces.indexOf(intruder), 1), out[1].scores.pop());
-      return { matches, doubts, groups: out.filter((g) => g.faces.length >= 2) };
+      // A no keeps how like them the face is: one of the same made-up person is very, another isn't.
+      const turnedDown = l.not.filter(([, p]) => labelsOf.has(p)).map(([f, p]) => ({ face: f, person: p, score: mockFaceLabel.get(f) === mostOf(p) ? 0.82 : 0.12 + ((f * 7) % 20) / 100 })).sort((a, b) => b.score - a.score);
+      return { matches, doubts, turnedDown, groups: out.filter((g) => g.faces.length >= 2) };
+    }
+    case "faces_like": {
+      // A face put aside looks like whoever has most faces of the same made-up person.
+      const l = args.labels as { assigned: [number, string, boolean][] };
+      const personOf = new Map(l.assigned.map(([f, p]) => [mockFaceLabel.get(f)!, p]));
+      return (args.faces as number[]).flatMap((f) => {
+        const p = personOf.get(mockFaceLabel.get(f) ?? "");
+        return p ? [{ face: f, person: p, score: 0.5 + ((f * 11) % 40) / 100 }] : [];
+      });
     }
     case "faces_scan":
       return 0;

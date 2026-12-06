@@ -25,23 +25,37 @@ beforeEach(() => {
 describe("the basket, for a platform whose works are albums", () => {
   beforeEach(() => useFinders.setState({ finders: { p: { pluginId: "p", albums: true } as never } }));
 
-  it("brings a work in whole as an album, or only the pages picked from it, each a single picture", () => {
+  it("keeps a work's ticked pages, still an album unless said otherwise", async () => {
+    const { importAsOf } = await import("../findStore");
     const f = useFind.getState();
     // Known from a list as one page; from its own page as thirty, with tags and its artist.
     f.toggleBasket(work(1));
     f.setPages(work(30, { tags: [{ name: "sea", translated: null }], author: { id: "kaze", name: "Kaze", account: "kaze" }, language: "ja" }), [4, 2]);
-    expect(entry()).toMatchObject({ only: [2, 4], album: false, pages: 30, author: { id: "kaze" }, language: "ja" });
+    expect(entry()).toMatchObject({ only: [2, 4], pages: 30, author: { id: "kaze" }, language: "ja" });
+    expect(importAsOf(entry(), true)).toBe("album");
     // A list's say again (one page, no tags) doesn't undo what its own page said.
     f.setPages(work(1), [2, 4, 7]);
     expect(entry()).toMatchObject({ only: [2, 4, 7], pages: 30, tags: [{ name: "sea" }] });
+    // Tick none: nothing kept while choosing; Tick all: every page again.
     f.setPages(work(30), []);
+    expect(entry()?.only).toEqual([]);
+    f.setPages(work(30), null);
     expect(entry()?.only).toBeUndefined();
-    expect(entry()?.album).toBeUndefined();
   });
 
-  it("keeps not being an album, when said", () => {
-    useFind.getState().setAlbum(work(30), false);
-    expect(entry()?.album).toBe(false);
+  it("comes in as an album, a series, or single pictures with series among them", async () => {
+    const { importAsOf } = await import("../findStore");
+    const f = useFind.getState();
+    f.setImportAs(work(30), "singles");
+    expect(importAsOf(entry(), true)).toBe("singles");
+    f.setImportAs(work(30), "series");
+    expect(importAsOf(entry(), true)).toBe("series");
+    // Series marked among its pages: it comes in as single pictures, those series among them.
+    f.setSeries(work(30), [[0, 1, 2], [5, 6], [9]]);
+    expect(entry()).toMatchObject({ as: "singles", series: [[0, 1, 2], [5, 6]] });
+    // A page left out leaves its series; a series of one is none.
+    f.setPages(work(30), Array.from({ length: 30 }, (_, i) => i).filter((i) => i !== 6));
+    expect(entry()?.series).toEqual([[0, 1, 2]]);
   });
 });
 

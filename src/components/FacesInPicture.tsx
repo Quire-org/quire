@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEven
 import { createPortal } from "react-dom";
 import { Check, CircleNotch, Selection, UserFocus, X } from "@phosphor-icons/react";
 import { selectCurrent, useStore } from "../store";
-import { faceKind, kindOfFace, toggleFaceMode, useFaceMode, usePeople, type Person, type PersonKind } from "../peopleStore";
+import { faceKind, kindOfFace, pickFace, toggleFaceMode, useFaceMode, usePeople, type Person, type PersonKind } from "../peopleStore";
 import { FaceCrop, NameField } from "../screens/People";
 import { usePillsBottom } from "./PluginPanel";
 import { useTags } from "../tagsStore";
@@ -15,7 +15,8 @@ import type { FaceView, MediaItem } from "../lib/types";
  * Faces in the picture on show (⇧P): each outlined on it with who it is, named or put right with a
  * click; one the scan missed marked by dragging over it (looked for there alone, close up; in a
  * drawing the part marked is the face if none is found); and who is in it with no face to show it.
- * One person can have several faces in a picture (a manga page shows them panel after panel).
+ * One person can have several faces in a picture (a manga page shows them panel after panel): each
+ * click picks one more (again: puts it back), and the name given is all of theirs.
  *
  * A video's faces were each seen in a frame at a moment: listed in time, a click goes to that moment
  * and pauses there, the faces of that frame outlined on it. Marking a missed face is for pictures.
@@ -115,7 +116,7 @@ export function FaceLayer({ itemKey }: { itemKey: string }) {
         .mark(item, area)
         .then((found) => {
           if (useStore.getState().queue[useStore.getState().index]?.key !== item.key) return;
-          if (found.length) useFaceMode.setState({ marking: false, picked: found[0].id });
+          if (found.length) useFaceMode.setState({ marking: false, picked: [found[0].id] });
           else useStore.getState().toast("No face found there: drag a little wider around it", "warn");
         })
         .catch((err) =>
@@ -152,19 +153,19 @@ export function FaceLayer({ itemKey }: { itemKey: string }) {
 
 const box = (r: readonly number[]) => ({ left: `${r[0] * 100}%`, top: `${r[1] * 100}%`, width: `${(r[2] - r[0]) * 100}%`, height: `${(r[3] - r[1]) * 100}%` });
 
-/** The faces outlined, each with who it is (or its number in the list), a click picking it. */
-function FaceBoxes({ here, picked }: { here: { face: FaceView; person?: Person; guess?: Person; n: number }[]; picked: number | null }) {
+/** The faces outlined, each with who it is (or its number in the list), a click picking it (with any picked already). */
+function FaceBoxes({ here, picked }: { here: { face: FaceView; person?: Person; guess?: Person; n: number }[]; picked: number[] }) {
   return (
     <>
       {here.map(({ face, person, guess, n }) => (
         <button
           key={face.id}
-          className={`face-box ${person ? "named" : guess ? "guess" : ""} ${picked === face.id ? "picked" : ""}`}
+          className={`face-box ${person ? "named" : guess ? "guess" : ""} ${picked.includes(face.id) ? "picked" : ""}`}
           style={box(face.bbox)}
           onMouseDown={(e) => e.stopPropagation()}
-          onClick={(e) => (e.stopPropagation(), useFaceMode.setState({ picked: picked === face.id ? null : face.id, marking: false }))}
+          onClick={(e) => (e.stopPropagation(), pickFace(face.id))}
           onDoubleClick={(e) => e.stopPropagation()}
-          title={person ? person.name : guess ? `Looks like ${guess.name}: click to say` : "Who is it? Click to name"}
+          title={person ? person.name : guess ? `Looks like ${guess.name}: click to say` : "Who is it? Click to name (click more faces to name them together)"}
         >
           <span className="face-box-label mono">{person ? person.name : guess ? `${guess.name}?` : n}</span>
         </button>
@@ -215,7 +216,7 @@ export function FacesPanel({ videoRef }: { videoRef?: RefObject<HTMLVideoElement
     if (!show || !current) return;
     let live = true;
     setAdding(false);
-    useFaceMode.setState({ picked: null, marking: false });
+    useFaceMode.setState({ picked: [], marking: false });
     setLooking(!IS_MOBILE);
     const people = usePeople.getState();
     (IS_MOBILE ? people.load() : people.scanOne(current))
@@ -236,7 +237,7 @@ export function FacesPanel({ videoRef }: { videoRef?: RefObject<HTMLVideoElement
   useEffect(() => {
     const m = useFaceMode.getState().moment;
     if (!show || !current || !video || m?.key !== current.key) return;
-    useFaceMode.setState({ moment: null, picked: m.face });
+    useFaceMode.setState({ moment: null, picked: [m.face] });
     const v = videoRef?.current;
     if (!v) return;
     if (v.readyState >= 1) showMoment(v, m.at);
@@ -244,13 +245,13 @@ export function FacesPanel({ videoRef }: { videoRef?: RefObject<HTMLVideoElement
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [show, key]);
 
-  // Esc steps back (the face picked, then marking, then the faces) before the viewer has it.
+  // Esc steps back (the faces picked, then marking, then the faces) before the viewer has it.
   useEffect(() => {
     if (!show) return;
     const onKey = (e: KeyboardEvent) => {
       if (e.key !== "Escape" || isTypingTarget(e.target)) return;
       const m = useFaceMode.getState();
-      if (m.picked !== null) useFaceMode.setState({ picked: null });
+      if (m.picked.length) useFaceMode.setState({ picked: [] });
       else if (m.marking) useFaceMode.setState({ marking: false });
       else useFaceMode.setState({ on: false });
       e.preventDefault();
@@ -263,7 +264,23 @@ export function FacesPanel({ videoRef }: { videoRef?: RefObject<HTMLVideoElement
   if (!show || !current || !doc) return null;
   const item = current;
   const p = usePeople.getState();
-  const one = here.find((h) => h.face.id === picked);
+  const ones = here.filter((h) => picked.includes(h.face.id));
+  const ids = ones.map((h) => h.face.id);
+  const unpick = () => useFaceMode.setState({ picked: [] });
+  // What all those picked share: who they look like (none named yet), or whose they are now.
+  const guess = ones.length && ones.every((h) => !h.person && h.guess?.id === ones[0].guess?.id) ? ones[0].guess : undefined;
+  const whose = ones.length && ones.every((h) => h.person?.id === ones[0].person?.id) ? ones[0].person : undefined;
+  const unnamed = here.filter((h) => !h.person).map((h) => h.face.id);
+  /** Those picked are this person's: each no longer who it was said to be, a photo's faces and a drawing's apart (a name is a person's or a character's). */
+  const nameThem = (name: string) => {
+    const was = new Map<string, number[]>();
+    for (const h of ones) if (h.person && h.person.name.toLowerCase() !== name.toLowerCase()) was.set(h.person.id, [...(was.get(h.person.id) ?? []), h.face.id]);
+    for (const [person, faces] of was) p.notThem(faces, person);
+    for (const kind of ["person", "character"] as const) {
+      const faces = ones.filter((h) => kindOfFace(h.face) === kind).map((h) => h.face.id);
+      if (faces.length) p.name(faces, name, null, [], true);
+    }
+  };
   const drawn = here.length ? here.filter((h) => h.face.kind === "drawn").length * 2 >= here.length : tagged === "drawn";
   const present = (doc.present?.[item.key] ?? []).map((id) => doc.people[id]).filter(Boolean);
   const status = looking
@@ -275,13 +292,13 @@ export function FacesPanel({ videoRef }: { videoRef?: RefObject<HTMLVideoElement
         ? "Not looked at yet: faces are found on your computer."
         : "Not looked at yet."
       : here.length
-        ? `${here.length} face${here.length === 1 ? "" : "s"}: ${IS_MOBILE ? "tap" : "click"} one to ${video ? "see it in its frame and " : ""}say who it is.`
+        ? `${here.length} face${here.length === 1 ? "" : "s"}: ${IS_MOBILE ? "tap" : "click"} one to ${video ? "see it in its frame and " : ""}say who it is${here.length > 1 ? ", or several to name them together" : ""}.`
         : "No faces found.";
-  // A face picked: in a video, at its moment, paused there.
+  // A face picked (with any picked already), or put back: in a video, at its moment, paused there.
   const pick = (face: FaceView) => {
-    const next = picked === face.id ? null : face.id;
-    useFaceMode.setState({ picked: next, marking: false });
-    if (next !== null && face.at != null) showMoment(videoRef?.current, face.at);
+    const adding = !picked.includes(face.id);
+    pickFace(face.id);
+    if (adding && face.at != null) showMoment(videoRef?.current, face.at);
   };
 
   return createPortal(
@@ -301,7 +318,7 @@ export function FacesPanel({ videoRef }: { videoRef?: RefObject<HTMLVideoElement
       {here.length > 0 && (
         <div className="faces-list">
           {here.map(({ face, person, guess }, i) => (
-            <button key={face.id} className={`faces-row ${picked === face.id ? "active" : ""}`} onClick={() => pick(face)}>
+            <button key={face.id} className={`faces-row ${picked.includes(face.id) ? "active" : ""}`} onClick={() => pick(face)}>
               <FaceCrop face={face} size={32} className="round" />
               <span className="ellipsis grow">{person ? person.name : guess ? <span className="dim">{guess.name}?</span> : <span className="faint">Face {i + 1}: who?</span>}</span>
               {face.at != null && <span className="faces-row-at mono faint small" title="The frame where this face was clearest">{formatTime(face.at)}</span>}
@@ -310,42 +327,55 @@ export function FacesPanel({ videoRef }: { videoRef?: RefObject<HTMLVideoElement
           ))}
         </div>
       )}
+      {unnamed.length > 1 && unnamed.some((id) => !picked.includes(id)) && (
+        <button className="btn sm ghost" onClick={() => useFaceMode.setState({ picked: unnamed, marking: false })} title="All the faces with no name yet, to name together (one character many times on a page)">
+          Pick the {unnamed.length} not named
+        </button>
+      )}
 
-      {one && (
+      {ones.length > 0 && (
         <div className="faces-naming">
-          {one.face.at != null && <div className="faint small">Shown on its clearest frame, at {formatTime(one.face.at)}. It may appear at other moments too.</div>}
-          {one.guess && (
-            <button className="btn sm accent" onClick={() => (p.accept([one.face.id], one.guess!.id), useFaceMode.setState({ picked: null }))}>
-              <Check /> Yes, {one.guess.name}
+          {ones.length > 1 && (
+            <div className="row">
+              <b className="grow">{ones.length} faces picked</b>
+              <button className="btn sm ghost" onClick={unpick}>
+                Unpick
+              </button>
+            </div>
+          )}
+          {ones.length === 1 && ones[0].face.at != null && <div className="faint small">Shown on its clearest frame, at {formatTime(ones[0].face.at)}. It may appear at other moments too.</div>}
+          {guess && (
+            <button className="btn sm accent" onClick={() => (p.accept(ids, guess.id), unpick())}>
+              <Check /> Yes, {guess.name}
+              {ones.length > 1 && `: all ${ones.length}`}
             </button>
           )}
+          {/* On a phone the keyboard waits for a tap in the box: it would cover the faces still to pick. */}
           <NameField
-            key={one.face.id}
-            kind={kindOfFace(one.face)}
-            placeholder={one.person ? `Someone else, not ${one.person.name}?` : undefined}
+            kind={kindOfFace(ones[0].face)}
+            focus={!IS_MOBILE}
+            refocus={ones.length}
+            placeholder={ones.length > 1 ? `Who are these ${ones.length}?` : whose ? `Someone else, not ${whose.name}?` : undefined}
             onDone={(name) => {
-              if (name) {
-                if (one.person && name.toLowerCase() !== one.person.name.toLowerCase()) p.notThem([one.face.id], one.person.id);
-                p.name([one.face.id], name, null, [], true);
-              }
-              useFaceMode.setState({ picked: null });
+              if (name) nameThem(name);
+              unpick();
             }}
           />
           <div className="row">
-            {one.person && (
-              <button className="btn sm ghost" onClick={() => (p.notThem([one.face.id], one.person!.id), useFaceMode.setState({ picked: null }))} title={`Not ${one.person.name}: left unnamed, and never found for them again`}>
-                Not {one.person.name}
+            {whose && (
+              <button className="btn sm ghost" onClick={() => (p.notThem(ids, whose.id), unpick())} title={`Not ${whose.name}: left unnamed, and never found for them again`}>
+                Not {whose.name}
               </button>
             )}
-            <button className="btn sm ghost" onClick={() => (p.dismiss([one.face.id]), useFaceMode.setState({ picked: null }))} title="Not a face, or not one to name">
-              Not a face
+            <button className="btn sm ghost" onClick={() => (p.dismiss(ids), unpick())} title="Not a face, or not one to name">
+              Not {ones.length > 1 ? "faces" : "a face"}
             </button>
           </div>
         </div>
       )}
 
       {!video && !IS_MOBILE && (
-        <button className={`btn sm ${marking ? "active" : "ghost"}`} onClick={() => useFaceMode.setState({ marking: !marking, picked: null })} title="Drag over a face it missed: it looks there, close up">
+        <button className={`btn sm ${marking ? "active" : "ghost"}`} onClick={() => useFaceMode.setState({ marking: !marking, picked: [] })} title="Drag over a face it missed: it looks there, close up">
           <Selection /> {marking ? "Drag over the face…" : "Mark a face it missed"}
         </button>
       )}

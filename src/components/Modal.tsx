@@ -1,4 +1,4 @@
-import { createContext, useContext, useEffect, type ReactNode } from "react";
+import { createContext, useContext, useEffect, useRef, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { X } from "@phosphor-icons/react";
 import { cue } from "../lib/sounds";
@@ -24,11 +24,13 @@ export function Modal({
     cue("open");
     return () => cue("close");
   }, [asPage]);
-  // Modals close on Escape regardless of which screen is behind them.
+  const backdrop = useRef<HTMLDivElement>(null);
+  // Modals close on Escape regardless of which screen is behind them; one opened over another, only the one on top.
   useEffect(() => {
     if (asPage) return;
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
+      const all = document.querySelectorAll(".modal-backdrop");
+      if (e.key === "Escape" && all[all.length - 1] === backdrop.current) {
         // Only the modal reacts; screen-level Escape handlers on window must not fire too.
         e.stopImmediatePropagation();
         onClose();
@@ -43,7 +45,7 @@ export function Modal({
   // Drawn over everything, not where it is opened: a panel it opens from (a person's suggested
   // faces, say) may clip what is inside it to its own shape, as the themes with cut corners do.
   return createPortal(
-    <div className="modal-backdrop" onMouseDown={(e) => e.target === e.currentTarget && onClose()}>
+    <div className="modal-backdrop" ref={backdrop} onMouseDown={(e) => e.target === e.currentTarget && onClose()}>
       <div className={`modal panel ${wide ? "wide" : ""}`} role="dialog" aria-label={title}>
         <div className="modal-head">
           <h2>{title}</h2>

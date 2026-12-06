@@ -10,7 +10,7 @@ import { useFinders } from "../plugins/find";
 import { useStore, type Screen } from "../store";
 
 /** The screens the phone's Collections tab holds (a tablet lists them in its rail). */
-export const COLLECTIONS: Screen[] = ["albums", "tags", "artists", "scrapbook"];
+export const COLLECTIONS: Screen[] = ["albums", "tags", "people", "artists", "scrapbook"];
 
 function CollectionsSwitch({ current }: { current: Screen }) {
   return (

@@ -152,10 +152,13 @@ const scenes = [
     "people",
     async (page, t) => {
       await press(page, "Escape", "p");
+      if (t.full) {
+        await shows(page, ".roster-person:has-text('Lena') .roster-doubts");
+        t.check((await textOf(page, ".roster-person:has-text('Lena') .roster-doubts")).toLowerCase().includes("1 to check"), "People: a face given someone unlike their others shows as one to check");
+      }
+      // The groups to name are the screen's second part.
+      await press(page, "2");
       t.check(await shows(page, ".who"), "People: Who is this? shows a group");
-      if (!t.full) return;
-      await shows(page, ".roster-person:has-text('Lena') .roster-doubts");
-      t.check((await textOf(page, ".roster-person:has-text('Lena') .roster-doubts")).toLowerCase().includes("1 to check"), "People: a face given someone unlike their others shows as one to check");
     },
   ],
   [
@@ -173,10 +176,12 @@ const scenes = [
   [
     "people-named",
     async (page, t) => {
-      if (!t.full) return;
+      // Back to everyone named, for the steps after.
+      if (!t.full) return press(page, "1");
       await page.locator(".who-actions button", { hasText: /Name|Someone else/ }).first().click();
       await page.keyboard.type("Ines");
       await press(page, "Enter");
+      await press(page, "1");
       t.check(await shows(page, ".roster-person:has-text('Ines')"), "People: naming a group makes the person");
       t.check((await page.locator(".roster-person", { hasText: "Ines" }).count()) === 1, "People: naming a group makes one person");
     },
@@ -212,15 +217,17 @@ const scenes = [
     "person-found",
     async (page, t) => {
       if (!t.full) return;
-      const found = page.locator(".found button", { hasText: "Check them" });
-      if (!t.check(await found.isVisible(), "People: faces found by themselves can be checked")) return;
-      await found.click();
-      t.check(await shows(page, ".found-face"), "People: the found faces are listed");
-      const doubts = page.locator(".found-face.doubt");
-      if (!t.check((await doubts.count()) === 1, "People: the face unlike the rest is listed to check")) return;
-      await t.shot("person-doubt");
-      await doubts.first().locator("button[title^='Not']").click();
-      t.check(await gone(page, ".found-face.doubt"), "People: “not them” takes the doubtful face off");
+      // Their faces to check are their page's second part; their pictures, for the steps after, the first.
+      await press(page, "2");
+      if (t.check(await shows(page, ".found-face"), "People: the found faces are listed")) {
+        const doubts = page.locator(".found-face.doubt");
+        if (t.check((await doubts.count()) === 1, "People: the face unlike the rest is listed to check")) {
+          await t.shot("person-doubt");
+          await doubts.first().locator("button[title^='Not']").click();
+          t.check(await gone(page, ".found-face.doubt"), "People: “not them” takes the doubtful face off");
+        }
+      }
+      await press(page, "1");
     },
   ],
   [

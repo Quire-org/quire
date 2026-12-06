@@ -14,8 +14,8 @@ import { StickerBanner } from "../components/StickerBanner";
 import { FollowButton } from "../components/FollowButton";
 import { ContextMenu, type MenuItem } from "../components/ContextMenu";
 import { ask } from "../components/Confirm";
-import { eachOnce, useStore } from "../store";
-import { albumArtistKey, countsOf, foundOnce, linkedArtist, sameArtists, suggestionsFor, useArtists, type ArtistLink, type ArtistSuggestion, type FoundWork, type LocalArtist, type StyleLike } from "../artistsStore";
+import { eachOnce, loadPref, savePref, useStore } from "../store";
+import { albumArtistKey, countsOf, worksOf, foundOnce, linkedArtist, sameArtists, suggestionsFor, useArtists, type ArtistLink, type ArtistSuggestion, type FoundWork, type LocalArtist, type StyleLike } from "../artistsStore";
 import { SURE_MATCH } from "../lib/findCheck";
 import { useFind, useFindImage, useHave } from "../findStore";
 import { finder as finders_, useFinders, type Finder, type FindArtist, type FindItem } from "../plugins/find";
@@ -105,7 +105,7 @@ function ArtistsSide({ q, setQ, order, setOrder, findRef }: { q: string; setQ: (
       <div className="chips">
         {(["pictures", "name", "newest"] as const).map((o) => (
           <button key={o} className={`btn sm ${order === o ? "active" : ""}`} onClick={() => setOrder(o)}>
-            {{ pictures: "Most pictures", name: "Name", newest: "Newest" }[o]}
+            {{ pictures: "Most works", name: "Name", newest: "Newest" }[o]}
           </button>
         ))}
       </div>
@@ -123,6 +123,9 @@ function ArtistsSide({ q, setQ, order, setOrder, findRef }: { q: string; setQ: (
 
 /* ---------- the roster, with what Find suggests ---------- */
 
+/** What Find suggests, folded to a line: kept on this computer, until it is opened again. */
+const FOLDED_KEY = "quire.artists.suggestionsFolded";
+
 function Roster({ q, order }: { q: string; order: Order }) {
   const doc = useArtists((s) => s.doc)!;
   const setOpen = useArtists((s) => s.setOpen);
@@ -134,8 +137,15 @@ function Roster({ q, order }: { q: string; order: Order }) {
     return (k: string) => m.get(k);
   }, [all]);
   const suggestions = useMemo(() => suggestionsFor(doc, sources ?? {}, present, albumOf), [doc, sources, present, albumOf]);
+  const [folded, setFoldedNow] = useState(() => loadPref(FOLDED_KEY, { v: false }).v);
+  const setFolded = (on: boolean) => (savePref(FOLDED_KEY, { v: on }), setFoldedNow(on));
+  const dismissAll = async () => {
+    const n = suggestions.length;
+    if (await ask({ title: "Dismiss every suggestion", message: `Turn down ${n === 1 ? "this suggestion" : `all ${n} suggestions`}? The pictures stay as they are; they just aren't suggested for an artist again.`, confirm: "Dismiss all" })) useArtists.getState().dismissAll(suggestions);
+  };
   const counts = useMemo(() => countsOf(doc), [doc]);
   const albumCounts = useMemo(() => countsOf(doc, true), [doc]);
+  const works = useMemo(() => worksOf(doc), [doc]);
   const toCheck = useMemo(() => {
     const out = new Map<string, number>();
     for (const f of doc.found ?? []) if (present?.has(f.item) ?? true) out.set(f.artist, (out.get(f.artist) ?? 0) + 1);
@@ -144,18 +154,39 @@ function Roster({ q, order }: { q: string; order: Order }) {
   const list = useMemo(() => {
     const needle = q.trim().toLowerCase();
     const shown = Object.values(doc.artists).filter((a) => !needle || a.name.toLowerCase().includes(needle) || a.links.some((l) => l.account.toLowerCase().includes(needle)));
-    return shown.sort((a, b) => (order === "name" ? a.name.localeCompare(b.name) : order === "newest" ? b.added - a.added : (counts[b.id] ?? 0) - (counts[a.id] ?? 0) || a.name.localeCompare(b.name)));
-  }, [doc, q, order, counts]);
+    return shown.sort((a, b) => (order === "name" ? a.name.localeCompare(b.name) : order === "newest" ? b.added - a.added : (works[b.id] ?? 0) - (works[a.id] ?? 0) || a.name.localeCompare(b.name)));
+  }, [doc, q, order, works]);
 
   return (
     <div className="artists-body">
       {suggestions.length > 0 && !q && (
         <section className="artist-suggestions">
-          <h2>Suggested by what came in from Find</h2>
-          {suggestions.slice(0, 12).map((s) => (
-            <Suggestion key={s.key} s={s} />
-          ))}
-          {suggestions.length > 12 && <div className="small dim">And {suggestions.length - 12} more, after these.</div>}
+          {folded ? (
+            <div className="row dim artist-suggestions-head">
+              <span>
+                {suggestions.length} suggestion{suggestions.length === 1 ? "" : "s"} from what came in with Find
+              </span>
+              <button className="btn sm ghost" onClick={() => setFolded(false)}>
+                Show
+              </button>
+            </div>
+          ) : (
+            <>
+              <div className="row artist-suggestions-head">
+                <h2 className="grow">Suggested by what came in from Find</h2>
+                <button className="btn sm ghost" onClick={() => void dismissAll()} title="Turn every suggestion down: none of them is suggested again">
+                  Dismiss all
+                </button>
+                <button className="btn sm ghost" onClick={() => setFolded(true)} title="Hide the suggestions: they wait in one line, until you show them again" aria-label="Hide the suggestions">
+                  <X />
+                </button>
+              </div>
+              {suggestions.slice(0, 12).map((s) => (
+                <Suggestion key={s.key} s={s} />
+              ))}
+              {suggestions.length > 12 && <div className="small dim">And {suggestions.length - 12} more, after these.</div>}
+            </>
+          )}
         </section>
       )}
       <section>
@@ -186,6 +217,10 @@ function Suggestion({ s }: { s: ArtistSuggestion }) {
   const all = useStore((st) => st.allItems);
   const byKey = useMemo(() => new Map(all.map((i) => [i.key, i])), [all]);
   const items = s.items.map((k) => byKey.get(k)).filter((i): i is MediaItem => !!i);
+  // An album's pages are one album, not so many pictures.
+  const singles = items.filter((i) => !i.albumKey).length;
+  const albums = new Set(items.flatMap((i) => (i.albumKey ? [i.albumKey] : []))).size;
+  const what = [singles || !albums ? `${singles || s.items.length} picture${(singles || s.items.length) === 1 ? "" : "s"}` : "", albums ? `${albums} album${albums === 1 ? "" : "s"}` : ""].filter(Boolean).join(" and ");
   const platform = useFinders((f) => Object.values(f.finders).find((x) => x.platform === s.platform)?.name ?? s.platform);
   return (
     <div className="artist-suggestion panel">
@@ -197,7 +232,7 @@ function Suggestion({ s }: { s: ArtistSuggestion }) {
       <div className="grow artist-suggestion-text">
         <b>{s.artist ? s.artist.name : s.name}</b>
         <span className="small dim">
-          {s.items.length} picture{s.items.length === 1 ? "" : "s"} from {platform}
+          {what} from {platform}
           {s.account ? ` (@${s.account})` : ""}
           {s.artist ? ", without their artist yet" : ""}
         </span>
@@ -238,8 +273,7 @@ export function ArtistCard({ artist, count, albums, toCheck, onOpen }: { artist:
       <span className="artist-card-text">
         <b className="ellipsis">{artist.name}</b>
         <span className="small dim">
-          {count} picture{count === 1 ? "" : "s"}
-          {albums ? ` · ${albums} album${albums === 1 ? "" : "s"}` : ""}
+          {[count || !albums ? `${count} picture${count === 1 ? "" : "s"}` : "", albums ? `${albums} album${albums === 1 ? "" : "s"}` : ""].filter(Boolean).join(" · ")}
           {toCheck > 0 && <span className="artist-to-check"> · {toCheck} of yours to check</span>}
           {artist.links.length ? ` · ${artist.links.map((l) => l.platform).join(", ")}` : ""}
         </span>
@@ -296,8 +330,8 @@ function ArtistPage({ artist }: { artist: LocalArtist }) {
   // Met on another platform too: an artist with a page in common.
   const same = useMemo(() => sameArtists(a.doc, artist.id), [a.doc, artist.id]);
   const join = (other: LocalArtist) => {
-    // The one with an icon is kept (its name and icon stay), else the one with more pictures.
-    const n = countsOf(a.doc);
+    // The one with an icon is kept (its name and icon stay), else the one with more pictures and albums.
+    const n = worksOf(a.doc);
     const keepOther = !!other.avatar !== !!artist.avatar ? !!other.avatar : (n[other.id] ?? 0) > (n[artist.id] ?? 0);
     a.merge(keepOther ? artist.id : other.id, keepOther ? other.id : artist.id);
   };

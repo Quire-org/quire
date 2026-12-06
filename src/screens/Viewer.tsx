@@ -1,3 +1,4 @@
+import { useViewStats } from "../lib/stats";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { ActivityButton } from "../components/Activity";
 import { useShallow } from "zustand/react/shallow";
@@ -89,6 +90,7 @@ export function Viewer() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [albumKey]);
 
+  useViewStats(current, videoRef);
   // Remember what was looked at (after a moment, so flicking past does not count).
   useEffect(() => {
     if (!current) return;

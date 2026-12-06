@@ -1,16 +1,41 @@
-import { useEffect, useMemo, useState, type MouseEvent } from "react";
-import { ArrowLeft, MagnifyingGlass, PencilSimple, Plus, Trash } from "@phosphor-icons/react";
+import { useEffect, useMemo, useRef, useState, type MouseEvent } from "react";
+import { ArrowLeft, Cards, MagnifyingGlass, PencilSimple, Plus, Trash } from "@phosphor-icons/react";
 import { ask, askText } from "../components/Confirm";
 import { renameTagTo } from "../components/TagBits";
 import { AlbumCard } from "../screens/Albums";
 import { eachOnce, useStore } from "../store";
-import { albumKeyOf, nameOf, tagIdFrom, treeOfType, typeOf, useTags } from "../tagsStore";
+import { albumKeyOf, ancestorsOf, blockerOf, nameOf, tagIdFrom, treeOfType, typeOf, useTags } from "../tagsStore";
+import type { MediaItem } from "../lib/types";
+import { SwipeDeck, type SwipeCard } from "./SwipeDeck";
 import { TileGrid } from "./TileGrid";
 import { MobileTop } from "./TopBar";
 
 const ignoreMenu = (e: MouseEvent) => e.preventDefault();
 
-/** The library's tags by folder: found, made, renamed, deleted, and what carries each. Merging, subtags and folder rules are on the computer. */
+/**
+ * What might carry a tag, from the library's tag index (made on the computer): pictures, and albums
+ * by their cover, the likeliest first. Asked for when they are wanted, not as a tag opens: the index
+ * is a lot for a phone to read.
+ */
+async function tagSuggestions(id: string): Promise<{ key: string; item: MediaItem; score: number; album: string | null }[]> {
+  const t = useTags.getState();
+  const d = t.data;
+  if (!d) return [];
+  const st = useStore.getState();
+  const [pictures, albums] = await Promise.all([t.suggestedFor(id, "images"), t.suggestedFor(id, "albums")]);
+  const blocked = blockerOf(d, id);
+  const byKey = new Map(st.allItems.map((i) => [i.key, i]));
+  const albumOf = new Map(eachOnce(st.albums).map((al) => [albumKeyOf(al.key), al]));
+  return [
+    // An album's pages are asked about as the album.
+    ...pictures.map((x) => ({ ...x, item: byKey.get(x.key), album: null as string | null })).filter((x) => x.item && !x.item.albumKey),
+    ...albums.map((x) => ({ ...x, item: albumOf.get(x.key)?.cover ?? undefined, album: albumOf.get(x.key)?.name ?? null })),
+  ]
+    .filter((x): x is typeof x & { item: MediaItem } => !!x.item && !blocked(d.tags[x.key]))
+    .sort((a, b) => b.score - a.score);
+}
+
+/** The library's tags by folder: found, made, renamed, deleted, what carries each, and what might (to say yes or no to, swiped). Merging, subtags and folder rules are on the computer. */
 export function MobileTags() {
   const root = useStore((s) => s.root);
   const [open, setOpen] = useState<string | null>(null);
@@ -76,6 +101,43 @@ function TagPage({ id, onMoved }: { id: string; onMoved: (id: string | null) => 
   const items = useMemo(() => all.filter((i) => d?.tags[i.key]?.includes(id)), [all, d, id]);
   const albums = useMemo(() => eachOnce(allAlbums).filter((al) => d?.tags[albumKeyOf(al.key)]?.includes(id)), [allAlbums, d, id]);
   const name = nameOf(id);
+  const [reviewing, setReviewing] = useState<SwipeCard[] | null>(null);
+  const [asking, setAsking] = useState(false);
+  // What a yes brought with it besides the tag (a subtag's parents), to take back with it.
+  const brought = useRef(new Map<string, string>());
+  // Not for a tag that says where things are kept: a yes there would move them, which is done on the computer.
+  const reviewable = !!d && !d.places?.includes(typeOf(id));
+  const review = async () => {
+    setAsking(true);
+    const suggested = await tagSuggestions(id)
+      .catch(() => [])
+      .finally(() => setAsking(false));
+    if (!suggested.length) return useStore.getState().toast(`Nothing to suggest for ${name} yet: suggestions come from the tag index, made on your computer`, "warn");
+    brought.current.clear();
+    setReviewing(
+      suggested.map((x) => ({
+        id: x.key,
+        item: x.item,
+        caption: (
+          <>
+            <b>
+              {name}
+              {x.album ? `, the whole album “${x.album}”?` : "?"}
+            </b>
+            <span className="dim small">{Math.round(x.score * 100)}% likely</span>
+          </>
+        ),
+      })),
+    );
+  };
+  /** A yes: the tag (with the parents a subtag brings); what it brought that wasn't there is remembered, to go again if the yes is taken back. */
+  const yes = (key: string) => {
+    const t = useTags.getState();
+    const had = t.data?.tags[key] ?? [];
+    const top = t.data ? [...ancestorsOf(t.data, id).reverse(), id].find((x) => !had.includes(x)) : undefined;
+    if (top) brought.current.set(key, top);
+    t.setTag([key], id, true);
+  };
   const rename = async () => {
     const to = await askText({ title: "Rename tag", message: <>New name for <b>{name}</b>:</>, initial: name, confirm: "Rename" });
     if (!to) return;
@@ -112,15 +174,34 @@ function TagPage({ id, onMoved }: { id: string; onMoved: (id: string | null) => 
         items={items}
         memory={`m-tag-${id}`}
         head={
-          albums.length > 0 && (
-            <div className="m-album-row">
-              {albums.map((al) => (
-                <AlbumCard key={al.key} album={al} onMenu={ignoreMenu} />
-              ))}
-            </div>
+          (reviewable || albums.length > 0) && (
+            <>
+              {reviewable && (
+                <button className="btn m-review" disabled={asking} onClick={() => void review()}>
+                  <Cards /> {asking ? "Looking for suggestions…" : "Review suggestions"}
+                </button>
+              )}
+              {albums.length > 0 && (
+                <div className="m-album-row">
+                  {albums.map((al) => (
+                    <AlbumCard key={al.key} album={al} onMenu={ignoreMenu} />
+                  ))}
+                </div>
+              )}
+            </>
           )
         }
       />
+      {reviewing && (
+        <SwipeDeck
+          title={name}
+          cards={reviewing}
+          onAnswer={(key, said) => (said ? yes(key) : useTags.getState().deny(id, [key]))}
+          // A yes taken back: the tag goes with what it brought (taking the topmost off takes what is under it).
+          onUndo={(key, said) => (said ? useTags.getState().setTag([key], brought.current.get(key) ?? id, false) : useTags.getState().undeny(id, [key]))}
+          onClose={() => setReviewing(null)}
+        />
+      )}
     </>
   );
 }

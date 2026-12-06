@@ -198,6 +198,16 @@ export function countsOf(doc: ArtistsDoc | null, albums = false): Record<string,
   return out;
 }
 
+/** How much of the library each artist has, for putting them in order: their pictures and their albums, an album counting as one. */
+export function worksOf(doc: ArtistsDoc | null): Record<string, number> {
+  const out: Record<string, number> = {};
+  for (const ids of Object.values(doc?.items ?? {})) for (const id of ids) out[id] = (out[id] ?? 0) + 1;
+  return out;
+}
+
+/** The Home's filters go by who artists are: told who each is now (null: gone). */
+const tellHome = (to: (id: string) => string | null) => void import("./home/store").then(({ useHome }) => useHome.getState().refer("artists", to)).catch(() => {});
+
 const newId = () => `ar${Date.now().toString(36)}${Math.random().toString(36).slice(2, 7)}`;
 
 interface ArtistsState {
@@ -236,6 +246,8 @@ interface ArtistsState {
   /** A suggestion said yes to: its pictures given to its account's artist, made now (or, `into`, linked to one of the library's). */
   accept(s: ArtistSuggestion, into?: string): Promise<string | null>;
   dismiss(s: ArtistSuggestion): void;
+  /** Every one of these turned down at once. */
+  dismissAll(list: ArtistSuggestion[]): void;
   /** Pictures moved: their artists go with them. */
   follow(move: (key: string) => string | null): void;
   /** Pictures gone for good (the trash emptied). */
@@ -375,6 +387,7 @@ export const useArtists = create<ArtistsState>((set, get) => {
       const a = get().doc?.artists[id];
       const root = useStore.getState().root;
       if (a?.avatar && root) void api.scrapbookBlobDelete(root, a.avatar).catch(() => {});
+      tellHome((x) => (x === id ? null : x));
       change((d) => {
         const { [id]: _gone, ...artists } = d.artists;
         void _gone;
@@ -396,6 +409,7 @@ export const useArtists = create<ArtistsState>((set, get) => {
       const pages = [...d.artists[into].pages, ...d.artists[from].pages.filter((p) => !d.artists[into].pages.some((q) => addressKey(q.url) === addressKey(p.url)))];
       // Their banner goes with them, unless the one they are has their own.
       const banner = d.artists[into].banner ?? d.artists[from].banner;
+      tellHome((x) => (x === from ? into : x));
       change((doc) => ({ ...doc, artists: { ...doc.artists, [into]: { ...doc.artists[into], links, pages, ...(banner ? { banner } : {}) } }, items: Object.fromEntries(Object.entries(doc.items).map(([k, ids]) => [k, [...new Set(ids.map((x) => (x === from ? into : x)))]])), found: (doc.found ?? []).map((f) => (f.artist === from ? { ...f, artist: into } : f)) }));
       get().remove(from);
       if (get().open === from) set({ open: into });
@@ -536,7 +550,11 @@ export const useArtists = create<ArtistsState>((set, get) => {
     },
 
     dismiss(s) {
-      change((d) => ({ ...d, dismissed: [...new Set([...d.dismissed, s.key])] }));
+      get().dismissAll([s]);
+    },
+
+    dismissAll(list) {
+      change((d) => ({ ...d, dismissed: [...new Set([...d.dismissed, ...list.map((s) => s.key)])] }));
     },
 
     follow(move) {

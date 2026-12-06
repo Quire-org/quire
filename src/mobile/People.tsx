@@ -1,0 +1,170 @@
+import { useEffect, useMemo, useState } from "react";
+import { ArrowLeft, Cards, MagnifyingGlass, PencilSimple } from "@phosphor-icons/react";
+import { askText } from "../components/Confirm";
+import { picturesOf, usePeople, type Person } from "../peopleStore";
+import { FaceCrop, portraitOf, useDoubts, useFacesOf, useItems, useSuggestions } from "../screens/People";
+import type { FaceView, MediaItem } from "../lib/types";
+import { useStore } from "../store";
+import { SwipeDeck, type SwipeCard } from "./SwipeDeck";
+import { TileGrid } from "./TileGrid";
+import { MobileTop } from "./TopBar";
+
+/**
+ * Everyone named, their pictures, and the faces that look like each of them to say yes or no to, one
+ * at a time (swiped). Finding faces, naming the groups no one has named, and the rest of People are
+ * on the computer: what is answered here is kept with the library, and it learns from it there too.
+ */
+export function MobilePeople() {
+  const root = useStore((s) => s.root);
+  const doc = usePeople((s) => s.doc);
+  const open = usePeople((s) => s.open);
+  useEffect(() => {
+    void usePeople.getState().load();
+    void useStore.getState().loadAll();
+  }, [root]);
+  const person = open && doc?.people[open] ? doc.people[open] : null;
+  return <div className="m-collection">{person ? <PersonPage key={person.id} person={person} /> : <Roster />}</div>;
+}
+
+function Roster() {
+  const doc = usePeople((s) => s.doc);
+  const faces = usePeople((s) => s.faces);
+  const facesOf = useFacesOf();
+  const suggested = useSuggestions();
+  const doubts = useDoubts();
+  const [q, setQ] = useState("");
+  const [searching, setSearching] = useState(false);
+  const toReview = (id: string) => (suggested.get(id)?.length ?? 0) + (doubts.get(id)?.length ?? 0);
+  const list = useMemo(() => {
+    const needle = q.trim().toLowerCase();
+    const theirs = doc ? picturesOf(doc, faces) : new Map<string, string[]>();
+    return Object.values(doc?.people ?? {})
+      .filter((x) => !needle || x.name.toLowerCase().includes(needle))
+      .map((x) => ({ person: x, pictures: theirs.get(x.id)?.length ?? 0 }))
+      .sort((a, b) => b.pictures - a.pictures || a.person.name.localeCompare(b.person.name));
+  }, [doc, q, faces]);
+  return (
+    <>
+      <MobileTop current="people">
+        <button className={`m-icon ${searching ? "on" : ""}`} aria-label="Search" onClick={() => (searching && setQ(""), setSearching(!searching))}>
+          <MagnifyingGlass />
+        </button>
+      </MobileTop>
+      {searching && (
+        <div className="m-search">
+          <input className="input" autoFocus type="search" autoCorrect="off" autoCapitalize="off" spellCheck={false} placeholder="Search people" value={q} onChange={(e) => setQ(e.target.value)} />
+        </div>
+      )}
+      <div className="m-collection-body">
+        {!doc && <p className="m-empty dim">Loading People…</p>}
+        {doc && !list.length && <p className="m-empty dim">{q ? "No one is called that." : "No one named yet: faces are found and named on your computer."}</p>}
+        <div className="m-people-grid">
+          {list.map(({ person: x, pictures }) => {
+            const face = portraitOf(x, facesOf.get(x.id) ?? []);
+            const n = toReview(x.id);
+            return (
+              <button key={x.id} className="m-person" onClick={() => usePeople.getState().setOpen(x.id)}>
+                {face ? <FaceCrop face={face} size={96} className="round" /> : <span className="face-crop round" style={{ width: 96, height: 96 }} />}
+                <span className="m-person-name">{x.name}</span>
+                <span className="mono faint small">{pictures.toLocaleString("en-GB")}</span>
+                {n > 0 && <span className="badge">{n.toLocaleString("en-GB")} to review</span>}
+              </button>
+            );
+          })}
+        </div>
+      </div>
+    </>
+  );
+}
+
+function PersonPage({ person }: { person: Person }) {
+  const p = usePeople();
+  const items = useItems();
+  const mine = useFacesOf().get(person.id);
+  const suggested = useSuggestions().get(person.id);
+  const doubted = useDoubts().get(person.id);
+  const [reviewing, setReviewing] = useState<SwipeCard[] | null>(null);
+  // Each answer would set the whole matching going again: once, when the deck closes.
+  const going = !!reviewing;
+  useEffect(() => {
+    if (!going) return;
+    usePeople.getState().holdSort(true);
+    return () => usePeople.getState().holdSort(false);
+  }, [going]);
+  const face = portraitOf(person, mine ?? []);
+  // Their pictures, each once, the newest first; with those they are in with no face to show it.
+  const theirs = useMemo(() => {
+    const keys = new Set([...(mine ?? []).map((f) => f.key), ...Object.entries(p.doc?.present ?? {}).filter(([, ids]) => ids.includes(person.id)).map(([k]) => k)]);
+    return [...keys]
+      .map((k) => items.get(k))
+      .filter((i): i is MediaItem => !!i)
+      .sort((a, b) => b.modified - a.modified);
+  }, [mine, p.doc, person.id, items]);
+  // The faces to say yes or no to: those given them that look like none of their others, then the suggested ones, the surest first.
+  const waiting = useMemo(() => {
+    const given = (doubted ?? []).map((id) => ({ face: p.byId.get(id), s: undefined as number | undefined, given: true }));
+    const found = [...(suggested ?? [])].sort((a, b) => b.s - a.s).map(({ face, s }) => ({ face: p.byId.get(face), s, given: false }));
+    return [...given, ...found].filter((x): x is { face: FaceView; s: number | undefined; given: boolean } => !!x.face && !!items.get(x.face.key));
+  }, [doubted, suggested, p.byId, items]);
+  const given = useMemo(() => new Set(doubted ?? []), [doubted]);
+  const review = () =>
+    setReviewing(
+      waiting.map(({ face: f, s, given }) => ({
+        id: String(f.id),
+        item: items.get(f.key)!,
+        mark: f.bbox,
+        at: f.at ?? undefined,
+        caption: (
+          <>
+            <b>Is this {person.name}?</b>
+            <span className="dim small">{given ? "Given them, but like none of their other faces" : `${Math.round((s ?? 0) * 100)}% like the closest of their faces`}</span>
+          </>
+        ),
+      })),
+    );
+  const rename = async () => {
+    const name = await askText({ title: "Rename", message: <>New name for <b>{person.name}</b>:</>, initial: person.name, confirm: "Rename" });
+    if (name?.trim()) p.rename(person.id, name);
+  };
+  return (
+    <>
+      <MobileTop current="people" />
+      <div className="m-page-head">
+        <button className="m-icon" aria-label="Everyone" onClick={() => p.setOpen(null)}>
+          <ArrowLeft />
+        </button>
+        {face && <FaceCrop face={face} size={40} className="round" />}
+        <div className="m-page-name">
+          <b className="ellipsis">{person.name}</b>
+          <span className="mono faint small">
+            {theirs.length.toLocaleString("en-GB")} picture{theirs.length === 1 ? "" : "s"}
+          </span>
+        </div>
+        <button className="m-icon" aria-label="Rename" onClick={() => void rename()}>
+          <PencilSimple />
+        </button>
+      </div>
+      <TileGrid
+        items={theirs}
+        memory={`m-person-${person.id}`}
+        head={
+          waiting.length > 0 && (
+            <button className="btn primary m-review" onClick={review}>
+              <Cards /> Review {waiting.length.toLocaleString("en-GB")} suggestion{waiting.length === 1 ? "" : "s"}
+            </button>
+          )
+        }
+      />
+      {reviewing && (
+        <SwipeDeck
+          title={person.name}
+          cards={reviewing}
+          // A yes: a face given them is checked, a suggested one theirs. A no: not them, and never suggested for them again.
+          onAnswer={(id, yes) => (yes ? (given.has(Number(id)) ? p.confirm([Number(id)]) : p.accept([Number(id)], person.id)) : p.notThem([Number(id)], person.id))}
+          onUndo={() => p.revert()}
+          onClose={() => setReviewing(null)}
+        />
+      )}
+    </>
+  );
+}

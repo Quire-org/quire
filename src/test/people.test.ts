@@ -9,6 +9,7 @@ vi.mock("../lib/api", () => ({
     peopleSave: vi.fn(async (_r: string, d: unknown) => void (be.saved = d)),
     facesLoad: vi.fn(async () => ({ faces: be.faces, scanned: be.scanned, noCharacters: be.noCharacters })),
     facesSort: vi.fn(async (_r: string, labels: unknown) => (be.labels.push(labels), be.sorted)),
+    facesLike: vi.fn(async () => [{ face: 3, person: "pe", score: 0.5 }]),
     facesRename: vi.fn(async () => {}),
     facesForget: vi.fn(async () => {}),
     facesScan: vi.fn(async () => {}),
@@ -61,6 +62,52 @@ describe("naming faces", () => {
     const drawn = usePeople.getState().name([4, 5], "Lena", "Lantern Road")!;
     expect(drawn).not.toBe(lena);
     expect(usePeople.getState().doc!.people[drawn]).toMatchObject({ kind: "character", from: "Lantern Road" });
+  });
+
+  it("takes a no back: the face may be suggested again; and a yes after all ends the no", async () => {
+    const lena = usePeople.getState().name([1], "Lena")!;
+    usePeople.getState().notThem([2, 3], lena);
+    expect(usePeople.getState().doc!.not).toEqual({ "2": [lena], "3": [lena] });
+    usePeople.getState().suggestAgain([2], lena);
+    expect(usePeople.getState().doc!.not).toEqual({ "3": [lena] });
+    await vi.waitFor(() => expect(be.labels[be.labels.length - 1]).toMatchObject({ not: [[3, lena]] }));
+    // Said to be her after all (a yes, or her name given): hers, and no longer "not her".
+    usePeople.getState().accept([3], lena);
+    expect(usePeople.getState().doc).toMatchObject({ faces: { "3": { p: lena, ok: true } }, not: {} });
+    usePeople.getState().notThem([3], lena);
+    usePeople.getState().name([3], "lena", null, [], true);
+    expect(usePeople.getState().doc).toMatchObject({ faces: { "3": { p: lena, ok: true } }, not: {} });
+  });
+
+  it("holds the matching while faces are answered one after the other, and runs it once when let go", async () => {
+    const lena = usePeople.getState().name([1], "Lena")!;
+    // Whatever was running has run.
+    await usePeople.getState().sort();
+    const before = be.labels.length;
+    usePeople.getState().holdSort(true);
+    try {
+      usePeople.getState().accept([2], lena);
+      usePeople.getState().notThem([3], lena);
+      await usePeople.getState().sort();
+      await new Promise((r) => setTimeout(r, 20));
+      expect(be.labels.length).toBe(before);
+    } finally {
+      usePeople.getState().holdSort(false);
+    }
+    await vi.waitFor(() => expect(be.labels.length).toBe(before + 1));
+    expect(be.labels[before]).toMatchObject({ not: [[3, lena]] });
+  });
+
+  it("brings faces put aside back, and asks who those aside look like", async () => {
+    const lena = usePeople.getState().name([1], "Lena")!;
+    usePeople.getState().dismiss([2, 3]);
+    expect(await usePeople.getState().likeAside()).toEqual([{ face: 3, person: "pe", score: 0.5 }]);
+    expect(vi.mocked(api.facesLike).mock.lastCall).toEqual(["/vol", { assigned: [[1, lena, false]], no: [2, 3], not: [] }, [2, 3]]);
+    usePeople.getState().bringBack([3]);
+    expect(usePeople.getState().doc!.no).toEqual([2]);
+    await vi.waitFor(() => expect(be.labels[be.labels.length - 1]).toMatchObject({ no: [2] }));
+    usePeople.getState().revert();
+    expect(usePeople.getState().doc!.no).toEqual([2, 3]);
   });
 
   it("takes faces off a person ('not them'), remembers it, and tells the matching", async () => {

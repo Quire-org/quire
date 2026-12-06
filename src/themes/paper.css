@@ -1,0 +1,140 @@
+/* Paper: a photocopied zine. Newsprint, ink, and two colours off a risograph, a little out of register. */
+[data-theme="paper"] {
+  --bg: #ece6d8;
+  --bg-2: #f6f1e6;
+  --bg-3: #dcd4c2;
+  --fg: #171411;
+  --fg-dim: #5f574c;
+  --fg-faint: #a59c8c;
+  --accent: #f0502e;
+  --accent-fg: #171411;
+  --accent-text: #ac3014;
+  --accent-2: #2f4ea8;
+  --danger: #b3122f;
+  --ok: #2f7a4d;
+  --warn: #8f5e00;
+  --border: rgba(23, 20, 17, 0.18);
+  --border-strong: rgba(23, 20, 17, 0.85);
+  --hud-bg: rgba(236, 230, 216, 0.95);
+  --font-display: "American Typewriter", "Courier Prime", "Courier New", ui-monospace, monospace;
+  --font-mono: "Share Tech Mono", ui-monospace, "Courier New", monospace;
+  --radius: 0px;
+  --clip-btn: none;
+  --clip-panel: none;
+  --glow: none;
+  --glow-strong: none;
+  --scanlines: none;
+  --letter: 0.01em;
+  --grain: 0.05;
+  /* How a thing pasted on the page stands off it: a hard edge of ink, down and to the right. */
+  --paste: 3px 3px 0 rgba(23, 20, 17, 0.85);
+  /* The second colour, printed a little off the first. */
+  --off-register: 2px 1px 0 rgba(240, 80, 46, 0.6);
+}
+[data-theme="paper"] body {
+  font-size: 14px;
+}
+/* Headlines by marker, the second colour slipped under them. */
+[data-theme="paper"] h1,
+[data-theme="paper"] h2,
+[data-theme="paper"] .brand {
+  font-family: "Permanent Marker", var(--font-display);
+  font-weight: 400;
+  letter-spacing: 0.02em;
+  text-shadow: var(--off-register);
+}
+[data-theme="paper"] .brand {
+  color: var(--fg);
+}
+[data-theme="paper"] .label {
+  font-family: var(--font-mono);
+}
+/* Cut out and pasted down. */
+[data-theme="paper"] .panel,
+[data-theme="paper"] .modal {
+  border: 1.5px solid var(--border-strong);
+  box-shadow: var(--paste);
+}
+[data-theme="paper"] .btn {
+  border: 1.5px solid var(--border-strong);
+  background: var(--bg-2);
+  font-weight: 700;
+}
+[data-theme="paper"] .btn.ghost {
+  border-color: transparent;
+  background: transparent;
+}
+[data-theme="paper"] .btn:hover:not(:disabled) {
+  background: var(--bg-3);
+}
+[data-theme="paper"] .btn.primary {
+  background: var(--accent);
+  color: var(--accent-fg);
+  border-color: var(--border-strong);
+  box-shadow: 2px 2px 0 rgba(23, 20, 17, 0.85);
+}
+[data-theme="paper"] .btn.active {
+  background: var(--fg);
+  color: var(--bg-2);
+  border-color: var(--fg);
+}
+[data-theme="paper"] .thumb {
+  border: 1.5px solid var(--border-strong);
+}
+[data-theme="paper"] .rating-seg.on {
+  background: var(--accent);
+}
+[data-theme="paper"] .toast {
+  border: 1.5px solid var(--border-strong);
+  box-shadow: var(--paste);
+}
+[data-theme="paper"] .modal-backdrop {
+  background: rgba(236, 230, 216, 0.72);
+}
+
+/* The page: halftone dots all over, and a disc of each colour down in a corner, one a little off the other. */
+[data-theme="paper"] body {
+  background:
+    radial-gradient(circle at 1px 1px, rgba(23, 20, 17, 0.11) 1px, transparent 1.6px) 0 0 / 7px 7px,
+    radial-gradient(circle at 93% 90%, rgba(240, 80, 46, 0.16) 0 110px, transparent 111px),
+    radial-gradient(circle at 92% 92%, rgba(47, 78, 168, 0.12) 0 110px, transparent 111px),
+    var(--bg);
+}
+
+/* By night, the blueprint: the same page as a cyanotype, white line on Prussian blue, notes in yellow chalk. */
+[data-theme="paper"][data-mode="dark"] {
+  --bg: #0c2340;
+  --bg-2: #123056;
+  --bg-3: #1a3f6e;
+  --fg: #eaf2ff;
+  --fg-dim: #9db7d8;
+  --fg-faint: #58779f;
+  --accent: #ffe27a;
+  --accent-fg: #0c2340;
+  --accent-text: var(--accent);
+  --accent-2: #9fd6ff;
+  --danger: #ff9a9a;
+  --ok: #9be8b4;
+  --warn: #ffd08a;
+  --border: rgba(234, 242, 255, 0.18);
+  --border-strong: rgba(234, 242, 255, 0.8);
+  --hud-bg: rgba(12, 35, 64, 0.95);
+  --grain: 0.04;
+  --paste: 3px 3px 0 rgba(234, 242, 255, 0.5);
+  --off-register: 2px 1px 0 rgba(159, 214, 255, 0.45);
+}
+[data-theme="paper"][data-mode="dark"] .btn.primary {
+  box-shadow: 2px 2px 0 rgba(234, 242, 255, 0.5);
+}
+[data-theme="paper"][data-mode="dark"] .modal-backdrop {
+  background: rgba(6, 20, 40, 0.72);
+}
+/* Drawn on squared paper. */
+[data-theme="paper"][data-mode="dark"] body {
+  background:
+    linear-gradient(rgba(234, 242, 255, 0.06) 1px, transparent 1px) 0 0 / 28px 28px,
+    linear-gradient(90deg, rgba(234, 242, 255, 0.06) 1px, transparent 1px) 0 0 / 28px 28px,
+    linear-gradient(rgba(234, 242, 255, 0.03) 1px, transparent 1px) 0 0 / 7px 7px,
+    linear-gradient(90deg, rgba(234, 242, 255, 0.03) 1px, transparent 1px) 0 0 / 7px 7px,
+    var(--bg);
+}

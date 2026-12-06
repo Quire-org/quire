@@ -4,6 +4,7 @@ import { themes } from "./themes";
 import { useStore } from "./store";
 import { isTypingTarget, dialogOpen } from "./lib/hotkeys";
 import { flushAll } from "./lib/pending";
+import { statsClosing } from "./lib/stats";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { api } from "./lib/api";
 import { syncAppIcon } from "./lib/appIcon";
@@ -108,6 +109,7 @@ export default function App() {
         e.preventDefault();
         if (closing) return;
         closing = true;
+        statsClosing();
         await flushAll().catch(() => {});
         await import("@tauri-apps/api/webviewWindow")
           .then(async ({ getAllWebviewWindows }) => Promise.all((await getAllWebviewWindows()).filter((w) => w.label.startsWith("board-")).map((w) => w.destroy())))

@@ -465,6 +465,7 @@ export function Browse() {
                     <Thumb
                       item={it}
                       eager
+                      seenIn="browse"
                       aspect={p.ratio}
                       onAspect={layout === "masonry" ? onAspect : undefined}
                       rating={ratings[it.key]}

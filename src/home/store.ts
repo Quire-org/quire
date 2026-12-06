@@ -3,7 +3,7 @@ import { debounced } from "../lib/pending";
 import { api } from "../lib/api";
 import { useStore } from "../store";
 import { HOME_DEVICE } from "../lib/platform";
-import { COLS, MOBILE_KINDS, add, emptyDoc, followMoves, forgetGone, move, phoneCols, presetBlocks, readingOrder, resize, settle, upgrade, type Block, type BlockType, type FolderFilter, type HomeDoc, type HomeSticker, type PresetId } from "./board";
+import { COLS, MOBILE_KINDS, add, emptyDoc, followIds, followMoves, forgetGone, move, phoneCols, presetBlocks, readingOrder, resize, settle, upgrade, type Block, type BlockType, type FolderFilter, type HomeDoc, type HomeSticker, type PresetId } from "./board";
 
 /**
  * The Home of the library open: its board (kept with the library, in its vault when it has one),
@@ -48,6 +48,8 @@ interface HomeState {
   follow(pairs: [string, string][]): void;
   /** Folders, albums and pictures gone for good, out of its filters and pins. */
   forget(gone: (key: string) => boolean): void;
+  /** Tags, people or artists renamed, merged or gone: its filters (and its charts' tag folders) go by what they are now. */
+  refer(of: "tags" | "people" | "artists", to: (id: string) => string | null, folder?: (type: string) => string | null): void;
 }
 
 /** How many columns this device's board has. */
@@ -221,6 +223,15 @@ export const useHome = create<HomeState>((set, get) => {
       const d = get().doc;
       if (!d) return;
       const next = forgetGone(d, gone);
+      if (JSON.stringify(next) !== JSON.stringify(d)) change(() => next, false);
+    },
+
+    refer(of, to, folder) {
+      const root = useStore.getState().root;
+      if (root) void changeOtherHomes(root, (o) => followIds(o, of, to, folder));
+      const d = get().doc;
+      if (!d) return;
+      const next = followIds(d, of, to, folder);
       if (JSON.stringify(next) !== JSON.stringify(d)) change(() => next, false);
     },
   };

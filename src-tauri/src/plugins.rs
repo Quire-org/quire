@@ -675,8 +675,8 @@ pub fn download_to(granted: &[String], url: &str, headers: &BTreeMap<String, Str
     if !resp.status().is_success() {
         return Err(format!("the download was refused (status {})", resp.status().as_u16()));
     }
-    let part = dest.with_extension("part");
-    let mut out = std::fs::File::create(&part).map_err(|e| e.to_string())?;
+    // Encrypted as it comes (see staged.rs): nothing of it in the clear on this computer.
+    let mut out = crate::staged::Writer::create(dest)?;
     let mut buf = vec![0u8; 256 * 1024];
     let mut got = 0u64;
     let result = loop {
@@ -695,11 +695,10 @@ pub fn download_to(granted: &[String], url: &str, headers: &BTreeMap<String, Str
             break Err("stopped".to_string());
         }
     };
-    drop(out);
     match result {
-        Ok(()) => std::fs::rename(&part, dest).map(|_| got).map_err(|e| e.to_string()),
+        Ok(()) => out.finish().map(|_| got),
         Err(e) => {
-            let _ = std::fs::remove_file(&part);
+            out.discard();
             Err(e)
         }
     }

@@ -28,12 +28,13 @@ import { JobRow } from "../components/Activity";
 import { PlatformIcon } from "../components/PlatformIcon";
 import { SCREENS } from "../components/TopNav";
 import { IS_MOBILE } from "../lib/platform";
-import { filterPictures, useFilterData, type PictureFilter } from "../components/PictureFilters";
+import { filterPictures, useFilterData } from "../components/PictureFilters";
 import { FaceCrop } from "../screens/People";
-import { DEFAULT_SHORTCUTS, KINDS, RANDOM_BOARD, SHORTCUT_SCREENS, boardStrip, canMosaic, justify, nearestDay, onThisDay, pickStable, shownOnHome, today, type Block, type BlockType } from "./board";
+import { BREAKDOWNS, DEFAULT_SHORTCUTS, KINDS, RANDOM_BOARD, SHORTCUT_SCREENS, boardStrip, canMosaic, justify, nearestDay, onThisDay, pickStable, shownOnHome, today, type Block } from "./board";
 import { themes } from "../themes";
 import { ModePicker, ThemeSwatch } from "../components/ThemeSwatch";
 import { useHome } from "./store";
+import { ChartBlock, NumbersBlock } from "./stats";
 
 /* ---------- what every block shares ---------- */
 
@@ -58,12 +59,12 @@ export function usePool(): MediaItem[] {
 
 /**
  * A block's pictures, narrowed by its filters as Browse narrows them (album pages left out, as there),
- * or one album's pages; `defaults` fills in what the block's own filters don't say.
+ * or one album's pages.
  */
-function useFiltered(block: Block, defaults: Partial<PictureFilter> = {}): MediaItem[] {
+function useFiltered(block: Block): MediaItem[] {
   const pool = usePool();
   const filter = block.filter;
-  const data = useFilterData({ ...defaults, ...filter });
+  const data = useFilterData(filter);
   const wants = !!(filter?.tags?.length || filter?.tagsOut?.length || filter?.tagged || filter?.query);
   useEffect(() => {
     // What its filters read, read once they ask for it.
@@ -74,9 +75,8 @@ function useFiltered(block: Block, defaults: Partial<PictureFilter> = {}): Media
   return useMemo(() => {
     const album = filter?.album;
     const base = album ? pool.filter((i) => i.albumKey === album) : pool.filter((i) => !i.albumKey);
-    return filterPictures(base, { ...defaults, ...filter }, data);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [pool, filter, data, JSON.stringify(defaults)]);
+    return filterPictures(base, filter ?? {}, data);
+  }, [pool, filter, data]);
 }
 
 /** How a block's body measures, to fit its pictures to it. */
@@ -300,10 +300,23 @@ function usePeopleLoaded() {
   useEffect(() => void usePeople.getState().load(), [root]);
 }
 
+/** People, at the faces waiting for a yes, a no or a name. */
+const toSuggested = () => (usePeople.setState({ part: "suggested", open: null }), useStore.getState().openPeople());
+
+/** Whether a face is in a picture the Home may show (some folders can be kept off it). */
+function useFaceShown(): (face: number) => boolean {
+  const byId = usePeople((p) => p.byId);
+  const folders = useHome((h) => h.doc?.folders);
+  return useMemo(() => (face) => !folders || shownOnHome(byId.get(face)?.key ?? "", folders), [byId, folders]);
+}
+
 function WhoBlock() {
   usePeopleLoaded();
-  const groups = usePeople((p) => p.sorted?.groups);
+  const every = usePeople((p) => p.sorted?.groups);
   const byId = usePeople((p) => p.byId);
+  const shown = useFaceShown();
+  // A group as far as the Home may show it: two faces of it at the least, to be a group.
+  const groups = useMemo(() => every?.map((g) => ({ ...g, faces: g.faces.filter(shown) })).filter((g) => g.faces.length >= 2), [every, shown]);
   const [ref, box] = useBox<HTMLDivElement>();
   if (!groups) return <Quiet>Looking at the faces…</Quiet>;
   if (!groups.length) return <Quiet action={<Go label="People" to={() => useStore.getState().openPeople()} />}>Everyone found has a name.</Quiet>;
@@ -315,7 +328,7 @@ function WhoBlock() {
         {groups.slice(0, fits).map((g) => {
           const f = byId.get(g.faces[0]);
           return f ? (
-            <button key={g.faces[0]} className="home-face" onClick={() => useStore.getState().openPeople()} title={`${g.faces.length} faces alike: who is it?`}>
+            <button key={g.faces[0]} className="home-face" onClick={toSuggested} title={`${g.faces.length} faces alike: who is it?`}>
               <FaceCrop face={f} size={side} className="round" />
               <span className="mono small">{g.faces.length}</span>
             </button>
@@ -332,8 +345,9 @@ function FacesBlock() {
   const sorted = usePeople((p) => p.sorted);
   const doc = usePeople((p) => p.doc);
   const byId = usePeople((p) => p.byId);
-  const open = useMemo(() => (sorted?.matches ?? []).filter((m) => doc?.people[m.person] && !doc.faces[String(m.face)] && !doc.no.includes(m.face) && !doc.not[String(m.face)]?.includes(m.person)), [sorted, doc]);
-  const doubts = (sorted?.doubts ?? []).filter((d) => doc?.faces[String(d.face)]?.p === d.person && !doc.faces[String(d.face)]?.ok).length;
+  const shown = useFaceShown();
+  const open = useMemo(() => (sorted?.matches ?? []).filter((m) => shown(m.face) && doc?.people[m.person] && !doc.faces[String(m.face)] && !doc.no.includes(m.face) && !doc.not[String(m.face)]?.includes(m.person)), [sorted, doc, shown]);
+  const doubts = (sorted?.doubts ?? []).filter((d) => shown(d.face) && doc?.faces[String(d.face)]?.p === d.person && !doc.faces[String(d.face)]?.ok).length;
   const [ref, box] = useBox<HTMLDivElement>();
   if (!sorted) return <Quiet>Looking at the faces…</Quiet>;
   if (!open.length && !doubts) return <Quiet action={<Go label="People" to={() => useStore.getState().openPeople()} />}>Nothing to check.</Quiet>;
@@ -344,7 +358,7 @@ function FacesBlock() {
         {open.slice(0, fits).map((m) => {
           const f = byId.get(m.face);
           return f ? (
-            <button key={m.face} className="home-face" onClick={() => useStore.getState().openPeople()} title={`Looks like ${doc?.people[m.person]?.name}`}>
+            <button key={m.face} className="home-face" onClick={toSuggested} title={`Looks like ${doc?.people[m.person]?.name}`}>
               <FaceCrop face={f} size={48} className="round" />
             </button>
           ) : null;
@@ -467,13 +481,15 @@ function ArtistsBlock() {
   const doc = useArtists((a) => a.doc);
   const sources = useStore((s) => s.library?.sources);
   const all = useStore((s) => s.allItems);
+  const folders = useHome((h) => h.doc?.folders);
   useEffect(() => void useArtists.getState().load(), [root]);
   const suggestions = useMemo(() => {
     if (!doc) return [];
-    const present = all.length ? new Set(all.map((i) => i.key)) : null;
+    // Of the pictures the Home may show (some folders can be kept off it).
+    const present = all.length || folders ? new Set(all.filter((i) => !folders || shownOnHome(i.key, folders)).map((i) => i.key)) : null;
     const albums = new Map(all.filter((i) => i.albumKey).map((i) => [i.key, i.albumKey!]));
     return suggestionsFor(doc, sources ?? {}, present, (k) => albums.get(k));
-  }, [doc, sources, all]);
+  }, [doc, sources, all, folders]);
   if (!suggestions.length) return <Quiet action={<Go label="Artists" to={() => useStore.getState().openArtists()} />}>No artists waiting for a yes.</Quiet>;
   return (
     <div className="home-list">
@@ -672,12 +688,6 @@ function ViewedBlock() {
   return list.length ? <Pics items={list} /> : <Quiet action={<Go label="Browse" to={() => useStore.getState().openBrowse()} />}>Nothing looked at yet.</Quiet>;
 }
 
-function NewestBlock({ block }: { block: Block }) {
-  const base = useFiltered(block);
-  const list = useMemo(() => [...base].sort((a, b) => b.modified - a.modified).slice(0, 200), [base]);
-  return list.length ? <Pics items={list} /> : <NoPictures />;
-}
-
 function LastBlock() {
   const last = useHome((h) => h.doc?.last);
   const screen = last && SCREENS[last.screen as keyof typeof SCREENS];
@@ -741,44 +751,14 @@ export function useSalt(block: Block): [number, () => void] {
 }
 
 /** A header button: a new pick. */
-const shuffles: Partial<Record<BlockType, boolean>> = { random: true, unseen: true, favourites: true };
-export const canShuffle = (block: Block) => !!shuffles[block.type] || (block.type === "board" && block.board === RANDOM_BOARD);
+export const canShuffle = (block: Block) => (block.type === "source" && block.order === "random") || (block.type === "board" && block.board === RANDOM_BOARD);
 
-function RandomBlock({ block, salt }: { block: Block; salt: number }) {
+function SourceBlock({ block, salt }: { block: Block; salt: number }) {
   const base = useFiltered(block);
-  const list = useMemo(() => pickStable(base, 60, salt), [base, salt]);
-  return list.length ? <Pics items={list} /> : <NoPictures />;
-}
-
-function FavouritesBlock({ block, salt }: { block: Block; salt: number }) {
-  // From 8 up unless its own rating filter says otherwise.
-  const base = useFiltered(block, { minRating: 8 });
-  const ratings = useStore((s) => s.library?.ratings);
-  const min = block.filter?.minRating || 8;
-  const list = useMemo(() => pickStable(base, 60, salt), [base, salt]);
-  return list.length ? <Pics items={list} labelOf={(i) => String(ratings?.[i.key] ?? "")} /> : <Quiet action={<Go label="Rate in Browse" to={() => useStore.getState().openBrowse()} />}>Nothing rated {min} or more yet.</Quiet>;
-}
-
-const YEAR = 365 * 86_400_000;
-function UnseenBlock({ block, salt }: { block: Block; salt: number }) {
-  const base = useFiltered(block);
-  const viewed = useStore((s) => s.viewed);
-  const list = useMemo(() => {
-    const before = Date.now() - YEAR;
-    return pickStable(
-      base.filter((i) => (viewed[i.key] ?? 0) < before),
-      60,
-      salt,
-    );
-  }, [base, viewed, salt]);
-  return list.length ? <Pics items={list} /> : <Quiet action={<Go label="Browse" to={() => useStore.getState().openBrowse()} />}>You have looked at everything here this year.</Quiet>;
-}
-
-function SourceBlock({ block }: { block: Block }) {
-  const base = useFiltered(block);
-  const list = useMemo(() => [...base].sort((a, b) => b.modified - a.modified), [base]);
-  if (!block.filter || !Object.keys(block.filter).length) return <Quiet>Pick its pictures in Arrange: click it, then its filters (tags, people, artists, rating, folders, an album).</Quiet>;
-  return list.length ? <Pics items={list} /> : <Quiet>None of the pictures fit its filters.</Quiet>;
+  // A random handful, shuffled for more; else the newest first.
+  const list = useMemo(() => (block.order === "random" ? pickStable(base, 60, salt) : [...base].sort((a, b) => b.modified - a.modified).slice(0, 200)), [base, block.order, salt]);
+  if (list.length) return <Pics items={list} />;
+  return block.filter && Object.keys(block.filter).length ? <Quiet>None of the pictures fit its filters.</Quiet> : <NoPictures />;
 }
 
 function SlideshowBlock({ block, salt }: { block: Block; salt: number }) {
@@ -1144,20 +1124,12 @@ function Body({ block, salt }: { block: Block; salt: number }) {
       return <ReadingBlock />;
     case "viewed":
       return <ViewedBlock />;
-    case "newest":
-      return <NewestBlock block={block} />;
     case "last":
       return <LastBlock />;
     case "onthisday":
       return <OnThisDayBlock block={block} salt={salt} />;
-    case "random":
-      return <RandomBlock block={block} salt={salt} />;
-    case "favourites":
-      return <FavouritesBlock block={block} salt={salt} />;
     case "source":
-      return <SourceBlock block={block} />;
-    case "unseen":
-      return <UnseenBlock block={block} salt={salt} />;
+      return <SourceBlock block={block} salt={salt} />;
     case "slideshow":
       return <SlideshowBlock block={block} salt={salt} />;
     case "picture":
@@ -1178,6 +1150,8 @@ function Body({ block, salt }: { block: Block; salt: number }) {
       return <ShortcutsBlock block={block} />;
     case "theme":
       return <ThemeBlock />;
+    case "stat":
+      return block.chart ? <ChartBlock block={block} /> : <NumbersBlock block={block} />;
   }
 }
 
@@ -1265,5 +1239,6 @@ export function useBlockTitle(block: Block): string {
     if (named.length === 1) return named[0]!;
   }
   if (block.type === "onthisday") return `${KINDS.onthisday.name} · ${dayLabel()}`;
+  if (block.type === "stat") return block.chart ? BREAKDOWNS[block.chart.of].name : "Numbers";
   return KINDS[block.type].name;
 }

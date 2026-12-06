@@ -1,5 +1,5 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { ArrowLeft, ArrowRight, Check, FolderMinus, GitMerge, Image as ImageIcon, MagnifyingGlass, PencilSimple, Scissors, SortAscending, SortDescending, UserMinus, Users, X } from "@phosphor-icons/react";
+import { ArrowCounterClockwise, ArrowLeft, ArrowRight, Check, FolderMinus, GitMerge, Image as ImageIcon, MagnifyingGlass, PencilSimple, Plus, Scissors, SortAscending, SortDescending, UserMinus, Users, X } from "@phosphor-icons/react";
 import { TopNav } from "../components/TopNav";
 import { ContextMenu, type MenuItem } from "../components/ContextMenu";
 import { Modal } from "../components/Modal";
@@ -8,56 +8,85 @@ import { FolderPicker } from "../components/FolderPicker";
 import { StickerBanner } from "../components/StickerBanner";
 import { loadPref, savePref, useStore } from "../store";
 import { useTags } from "../tagsStore";
-import { asTag, characterGuess, characterTagOf, kindOfFace, nameMatches, niceTag, scanSoon, seenIn, seriesOfTag, useFaceMode, usePeople, type Person, type PersonKind } from "../peopleStore";
+import { asTag, characterGuess, characterTagOf, nameMatches, niceTag, picturesOf, scanSoon, seenIn, seriesOfTag, useFaceMode, usePeople, type PeopleDoc, type Person, type PersonKind } from "../peopleStore";
 import { canThumb, faceUrl, mediaUrl, thumbUrl } from "../lib/api";
 import { formatTime } from "../lib/format";
 import { dialogOpen, isTypingTarget } from "../lib/hotkeys";
 import { allSources } from "../lib/sources";
 import { useScrollMemory } from "../lib/scrollMemory";
+import { oneOfTwins } from "../lib/faceTwins";
 import { useRunPick } from "../lib/useRunPick";
-import type { FaceView, MediaItem } from "../lib/types";
+import type { FaceView, FacesSorted, MediaItem } from "../lib/types";
 
 type Filter = "all" | PersonKind;
+/** The People screen's parts, and a person's page's: everyone named (their pictures); what waits for a yes or a no; what was said no to. */
+type Part = ReturnType<typeof usePeople.getState>["part"];
+
+/** A dialog, a menu or Settings is over the screen: its keys stay out of the way. */
+const covered = () => dialogOpen() || useStore.getState().settingsOpen;
 
 /** The library's pictures by key (album pages too), for faces to find their pictures: one map for
  * the whole screen (every face and tile asks), made again only when the list changes. */
 let itemsMap: { all: MediaItem[]; map: Map<string, MediaItem> } | null = null;
-function useItems(): Map<string, MediaItem> {
+export function useItems(): Map<string, MediaItem> {
   const all = useStore((s) => s.allItems);
   if (itemsMap?.all !== all) itemsMap = { all, map: new Map(all.map((i) => [i.key, i])) };
   return itemsMap.map;
 }
 
-/** Faces that look like someone, theirs once said yes to (least sure first), by person. */
-function useSuggestions(): Map<string, { face: number; s: number }[]> {
-  const matches = usePeople((s) => s.sorted?.matches);
-  const doc = usePeople((s) => s.doc);
-  return useMemo(() => {
-    const out = new Map<string, { face: number; s: number }[]>();
-    const no = new Set(doc?.no ?? []);
-    for (const m of matches ?? []) {
-      const a = doc?.faces[String(m.face)];
-      // Said yes to, put aside, or said not to be them: gone at once, before the matching has looked again.
-      if (!doc?.people[m.person] || (a && !a.auto) || no.has(m.face) || doc.not[String(m.face)]?.includes(m.person)) continue;
-      out.set(m.person, [...(out.get(m.person) ?? []), { face: m.face, s: m.score }]);
-    }
-    for (const list of out.values()) list.sort((a, b) => a.s - b.s);
-    return out;
-  }, [matches, doc]);
+/**
+ * What a list works out from the same things, worked out once for all who ask: every row of a long
+ * list (a person each) asks for the same map, and each would make it again for itself.
+ */
+function shared<A extends unknown[], R>(make: (...from: A) => R): (...from: A) => R {
+  let last: { from: A; made: R } | null = null;
+  return (...from) => {
+    if (!last || from.some((x, i) => x !== last!.from[i])) last = { from, made: make(...from) };
+    return last.made;
+  };
+}
+const put = <K, V>(m: Map<K, V[]>, k: K, v: V) => void (m.get(k)?.push(v) ?? m.set(k, [v]));
+
+/** Each face's twins on its album's other version: worked out again as the faces, pictures or links change. */
+function useTwins(): ReadonlyMap<number, number[]> {
+  const faces = usePeople((s) => s.faces);
+  const items = useStore((s) => s.allItems);
+  const links = useStore((s) => s.library?.albumTranslations);
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  return useMemo(() => usePeople.getState().twins(), [faces, items, links]);
 }
 
+const suggestionsOf = shared((matches: FacesSorted["matches"] | undefined, doc: PeopleDoc | null, twins: ReadonlyMap<number, number[]>) => {
+  const out = new Map<string, { face: number; s: number }[]>();
+  const no = new Set(doc?.no ?? []);
+  for (const m of matches ?? []) {
+    const a = doc?.faces[String(m.face)];
+    // Said yes to, put aside, or said not to be them: gone at once, before the matching has looked again.
+    if (!doc?.people[m.person] || (a && !a.auto) || no.has(m.face) || doc.not[String(m.face)]?.includes(m.person)) continue;
+    put(out, m.person, { face: m.face, s: m.score });
+  }
+  for (const [person, list] of out) out.set(person, oneOfTwins(list, (x) => x.face, twins).sort((a, b) => a.s - b.s));
+  return out;
+});
+
+/** Faces that look like someone, theirs once said yes to (least sure first), by person; a face and its twin once. */
+export function useSuggestions(): Map<string, { face: number; s: number }[]> {
+  return suggestionsOf(usePeople((s) => s.sorted?.matches), usePeople((s) => s.doc), useTwins());
+}
+
+const doubtsOf = shared((doubts: FacesSorted["doubts"], doc: PeopleDoc | null, twins: ReadonlyMap<number, number[]>) => {
+  const out = new Map<string, number[]>();
+  for (const d of doubts ?? []) {
+    const a = doc?.faces[String(d.face)];
+    if (a && a.p === d.person && !a.ok && !a.auto) put(out, d.person, d.face);
+  }
+  for (const [person, list] of out) out.set(person, oneOfTwins(list, (f) => f, twins));
+  return out;
+});
+
 /** The faces given someone but like none of their others, still to check, by person. */
-function useDoubts(): Map<string, number[]> {
-  const doubts = usePeople((s) => s.sorted?.doubts);
-  const doc = usePeople((s) => s.doc);
-  return useMemo(() => {
-    const out = new Map<string, number[]>();
-    for (const d of doubts ?? []) {
-      const a = doc?.faces[String(d.face)];
-      if (a && a.p === d.person && !a.ok && !a.auto) out.set(d.person, [...(out.get(d.person) ?? []), d.face]);
-    }
-    return out;
-  }, [doubts, doc]);
+export function useDoubts(): Map<string, number[]> {
+  return doubtsOf(usePeople((s) => s.sorted?.doubts), usePeople((s) => s.doc), useTwins());
 }
 
 /**
@@ -70,6 +99,8 @@ export function People() {
   const undo = usePeople((s) => s.undo);
   const root = useStore((s) => s.root);
   const [filter, setFilter] = useState<Filter>("all");
+  const part = usePeople((s) => s.part);
+  const setPart = (to: Part) => usePeople.setState({ part: to });
   const [converting, setConverting] = useState(false);
   const leaving = usePeople((s) => s.leaveOutOpen);
   const setLeaving = (on: boolean) => usePeople.setState({ leaveOutOpen: on });
@@ -86,7 +117,7 @@ export function People() {
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (isTypingTarget(e.target) || dialogOpen() || document.querySelector(".context-menu")) return;
+      if (isTypingTarget(e.target) || covered() || document.querySelector(".context-menu")) return;
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "z" && usePeople.getState().undo) {
         e.preventDefault();
         usePeople.getState().revert();
@@ -98,7 +129,8 @@ export function People() {
       if (key === "escape") {
         if (usePeople.getState().open) usePeople.getState().setOpen(null);
         else st.openSortQueue();
-      } else if (key === "b") st.openBrowse();
+      } else if (!usePeople.getState().open && "123".includes(key)) setPart((["people", "suggested", "no"] as const)["123".indexOf(key)]);
+      else if (key === "b") st.openBrowse();
       else if (key === "a") st.openAlbums();
       else if (key === "d") st.openDupes();
       else if (key === "e") st.openFiles();
@@ -123,10 +155,16 @@ export function People() {
         <PersonPage key={person.id} person={person} />
       ) : (
         <div className="people-body" ref={body}>
-          <ScanState onLeave={() => setLeaving(true)} onConvert={() => setConverting(true)} />
-          {doc.converted && <ConvertedBar />}
-          <WhoStrip />
-          <Roster filter={filter} setFilter={setFilter} />
+          <Parts part={part} setPart={setPart} />
+          {part === "people" && (
+            <>
+              <ScanState onLeave={() => setLeaving(true)} onConvert={() => setConverting(true)} />
+              {doc.converted && <ConvertedBar />}
+              <Roster filter={filter} setFilter={setFilter} />
+            </>
+          )}
+          {part === "suggested" && <Suggested />}
+          {part === "no" && <SaidNoToAll />}
         </div>
       )}
       {undo && (
@@ -371,7 +409,7 @@ export const FaceCrop = memo(function FaceCrop({ face, size, around = 1.8, class
 /** The face that stands for a person: theirs chosen, else their biggest. */
 /** A face in a video, opened in the viewer: at the moment it was seen, paused there, the face picked. */
 export function atItsMoment(face: FaceView) {
-  if (face.at != null) useFaceMode.setState({ on: true, marking: false, picked: face.id, moment: { key: face.key, at: face.at, face: face.id } });
+  if (face.at != null) useFaceMode.setState({ on: true, marking: false, picked: [face.id], moment: { key: face.key, at: face.at, face: face.id } });
 }
 
 export function portraitOf(person: Person, faces: FaceView[]): FaceView | null {
@@ -383,30 +421,178 @@ export function portraitOf(person: Person, faces: FaceView[]): FaceView | null {
 const bestFace = (faces: FaceView[]) => faces.reduce<FaceView | null>((best, f) => (!best || f.size * f.score > best.size * best.score ? f : best), null);
 
 /** Each person's faces. */
-function useFacesOf(): Map<string, FaceView[]> {
-  const doc = usePeople((s) => s.doc);
+export function useFacesOf(): Map<string, FaceView[]> {
+  return facesOf(usePeople((s) => s.doc), usePeople((s) => s.byId));
+}
+const facesOf = shared((doc: PeopleDoc | null, byId: Map<number, FaceView>) => {
+  const out = new Map<string, FaceView[]>();
+  for (const [id, a] of Object.entries(doc?.faces ?? {})) {
+    const f = byId.get(Number(id));
+    if (f) put(out, a.p, f);
+  }
+  return out;
+});
+
+/* ---------- the screen's parts ---------- */
+
+/** The faces put aside that are still in the library, a face and its twin once. */
+function useAside(): FaceView[] {
+  const no = usePeople((s) => s.doc?.no);
   const byId = usePeople((s) => s.byId);
+  const twins = useTwins();
+  return useMemo(() => oneOfTwins((no ?? []).map((id) => byId.get(id)).filter((f): f is FaceView => !!f), (f) => f.id, twins), [no, byId, twins]);
+}
+
+/** Each person's faces said not to be theirs (and not named as someone else since), with how like them each is, the most alike first. */
+function useSaidNo(): Map<string, { face: FaceView; s?: number }[]> {
+  return saidNoOf(usePeople((s) => s.doc), usePeople((s) => s.byId), usePeople((s) => s.sorted?.turnedDown), useTwins());
+}
+const saidNoOf = shared((doc: PeopleDoc | null, byId: Map<number, FaceView>, turnedDown: FacesSorted["turnedDown"], twins: ReadonlyMap<number, number[]>) => {
+  const score = new Map((turnedDown ?? []).map((m) => [`${m.face}:${m.person}`, m.score]));
+  const out = new Map<string, { face: FaceView; s?: number }[]>();
+  for (const [id, people] of Object.entries(doc?.not ?? {})) {
+    const face = byId.get(Number(id));
+    if (!face || doc!.faces[id]) continue;
+    for (const p of people) if (doc!.people[p]) put(out, p, { face, s: score.get(`${id}:${p}`) });
+  }
+  for (const [p, list] of out)
+    out.set(
+      p,
+      oneOfTwins(
+        list.sort((a, b) => (b.s ?? -1) - (a.s ?? -1) || a.face.id - b.face.id),
+        (x) => x.face.id,
+        twins,
+      ),
+    );
+  return out;
+});
+
+/** The groups of faces still waiting for a name (see `WhoStrip`): how many. */
+function useWaiting(): number {
+  const doc = usePeople((s) => s.doc);
+  const groups = usePeople((s) => s.sorted?.groups);
   return useMemo(() => {
-    const out = new Map<string, FaceView[]>();
-    for (const [id, a] of Object.entries(doc?.faces ?? {})) {
-      const f = byId.get(Number(id));
-      if (f) out.set(a.p, [...(out.get(a.p) ?? []), f]);
-    }
-    return out;
-  }, [doc, byId]);
+    const no = new Set(doc?.no ?? []);
+    return (groups ?? []).filter((g) => g.faces.filter((f) => !doc?.faces[String(f)] && !no.has(f)).length >= 2).length;
+  }, [doc, groups]);
+}
+
+const sum = (m: Map<string, unknown[]>) => [...m.values()].reduce((n, l) => n + l.length, 0);
+
+function Parts({ part, setPart }: { part: Part; setPart: (p: Part) => void }) {
+  const waiting = useWaiting();
+  const suggested = sum(useSuggestions()) + sum(useDoubts());
+  const no = sum(useSaidNo()) + useAside().length;
+  const tabs: { id: Part; label: string; n: number; title: string }[] = [
+    { id: "people", label: "People", n: usePeople((s) => Object.keys(s.doc?.people ?? {}).length), title: "Everyone named" },
+    { id: "suggested", label: "Suggested", n: waiting + suggested, title: "Groups of faces to name, and faces that look like someone named: yours to say yes or no to" },
+    { id: "no", label: "Said no", n: no, title: "Faces you put aside, and faces you said aren't someone: to look through again" },
+  ];
+  return (
+    <div className="people-parts" role="tablist">
+      <span className="btn-group">
+        {tabs.map((t, i) => (
+          <button key={t.id} role="tab" aria-selected={part === t.id} className={`btn sm ${part === t.id ? "active" : "ghost"}`} onClick={() => setPart(t.id)} title={t.title}>
+            {t.label} <span className="mono faint">{t.n.toLocaleString("en-GB")}</span> <kbd className="kbd">{i + 1}</kbd>
+          </button>
+        ))}
+      </span>
+    </div>
+  );
+}
+
+/** Whose faces a panel is about, where several people's follow each other: their portrait and name, a click going to their page. */
+function Whose({ person, part }: { person: Person; part: Part }) {
+  const face = portraitOf(person, useFacesOf().get(person.id) ?? []);
+  return (
+    <button className="chip link whose" onClick={() => usePeople.setState({ open: person.id, personPart: part })} title={`${person.name}'s page`}>
+      {face && <FaceCrop face={face} size={24} className="round" />}
+      {person.name}
+    </button>
+  );
+}
+
+/**
+ * One of many panels down a page, made only once it is near the view (and kept from then on): a
+ * hundred people's faces aren't all drawn to show the first few.
+ */
+function Near({ children }: { children: React.ReactNode }) {
+  const ref = useRef<HTMLDivElement>(null);
+  const [near, setNear] = useState(typeof IntersectionObserver === "undefined");
+  useEffect(() => {
+    const el = ref.current;
+    if (!el || near) return;
+    const io = new IntersectionObserver((es) => es.some((e) => e.isIntersecting) && setNear(true), { rootMargin: "600px" });
+    io.observe(el);
+    return () => io.disconnect();
+  }, [near]);
+  return (
+    <div ref={ref} className={near ? undefined : "near-wait"}>
+      {near && children}
+    </div>
+  );
+}
+
+/** What waits for a yes or a no: the groups of faces no one has named, then each person's faces to check, the one with most first. */
+function Suggested() {
+  const people = usePeople((s) => s.doc?.people);
+  const suggested = useSuggestions();
+  const doubts = useDoubts();
+  const list = useMemo(() => {
+    const n = (id: string) => (suggested.get(id)?.length ?? 0) + (doubts.get(id)?.length ?? 0);
+    return Object.values(people ?? {})
+      .filter((x) => n(x.id) > 0)
+      .sort((a, b) => n(b.id) - n(a.id) || a.name.localeCompare(b.name));
+  }, [people, suggested, doubts]);
+  return (
+    <>
+      <WhoStrip />
+      {list.map((x) => (
+        <Near key={x.id}>
+          <CheckFaces person={x} doubted={doubts.get(x.id) ?? []} named />
+        </Near>
+      ))}
+      {!list.length && <div className="dim">No face looks like anyone named, for now: they come up here as faces are found and people named.</div>}
+    </>
+  );
+}
+
+/** What was said no to: the faces put aside, then each person's faces said not to be theirs. */
+function SaidNoToAll() {
+  const people = usePeople((s) => s.doc?.people);
+  const said = useSaidNo();
+  const aside = useAside().length;
+  const list = Object.values(people ?? {})
+    .filter((x) => said.get(x.id)?.length)
+    .sort((a, b) => said.get(b.id)!.length - said.get(a.id)!.length || a.name.localeCompare(b.name));
+  return (
+    <>
+      <PutAside />
+      {list.map((x) => (
+        <Near key={x.id}>
+          <SaidNo person={x} named />
+        </Near>
+      ))}
+      {!list.length && !aside && <div className="dim">Nothing said no to yet: faces you put aside, and faces you say aren't someone, are kept here to look through again.</div>}
+    </>
+  );
 }
 
 /* ---------- who is this? ---------- */
 
 /** Below this a face is "less sure": less like the rest of its group than faces of one person usually are. */
 const SURE = { photo: 0.38, drawn: 0.74 };
-/** A suggestion less sure: close to the line a face has to pass to be suggested at all (0.40, 0.74 in the face index). */
+/** A suggestion less sure: close to the line a face has to pass to be suggested at all (`LIKE`). */
 const SURE_SUGGESTED = { photo: 0.48, drawn: 0.8 };
+const NO_FACES: { face: FaceView; s?: number }[] = [];
+/** A face this like one of someone's is suggested for them (`joins` in the face index): a no to one that is, is worth another look. */
+const LIKE = { photo: 0.4, drawn: 0.64 };
 /** Faces shown at once in a list of them (a group checked, faces to check): more on asking. */
 const CHECK_PAGE = 120;
-/** How many of each person's pictures were shown (Show more), and whose faces to check were open, for coming back to their page. */
+/** Of each person's, where several people's follow each other on one page: more on asking. */
+const SOME = 24;
+/** How many of each person's pictures were shown (Show more), for coming back to their page. */
 const shownUpTo = new Map<string, number>();
-const checking = new Set<string>();
 
 /** Suggested faces the surest first, or the least sure first (those teach the matching the most): kept on this computer. */
 const SUREST_KEY = "quire.people.surestFirst";
@@ -420,17 +606,22 @@ function WhoStrip() {
   const [checking, setChecking] = useState(false);
   const [left, setLeft] = useState<Set<number>>(new Set());
   const strip = useRef<HTMLElement>(null);
-  // Groups still waiting: their faces not named or put aside since they were sorted.
+  // Groups still waiting: their faces not named or put aside since they were sorted. A face and its
+  // twin (the same face on the album's other version) once: named, both are; and a group of only
+  // the two is one face, not two that agree.
+  const twins = useTwins();
   const groups = useMemo(() => {
     const d = p.doc!;
     const no = new Set(d.no);
+    const kept = new Set<number>();
     return (p.sorted?.groups ?? [])
       .map((g) => {
-        const keep = g.faces.map((f, i) => [f, g.scores[i] ?? 1] as const).filter(([f]) => !d.faces[String(f)] && !no.has(f));
+        const waiting = g.faces.map((f, i) => [f, g.scores[i] ?? 1] as const).filter(([f]) => !d.faces[String(f)] && !no.has(f));
+        const keep = oneOfTwins(waiting, ([f]) => f, twins, kept);
         return { kind: g.kind, faces: keep.map(([f]) => f), scores: keep.map(([, s]) => s) };
       })
       .filter((g) => g.faces.length >= 2);
-  }, [p.sorted, p.doc]);
+  }, [p.sorted, p.doc, twins]);
   // "Later" puts a group at the back, for now.
   const queue = useMemo(() => [...groups].sort((a, b) => order.indexOf(a.faces[0]) - order.indexOf(b.faces[0])), [groups, order]);
   const g = queue[0];
@@ -457,11 +648,11 @@ function WhoStrip() {
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (!g || isTypingTarget(e.target) || dialogOpen() || e.metaKey || e.ctrlKey || e.altKey || naming) return;
+      if (!g || isTypingTarget(e.target) || covered() || e.metaKey || e.ctrlKey || e.altKey || naming) return;
       const el = document.activeElement;
       if (el && el !== document.body && !strip.current?.contains(el)) return;
       if (e.key === "Enter" && guess) nameThem(guess.name, guess.from);
-      else if (e.key === "n" || e.key === "N") setNaming(true);
+      else if ((e.key === "n" || e.key === "N") && ticked.length) setNaming(true);
       else if (e.key === "x" || e.key === "X") putAside();
       else if (e.key === "c" || e.key === "C") setChecking(!checking);
       else if (e.key === "ArrowRight") later();
@@ -501,25 +692,29 @@ function WhoStrip() {
           <button className={`btn sm ${unsure.length ? "" : "ghost"} who-check`} onClick={() => setChecking(!checking)} title="Every face in the group, the ones least like the rest last: untick any that aren't them (C)">
             {checking ? "Done checking" : unsure.length ? `Check all ${g.faces.length}: ${unsure.length} less sure` : `Check all ${g.faces.length}`} <kbd className="kbd">C</kbd>
           </button>
-          {naming ? (
-            <NameField kind={g.kind === "drawn" ? "character" : "person"} onDone={(name) => (name && nameThem(name, guess && name === guess.name ? guess.from : null), setNaming(false))} />
-          ) : (
-            <div className="row who-actions keyed">
-              {guess && (
-                <button className="btn primary" disabled={!ticked.length} onClick={() => nameThem(guess.name, guess.from)}>
-                  <Check /> It's {guess.name} <kbd className="kbd">⏎</kbd>
-                </button>
-              )}
-              <button className={`btn ${guess ? "" : "primary"}`} disabled={!ticked.length} onClick={() => setNaming(true)}>
-                <PencilSimple /> {guess ? "Someone else" : "Name"} <kbd className="kbd">N</kbd>
+          <div className="row who-actions keyed">
+            {guess && (
+              <button className="btn primary" disabled={!ticked.length} onClick={() => nameThem(guess.name, guess.from)}>
+                <Check /> It's {guess.name} <kbd className="kbd">⏎</kbd>
               </button>
-              <button className="btn ghost" disabled={!ticked.length} onClick={putAside} title="Not a face, or no one to keep (a stranger)">
-                <X /> Put aside <kbd className="kbd">X</kbd>
-              </button>
-              <button className="btn ghost" onClick={later} disabled={queue.length < 2}>
-                Later <kbd className="kbd">→</kbd>
-              </button>
-            </div>
+            )}
+            <button className={`btn ${guess ? "" : "primary"}`} disabled={!ticked.length} onClick={() => setNaming(true)}>
+              <PencilSimple /> {guess ? "Someone else…" : "Name…"} <kbd className="kbd">N</kbd>
+            </button>
+            <button className="btn ghost" disabled={!ticked.length} onClick={putAside} title="Not a face, or no one to keep (a stranger)">
+              <X /> Put aside <kbd className="kbd">X</kbd>
+            </button>
+            <button className="btn ghost" onClick={later} disabled={queue.length < 2}>
+              Later <kbd className="kbd">→</kbd>
+            </button>
+          </div>
+          {naming && (
+            <NameDialog
+              title={g.kind === "drawn" ? "Which character is this?" : "Who is this?"}
+              faces={faces.filter((f) => !left.has(f.id))}
+              kind={g.kind === "drawn" ? "character" : "person"}
+              onDone={(name) => (name && nameThem(name, guess && name === guess.name ? guess.from : null), setNaming(false))}
+            />
           )}
         </div>
         <div className="who-queue">
@@ -576,51 +771,268 @@ function WhoStrip() {
   );
 }
 
-/** A name: a new person, or one named already (whose faces these join). */
-export function NameField({ kind, onDone, placeholder, anyKind }: { kind: PersonKind; onDone: (name: string | null, person?: Person) => void; placeholder?: string; anyKind?: boolean }) {
-  const people = usePeople((s) => s.doc?.people ?? {});
+/** The names given lately (lower case), the latest first: offered before anything is typed. */
+const lately: string[] = [];
+
+type NameOption = { person: Person } | { fresh: string };
+
+/**
+ * A name: someone named already (whose faces these join), or a new one. Those the typing matches are
+ * listed under the box, the closest first and lit: Enter takes the one lit (↑ ↓ move it), ⇧⏎ makes
+ * a new one by exactly what is typed. Nothing typed: the ones named lately, none lit until ↓.
+ * `refocus`: a change to it puts the typing back in the box (another face picked beside it).
+ */
+export function NameField({ kind, onDone, placeholder, anyKind, focus = true, refocus }: { kind: PersonKind; onDone: (name: string | null, person?: Person) => void; placeholder?: string; anyKind?: boolean; focus?: boolean; refocus?: unknown }) {
+  const people = usePeople((s) => s.doc?.people);
   const facesOf = useFacesOf();
   const [text, setText] = useState("");
+  const [lit, setLit] = useState(-1);
   const ref = useRef<HTMLInputElement>(null);
-  useEffect(() => ref.current?.focus(), []);
+  useEffect(() => {
+    if (focus) ref.current?.focus();
+  }, [focus, refocus]);
   const one = kind === "person" ? "person" : "character";
-  // Of either kind where it may be either (someone in a picture with no face to show it).
-  const matches = nameMatches(
-    Object.values(people).filter((x) => anyKind || x.kind === kind),
-    text,
-    (id) => facesOf.get(id)?.length ?? 0,
-  ).slice(0, 5);
-  const same = (x: Person) => x.name.toLowerCase() === text.trim().toLowerCase();
-  const join = matches.find((x) => same(x) && x.kind === kind) ?? matches.find(same);
+  const typed = text.trim();
+  const options = useMemo((): NameOption[] => {
+    // Of either kind where it may be either (someone in a picture with no face to show it).
+    const all = Object.values(people ?? {}).filter((x) => anyKind || x.kind === kind);
+    if (!typed) return lately.map((n) => all.find((x) => x.name.toLowerCase() === n)).filter((x): x is Person => !!x).map((person) => ({ person }));
+    const found = nameMatches(all, typed, (id) => facesOf.get(id)?.length ?? 0).slice(0, 6);
+    // No one by exactly that name: a new one, last.
+    return [...found.map((person) => ({ person })), ...(found.some((x) => x.name.toLowerCase() === typed.toLowerCase()) ? [] : [{ fresh: typed }])];
+  }, [people, anyKind, kind, typed, facesOf]);
+  const take = (o: NameOption | undefined) => {
+    if (!o) return onDone(null);
+    const name = "person" in o ? o.person.name : o.fresh;
+    lately.splice(0, lately.length, ...[name.toLowerCase(), ...lately.filter((n) => n !== name.toLowerCase())].slice(0, 6));
+    onDone(name, "person" in o ? o.person : undefined);
+  };
+  /** By exactly what is typed: the one of that name, else a new one. */
+  const exact = (): NameOption => options.find((o) => "person" in o && o.person.name.toLowerCase() === typed.toLowerCase()) ?? { fresh: typed };
   return (
     <div className="name-field">
       <input
         ref={ref}
         className="input"
+        role="combobox"
+        aria-expanded={options.length > 0}
+        aria-autocomplete="list"
         placeholder={placeholder ?? (kind === "person" ? "Who is it?" : "Which character?")}
         value={text}
-        onChange={(e) => setText(e.target.value)}
+        onChange={(e) => (setText(e.target.value), setLit(e.target.value.trim() ? 0 : -1))}
         onKeyDown={(e) => {
           e.stopPropagation();
-          if (e.key === "Enter") onDone(text.trim() || null, join);
-          if (e.key === "Escape") onDone(null);
+          // A name being put together (Japanese, Chinese…): its Enter ends that, not this.
+          if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+          if (e.key === "Enter") take(typed && (e.shiftKey || e.metaKey || e.ctrlKey) ? exact() : options[lit]);
+          else if (e.key === "Escape") onDone(null);
+          else if (e.key === "ArrowDown") setLit(Math.min(lit + 1, options.length - 1));
+          else if (e.key === "ArrowUp") setLit(Math.max(lit - 1, typed ? 0 : -1));
+          else return;
+          e.preventDefault();
         }}
       />
-      <div className="row">
-        {matches.map((m) => {
+      <div className="name-options" role="listbox">
+        {!typed && options.length > 0 && <span className="label">Named lately</span>}
+        {options.map((o, i) => {
+          const on = i === lit;
+          // Lit by the pointer only when it moves: a list coming up under it lights nothing.
+          const row = { role: "option", "aria-selected": on, className: `name-option ${on ? "lit" : ""}`, onMouseMove: () => !on && setLit(i), onMouseDown: (e: React.MouseEvent) => e.preventDefault(), onClick: () => take(o) };
+          if ("fresh" in o)
+            return (
+              <button key="new" {...row}>
+                <span className="name-option-new">
+                  <Plus />
+                </span>
+                <span className="ellipsis grow">
+                  A new {one}: <b>{o.fresh}</b>
+                </span>
+                <kbd className="kbd">{on ? "⏎" : "⇧⏎"}</kbd>
+              </button>
+            );
+          const m = o.person;
           const face = portraitOf(m, facesOf.get(m.id) ?? []);
+          const n = facesOf.get(m.id)?.length ?? 0;
           return (
-            <button key={m.id} className="chip link" onClick={() => onDone(m.name, m)}>
-              {face && <FaceCrop face={face} size={20} className="round" />} Add to {m.name}
-              {m.kind === "character" && m.from && <span className="faint">{m.from}</span>}
-              {anyKind && m.kind !== kind && <span className="faint">{m.kind}</span>}
+            <button key={m.id} {...row}>
+              {face ? <FaceCrop face={face} size={28} className="round" /> : <span className="name-option-new" />}
+              <span className="ellipsis grow">
+                {m.name}
+                {m.kind === "character" && m.from && <span className="faint"> · {m.from}</span>}
+                {anyKind && m.kind !== kind && <span className="faint"> · {m.kind}</span>}
+              </span>
+              <span className="mono faint small">{n.toLocaleString("en-GB")}</span>
+              {on && <kbd className="kbd">⏎</kbd>}
             </button>
           );
         })}
-        {!matches.length && <span className="faint small">{text ? `A new ${one}, on Enter.` : `Type a name, or part of one you've named.`}</span>}
-        {join && <span className="faint small">Enter adds them to {join.name}.</span>}
+        {!options.length && <span className="faint small">Type a name, or part of one you've named.</span>}
       </div>
     </div>
+  );
+}
+
+/** Who some faces are, asked in a dialog over the page: the faces, and the name (see `NameField`). */
+function NameDialog({ title, faces, kind, placeholder, onDone }: { title: string; faces: FaceView[]; kind: PersonKind; placeholder?: string; onDone: (name: string | null) => void }) {
+  return (
+    <Modal title={title} onClose={() => onDone(null)}>
+      <div className="name-dialog">
+        <div className="name-dialog-faces">
+          {faces.slice(0, 5).map((f) => (
+            <FaceCrop key={f.id} face={f} size={84} />
+          ))}
+          {faces.length > 5 && <span className="mono dim">+{(faces.length - 5).toLocaleString("en-GB")}</span>}
+        </div>
+        <NameField kind={kind} placeholder={placeholder} onDone={(name) => onDone(name)} />
+        <div className="faint small keyed name-dialog-keys">
+          <kbd className="kbd">⏎</kbd> the one lit · <kbd className="kbd">↑</kbd> <kbd className="kbd">↓</kbd> another · <kbd className="kbd">⇧⏎</kbd> a new one by exactly this name
+        </div>
+      </div>
+    </Modal>
+  );
+}
+
+/** The whole picture a face is in, the face outlined, with what can be said of it from there. */
+function WholePicture({ title, face, onClose, children }: { title: string; face: FaceView; onClose: () => void; children: React.ReactNode }) {
+  const item = useItems().get(face.key);
+  if (!item) return null;
+  return (
+    <Modal title={title} onClose={onClose} wide>
+      <div className="source-compare">
+        <OnePicture item={item} mark={face.bbox} caption={<span className="mono">{item.name}</span>} />
+        <div className="row source-compare-acts">
+          <button className="btn sm ghost" onClick={onClose}>
+            <ArrowLeft /> Back <kbd className="kbd">Esc</kbd>
+          </button>
+          <span className="grow" />
+          <button className="btn sm ghost" onClick={() => (onClose(), atItsMoment(face), useStore.getState().openViewer([item], 0, { kind: "browse" }))} title="The picture in the viewer">
+            Open in the viewer
+          </button>
+          {children}
+        </div>
+      </div>
+    </Modal>
+  );
+}
+
+/**
+ * The faces put aside (not a face, or no one to keep), to look through again: brought back, a face
+ * waits to be named like any other (in a group, or suggested for who it looks like). One that looks
+ * like someone named says so, with how alike; those come first.
+ */
+function PutAside() {
+  const p = usePeople();
+  const [limit, setLimit] = useState(SOME);
+  const [like, setLike] = useState<ReadonlyMap<number, { person: string; score: number }>>(new Map());
+  const [looking, setLooking] = useState<FaceView | null>(null);
+  const doc = p.doc!;
+  const aside = useAside();
+  // Who each looks like: asked again as what is said of faces changes.
+  const likeAside = p.likeAside;
+  useEffect(() => {
+    let live = true;
+    void likeAside()
+      .then((found) => live && setLike(new Map(found.map((m) => [m.face, m]))))
+      .catch(() => {});
+    return () => {
+      live = false;
+    };
+  }, [doc, likeAside]);
+  const faces = useMemo(
+    () =>
+      aside
+        .map((face) => {
+          const m = like.get(face.id);
+          const who = m && doc.people[m.person];
+          return { face, who, s: who ? m.score : undefined };
+        })
+        .sort((a, b) => (b.s ?? -1) - (a.s ?? -1) || b.face.size - a.face.size || a.face.id - b.face.id),
+    [aside, like, doc.people],
+  );
+  const shown = faces.slice(0, limit);
+  const ids = shown.map((x) => x.face.id);
+  const { picked, pick, setPicked } = useRunPick(ids);
+  if (!aside.length) return null;
+  const pickedNow = ids.filter((id) => picked.has(id));
+  const back = (f: number[]) => (p.bringBack(f), setPicked(new Set()));
+  const seen = looking && faces.find((x) => x.face.id === looking.id);
+  return (
+    <section className="found panel">
+      <div className="row found-head">
+        <b className="grow">
+          Put aside: {aside.length.toLocaleString("en-GB")} face{aside.length === 1 ? "" : "s"}
+        </b>
+        {pickedNow.length > 0 && (
+          <>
+            <span className="small mono">{pickedNow.length} picked</span>
+            <button className="btn sm primary" onClick={() => back(pickedNow)}>
+              <ArrowCounterClockwise /> Bring back
+            </button>
+            <button className="btn sm ghost" onClick={() => setPicked(new Set())}>
+              Unpick
+            </button>
+          </>
+        )}
+        {pickedNow.length < ids.length && (
+          <button className="btn sm ghost" onClick={() => setPicked(new Set(ids))}>
+            Pick all {ids.length.toLocaleString("en-GB")} shown
+          </button>
+        )}
+      </div>
+      {(
+        <>
+          <div className="small dim">Faces you put aside: not a face, or no one to keep. Brought back, a face waits to be named again: in a group under “Who is this?”, or suggested for who it looks like. Click to pick (shift for a run), double-click for the whole picture.</div>
+            <div className="found-grid">
+              {shown.map(({ face: f, who, s }, i) => (
+                <div key={f.id} className={`found-face ${picked.has(f.id) ? "picked" : ""}`} onClick={(e) => pick(i, e)} onDoubleClick={() => setLooking(f)} title="Click: pick it (shift: a run); double-click: the whole picture it is in">
+                  <FaceCrop face={f} size={104} />
+                  {who && s != null && (
+                    <span className="match-score mono ellipsis" title={`${Math.round(s * 100)}% like the closest of ${who.name}'s faces`}>
+                      {Math.round(s * 100)}% {who.name}?
+                    </span>
+                  )}
+                  {picked.has(f.id) && (
+                    <span className="tile-check">
+                      <Check />
+                    </span>
+                  )}
+                  <span className="found-actions">
+                    {who ? (
+                      <button className="btn sm" title={`It is ${who.name}`} onClick={(e) => (e.stopPropagation(), p.accept([f.id], who.id))}>
+                        <Check />
+                      </button>
+                    ) : (
+                      <span />
+                    )}
+                    <button className="btn sm" title="Bring it back, to name it" onClick={(e) => (e.stopPropagation(), back([f.id]))}>
+                      <ArrowCounterClockwise />
+                    </button>
+                  </span>
+                </div>
+              ))}
+            </div>
+          {faces.length > limit && (
+            <div className="row person-more">
+              <button className="btn sm" onClick={() => setLimit(limit + CHECK_PAGE)}>
+                Show more ({(faces.length - limit).toLocaleString("en-GB")} left)
+              </button>
+            </div>
+          )}
+        </>
+      )}
+      {looking && seen && (
+        <WholePicture title={seen.who ? `${seen.who.name}?` : "Put aside"} face={looking} onClose={() => setLooking(null)}>
+          {seen.who && (
+            <button className="btn sm" onClick={() => (p.accept([looking.id], seen.who!.id), setLooking(null))}>
+              <Check /> It is {seen.who.name}
+            </button>
+          )}
+          <button className="btn sm primary" onClick={() => (back([looking.id]), setLooking(null))}>
+            <ArrowCounterClockwise /> Bring back
+          </button>
+        </WholePicture>
+      )}
+    </section>
   );
 }
 
@@ -634,19 +1046,14 @@ function Roster({ filter, setFilter }: { filter: Filter; setFilter: (f: Filter) 
   const [q, setQ] = useState("");
   const find = useRef<HTMLInputElement>(null);
   const people = Object.values(p.doc!.people);
-  // Each person's pictures, counted once (not in every comparison of the sort).
-  const counts = useMemo(() => {
-    const keys = new Map([...facesOf].map(([id, fs]) => [id, new Set(fs.map((f) => f.key))]));
-    // With the pictures they are in whose face isn't known.
-    for (const [k, ids] of Object.entries(p.doc?.present ?? {})) for (const id of ids) keys.set(id, (keys.get(id) ?? new Set()).add(k));
-    return new Map([...keys].map(([id, ks]) => [id, ks.size]));
-  }, [facesOf, p.doc]);
-  const countOf = (id: string) => counts.get(id) ?? 0;
+  // Each person's pictures, counted once (not in every comparison of the sort): those with a face of theirs, and those they are in with none known.
+  const theirs = useMemo(() => picturesOf(p.doc!, p.faces), [p.doc, p.faces]);
+  const countOf = (id: string) => theirs.get(id)?.length ?? 0;
   const shown = people.filter((x) => (filter === "all" || x.kind === filter) && (!q || x.name.toLowerCase().includes(q.toLowerCase()))).sort((a, b) => countOf(b.id) - countOf(a.id) || a.name.localeCompare(b.name));
   const n = (k: Filter) => people.filter((x) => k === "all" || x.kind === k).length;
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "/" && !isTypingTarget(e.target) && !dialogOpen()) {
+      if (e.key === "/" && !isTypingTarget(e.target) && !covered()) {
         e.preventDefault();
         find.current?.focus();
       }
@@ -689,7 +1096,7 @@ function Roster({ filter, setFilter }: { filter: Filter; setFilter: (f: Filter) 
             const face = portraitOf(x, facesOf.get(x.id) ?? []);
             const count = countOf(x.id);
             return (
-              <button key={x.id} className="roster-person" onClick={() => p.setOpen(x.id)}>
+              <button key={x.id} className="roster-person" onClick={() => usePeople.setState({ open: x.id, personPart: "people" })}>
                 {face ? <FaceCrop face={face} size={160} className="roster-face" /> : <span className="face-crop roster-face" style={{ width: 160, height: 160 }} />}
                 <span className="roster-name">{x.name}</span>
                 <span className="mono dim roster-meta">{x.kind === "character" ? (x.from ?? `${count} pictures`) : `${count.toLocaleString("en-GB")} photo${count === 1 ? "" : "s"}`}</span>
@@ -736,6 +1143,10 @@ function PersonPage({ person }: { person: Person }) {
   const setLimit = (n: number) => (shownUpTo.set(person.id, n), setLimitNow(n));
   const page = useRef<HTMLDivElement>(null);
   useScrollMemory(`person:${person.id}`, page, true);
+  const part = usePeople((s) => s.personPart);
+  const setPart = (to: Part) => usePeople.setState({ personPart: to });
+  const toCheck = (useSuggestions().get(person.id)?.length ?? 0) + (useDoubts().get(person.id)?.length ?? 0);
+  const saidNo = useSaidNo().get(person.id)?.length ?? 0;
   const doubted = useDoubts().get(person.id);
   const doubtSet = useMemo(() => new Set(doubted ?? []), [doubted]);
   const yearOf = (f: FaceView) => new Date(items.get(f.key)?.modified ?? 0).getFullYear();
@@ -779,8 +1190,10 @@ function PersonPage({ person }: { person: Person }) {
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (isTypingTarget(e.target) || dialogOpen() || e.metaKey || e.ctrlKey || e.altKey || !picked.size) return;
-      if (e.key === "x" || e.key === "X") (p.notThem([...picked], person.id), setPicked(new Set()));
+      if (isTypingTarget(e.target) || covered() || e.metaKey || e.ctrlKey || e.altKey) return;
+      if ("123".includes(e.key)) setPart((["people", "suggested", "no"] as const)["123".indexOf(e.key)]);
+      else if (part !== "people" || !picked.size) return;
+      else if (e.key === "x" || e.key === "X") (p.notThem([...picked], person.id), setPicked(new Set()));
       else if (e.key === "s" || e.key === "S") setSplitting(true);
       else if ((e.key === "u" || e.key === "U") && one !== null) (p.setPortrait(person.id, one), setPicked(new Set()));
       else return;
@@ -882,6 +1295,25 @@ function PersonPage({ person }: { person: Person }) {
           </>
         }
       />
+      <div className="people-parts" role="tablist">
+        <span className="btn-group">
+          {(
+            [
+              { id: "people", label: drawn ? "Pictures" : "Photos", n: pictures },
+              { id: "suggested", label: "Suggested", n: toCheck },
+              { id: "no", label: "Said no", n: saidNo },
+            ] as const
+          ).map((t, i) => (
+            <button key={t.id} role="tab" aria-selected={part === t.id} className={`btn sm ${part === t.id ? "active" : "ghost"}`} onClick={() => setPart(t.id)}>
+              {t.label} <span className="mono faint">{t.n.toLocaleString("en-GB")}</span> <kbd className="kbd">{i + 1}</kbd>
+            </button>
+          ))}
+        </span>
+      </div>
+      {part === "suggested" && (toCheck ? <CheckFaces person={person} doubted={doubted ?? []} /> : <div className="dim">No face waits for a yes or a no: faces that look like {person.name} come up here.</div>)}
+      {part === "no" && (saidNo ? <SaidNo person={person} /> : <div className="dim">No face was said not to be {person.name}.</div>)}
+      {part === "people" && (
+        <>
       {drawn && <CharacterFacts person={person} keys={theirKeys} />}
       <div className="person-cols">
         <div>
@@ -914,7 +1346,6 @@ function PersonPage({ person }: { person: Person }) {
           </div>
         </div>
       </div>
-      <CheckFaces person={person} doubted={doubted ?? []} />
       {noFace.length > 0 && <NoFaceFound person={person} keys={noFace} />}
       <div className="person-pics-head keyed">
         <div className="label">
@@ -927,7 +1358,7 @@ function PersonPage({ person }: { person: Person }) {
           </button>
         )}
         <span className="grow" />
-        {picked.size > 0 && !splitting && (
+        {picked.size > 0 && (
           <>
             <span className="mono">{picked.size} picked</span>
             {one !== null && (
@@ -947,20 +1378,21 @@ function PersonPage({ person }: { person: Person }) {
           </>
         )}
         {splitting && (
-          <div className="split-field">
-            <NameField
-              kind={person.kind}
-              placeholder={`Who ${picked.size === 1 ? "is this" : `are these ${picked.size}`}?`}
-              onDone={(name) => {
-                if (name) {
-                  p.notThem([...picked], person.id);
-                  p.name([...picked], name, null, [], true);
-                }
-                setSplitting(false);
-                setPicked(new Set());
-              }}
-            />
-          </div>
+          <NameDialog
+            title={`Who ${picked.size === 1 ? "is this" : `are these ${picked.size}`}, if not ${person.name}?`}
+            faces={pickedFaces}
+            kind={person.kind}
+            onDone={(name) => {
+              setSplitting(false);
+              if (!name) return;
+              // Their own name again: they stay theirs.
+              if (name.toLowerCase() !== person.name.toLowerCase()) {
+                p.notThem([...picked], person.id);
+                p.name([...picked], name, null, [], true);
+              }
+              setPicked(new Set());
+            }}
+          />
         )}
       </div>
       <div className="person-pics">
@@ -974,6 +1406,8 @@ function PersonPage({ person }: { person: Person }) {
             Show more ({(tiles.length - limit).toLocaleString("en-GB")} left)
           </button>
         </div>
+      )}
+        </>
       )}
       <ContextMenu at={menu?.at ?? null} items={menu?.items ?? []} onClose={() => setMenu(null)} />
     </div>
@@ -1175,7 +1609,7 @@ function NoFaceFound({ person, keys }: { person: Person; keys: string[] }) {
   const [menu, setMenu] = useState<{ at: { x: number; y: number }; items: MenuItem[] } | null>(null);
   const list = keys.map((k) => items.get(k)).filter((i): i is MediaItem => !!i).sort((a, b) => b.modified - a.modified);
   const open = (it: MediaItem) => {
-    useFaceMode.setState({ on: true, marking: false, picked: null });
+    useFaceMode.setState({ on: true, marking: false, picked: [] });
     useStore.getState().openViewer(list, Math.max(0, list.indexOf(it)), { kind: "browse" });
   };
   if (!root) return null;
@@ -1228,19 +1662,14 @@ function NoFaceFound({ person, keys }: { person: Person; keys: string[] }) {
  * said yes to. No, not them, keeps it from being suggested for them again. Picked with clicks (shift:
  * a run), many are said yes or no to at once.
  */
-function CheckFaces({ person, doubted }: { person: Person; doubted: number[] }) {
+function CheckFaces({ person, doubted, named }: { person: Person; doubted: number[]; named?: boolean }) {
   const p = usePeople();
-  // Open and as far along as it was, coming back from a picture.
-  const [open, setOpenNow] = useState(() => checking.has(person.id));
-  const setOpen = (on: boolean) => (on ? checking.add(person.id) : checking.delete(person.id), setOpenNow(on));
-  const [limit, setLimit] = useState(CHECK_PAGE);
+  const [limit, setLimit] = useState(named ? SOME : CHECK_PAGE);
   // A face double-clicked: the whole picture it is in, to tell whether it is them.
   const [looking, setLooking] = useState<{ face: FaceView; yes: () => void } | null>(null);
   // Right-click: its menu; "someone else": who, typed (an existing person, or a new one).
   const [menu, setMenu] = useState<{ at: { x: number; y: number }; items: MenuItem[] } | null>(null);
   const [naming, setNaming] = useState<FaceView | null>(null);
-  const items = useItems();
-  const lookingAt = looking ? items.get(looking.face.key) : undefined;
   const suggested = useSuggestions().get(person.id);
   const found = useMemo(() => (suggested ?? []).map(({ face, s }) => ({ face: p.byId.get(face), s })).filter((x): x is { face: FaceView; s: number } => !!x.face), [suggested, p.byId]);
   const doubts = useMemo(() => doubted.map((id) => p.byId.get(id)).filter((f): f is FaceView => !!f), [doubted, p.byId]);
@@ -1271,6 +1700,8 @@ function CheckFaces({ person, doubted }: { person: Person; doubted: number[] }) 
   const someoneElse = (f: FaceView, name: string | null) => {
     setNaming(null);
     if (!name) return;
+    // Their own name: a yes.
+    if (name.toLowerCase() === person.name.toLowerCase()) return p.accept([f.id], person.id);
     p.notThem([f.id], person.id);
     p.name([f.id], name, null, [], true);
   };
@@ -1288,7 +1719,7 @@ function CheckFaces({ person, doubted }: { person: Person; doubted: number[] }) 
     });
   };
   const face = (f: FaceView, i: number, yes: () => void, cls = "", s?: number) => (
-    <div key={f.id} className={`found-face ${cls} ${picked.has(f.id) ? "picked" : ""} ${naming?.id === f.id ? "naming" : ""}`} onClick={(e) => pick(i, e)} onDoubleClick={() => setLooking({ face: f, yes })} onContextMenu={(e) => faceMenu(e, f, yes)} title="Click: pick it (shift: a run); double-click: the whole picture it is in; right-click for more">
+    <div key={f.id} className={`found-face ${cls} ${picked.has(f.id) ? "picked" : ""}`} onClick={(e) => pick(i, e)} onDoubleClick={() => setLooking({ face: f, yes })} onContextMenu={(e) => faceMenu(e, f, yes)} title="Click: pick it (shift: a run); double-click: the whole picture it is in; right-click for more">
       <FaceCrop face={f} size={104} />
       {s != null && (
         <span className={`match-score mono ${s < SURE_SUGGESTED[f.kind] ? "unsure" : ""}`} title={`${Math.round(s * 100)}% like the closest of their faces${s < SURE_SUGGESTED[f.kind] ? ": less sure, look closer" : ""}`}>
@@ -1313,11 +1744,13 @@ function CheckFaces({ person, doubted }: { person: Person; doubted: number[] }) 
   return (
     <section className={`found panel ${doubts.length ? "has-doubts" : ""}`}>
       <div className="row found-head">
+        {named && <Whose person={person} part="suggested" />}
         <b className="grow">
-          Faces to check: {what}
+          {named ? "" : "Faces to check: "}
+          {what}
           {unsure ? <span className="dim">, {unsure} less sure</span> : null}
         </b>
-        {open && pickedNow.length > 0 && (
+        {pickedNow.length > 0 && (
           <>
             <span className="small mono">{pickedNow.length} picked</span>
             <button className="btn sm primary" onClick={yesPicked} title={`Every one picked is ${person.name}`}>
@@ -1331,73 +1764,158 @@ function CheckFaces({ person, doubted }: { person: Person; doubted: number[] }) 
             </button>
           </>
         )}
-        {open && pickedNow.length < shown.length && (
+        {pickedNow.length < shown.length && (
           <button className="btn sm ghost" onClick={() => setPicked(new Set(shown))} title="Pick every face shown, to say yes or no to all of them">
             Pick all {shown.length.toLocaleString("en-GB")} shown
           </button>
         )}
-        <button className="btn sm" onClick={() => setOpen(!open)}>
-          {open ? "Done" : "Check them"}
-        </button>
       </div>
-      {naming && (
-        <div className="split-field">
-          <NameField kind={person.kind} placeholder={`Who is this, if not ${person.name}?`} onDone={(name) => someoneElse(naming, name)} />
-        </div>
-      )}
-      {open && doubts.length > 0 && (
+      {naming && <NameDialog title={`Who is this, if not ${person.name}?`} faces={[naming]} kind={person.kind} onDone={(name) => someoneElse(naming, name)} />}
+      {doubts.length > 0 && (
         <>
           <div className="small dim">Given them (by a tag, or with a group) but like none of their other faces: perhaps someone else in the picture. They don't count for them until you say yes.</div>
           <div className="found-grid">{shownDoubts.map((f, i) => face(f, i, () => p.confirm([f.id]), "doubt"))}</div>
         </>
       )}
-      {open && found.length > 0 && (
+      {found.length > 0 && (
         <>
           <div className="row found-sub">
             <span className="small dim">Suggested: faces in other pictures that look like them, each with how alike it is to the closest of theirs. None is theirs until you say yes; no keeps it from being suggested for them again. Click faces to pick them (shift for a run), double-click for the whole picture. Least sure first teaches the matching the most: a yes there shows it a new side of them (another angle, outfit or style), and a no a look-alike to keep apart, while a yes to a sure one adds little.</span>
             <button className="btn sm ghost" onClick={() => setSurest(!surest)} title={surest ? "The surest first: click for the least sure first (the ones that teach the matching the most)" : "The least sure first: click for the surest first"}>
               {surest ? <SortDescending /> : <SortAscending />} {surest ? "Surest first" : "Least sure first"}
             </button>
-            <button className="btn sm primary" onClick={() => p.accept(found.map((x) => x.face.id), person.id)} title={`Every one of these is ${person.name}`}>
-              <Check /> Yes, all {found.length.toLocaleString("en-GB")}
-            </button>
+            {named ? (
+              // One of several people's on the page: a quiet button, and a yes only to the faces shown.
+              <button className="btn sm" onClick={() => p.accept(shownFound.map((x) => x.face.id), person.id)} title={`Every face shown here is ${person.name}`}>
+                <Check /> Yes, the {shownFound.length.toLocaleString("en-GB")} shown
+              </button>
+            ) : (
+              <button className="btn sm primary" onClick={() => p.accept(found.map((x) => x.face.id), person.id)} title={`Every one of these is ${person.name}`}>
+                <Check /> Yes, all {found.length.toLocaleString("en-GB")}
+              </button>
+            )}
           </div>
           <div className="found-grid">{shownFound.map(({ face: f, s }, i) => face(f, shownDoubts.length + i, () => p.accept([f.id], person.id), s < SURE_SUGGESTED[kind] ? "unsure" : "", s))}</div>
         </>
       )}
-      {open && doubts.length + found.length > limit && (
+      {doubts.length + found.length > limit && (
         <div className="row person-more">
           <button className="btn sm" onClick={() => setLimit(limit + CHECK_PAGE)}>
             Show more ({(doubts.length + found.length - limit).toLocaleString("en-GB")} left)
           </button>
         </div>
       )}
-      {looking && lookingAt && (
-        <Modal title={`${person.name}?`} onClose={() => setLooking(null)} wide>
-          <div className="source-compare">
-            <OnePicture item={lookingAt} mark={looking.face.bbox} caption={<span className="mono">{lookingAt.name}</span>} />
-            <div className="row source-compare-acts">
-              <button className="btn sm ghost" onClick={() => setLooking(null)}>
-                <ArrowLeft /> Back <kbd className="kbd">Esc</kbd>
-              </button>
-              <span className="grow" />
-              <button className="btn sm ghost" onClick={() => (setLooking(null), atItsMoment(looking.face), useStore.getState().openViewer([lookingAt], 0, { kind: "browse" }))} title="The picture in the viewer">
-                Open in the viewer
-              </button>
-              <button className="btn sm ghost" onClick={() => (setNaming(looking.face), setLooking(null))} title="Someone else is in it: who">
-                Someone else…
-              </button>
-              <button className="btn sm ghost" onClick={() => (p.notThem([looking.face.id], person.id), setLooking(null))} title={`Not ${person.name}`}>
-                <X /> Not them
-              </button>
-              <button className="btn sm primary" onClick={() => (looking.yes(), setLooking(null))} title={`Yes, ${person.name}`}>
-                <Check /> Yes, {person.name}
-              </button>
-            </div>
-          </div>
-        </Modal>
+      {looking && (
+        <WholePicture title={`${person.name}?`} face={looking.face} onClose={() => setLooking(null)}>
+          <button className="btn sm ghost" onClick={() => (setNaming(looking.face), setLooking(null))} title="Someone else is in it: who">
+            Someone else…
+          </button>
+          <button className="btn sm ghost" onClick={() => (p.notThem([looking.face.id], person.id), setLooking(null))} title={`Not ${person.name}`}>
+            <X /> Not them
+          </button>
+          <button className="btn sm primary" onClick={() => (looking.yes(), setLooking(null))} title={`Yes, ${person.name}`}>
+            <Check /> Yes, {person.name}
+          </button>
+        </WholePicture>
       )}
       <ContextMenu at={menu?.at ?? null} items={menu?.items ?? []} onClose={() => setMenu(null)} />
+    </section>
+  );
+}
+
+/**
+ * The faces said not to be them, to look through again: each with how like the closest of their own
+ * faces it is, the most alike first (a no to one of those is the likeliest to have been a slip). A
+ * yes after all makes it theirs; the no taken back, it may be suggested for them again. Faces since
+ * named as someone else aren't listed: who they are is known.
+ */
+function SaidNo({ person, named }: { person: Person; named?: boolean }) {
+  const p = usePeople();
+  const [limit, setLimit] = useState(named ? SOME : CHECK_PAGE);
+  const [looking, setLooking] = useState<FaceView | null>(null);
+  const faces = useSaidNo().get(person.id) ?? NO_FACES;
+  const shown = faces.slice(0, limit);
+  const ids = shown.map((x) => x.face.id);
+  const { picked, pick, setPicked } = useRunPick(ids);
+  if (!faces.length) return null;
+  const pickedNow = ids.filter((id) => picked.has(id));
+  const alike = (x: { face: FaceView; s?: number }) => x.s != null && x.s >= LIKE[x.face.kind];
+  const again = faces.filter(alike).length;
+  const yes = (f: number[]) => (p.accept(f, person.id), setPicked(new Set()));
+  const back = (f: number[]) => (p.suggestAgain(f, person.id), setPicked(new Set()));
+  return (
+    <section className="found panel">
+      <div className="row found-head">
+        {named && <Whose person={person} part="no" />}
+        <b className="grow">
+          {named ? "Not them" : "Said no"}: {faces.length.toLocaleString("en-GB")} face{faces.length === 1 ? "" : "s"}
+          {again > 0 && <span className="dim">, {again.toLocaleString("en-GB")} that look{again === 1 ? "s" : ""} a lot like them</span>}
+        </b>
+        {pickedNow.length > 0 && (
+          <>
+            <span className="small mono">{pickedNow.length} picked</span>
+            <button className="btn sm primary" onClick={() => yes(pickedNow)} title={`Every one picked is ${person.name} after all`}>
+              <Check /> Yes, {person.name} after all
+            </button>
+            <button className="btn sm" onClick={() => back(pickedNow)} title={`No longer "not ${person.name}": they may be suggested for them again`}>
+              <ArrowCounterClockwise /> Take the no back
+            </button>
+            <button className="btn sm ghost" onClick={() => setPicked(new Set())}>
+              Unpick
+            </button>
+          </>
+        )}
+      </div>
+      {(
+        <>
+          <div className="small dim">Faces you said aren't {person.name}, each with how alike it is to the closest of theirs, the most alike first: the higher, the likelier the no was a slip. A yes makes it theirs after all; the no taken back, it is only suggested again. Click to pick (shift for a run), double-click for the whole picture.</div>
+          <div className="found-grid">
+            {shown.map((x, i) => {
+              const f = x.face;
+              return (
+                <div key={f.id} className={`found-face ${alike(x) ? "unsure" : ""} ${picked.has(f.id) ? "picked" : ""}`} onClick={(e) => pick(i, e)} onDoubleClick={() => setLooking(f)} title="Click: pick it (shift: a run); double-click: the whole picture it is in">
+                  <FaceCrop face={f} size={104} />
+                  {x.s != null && (
+                    <span className={`match-score mono ${alike(x) ? "unsure" : ""}`} title={`${Math.round(x.s * 100)}% like the closest of their faces${alike(x) ? ": alike enough to be suggested, look again" : ""}`}>
+                      {Math.round(x.s * 100)}%
+                    </span>
+                  )}
+                  {picked.has(f.id) && (
+                    <span className="tile-check">
+                      <Check />
+                    </span>
+                  )}
+                  <span className="found-actions">
+                    <button className="btn sm" title={`Yes, ${person.name} after all`} onClick={(e) => (e.stopPropagation(), yes([f.id]))}>
+                      <Check />
+                    </button>
+                    <button className="btn sm" title="Take the no back: it may be suggested for them again" onClick={(e) => (e.stopPropagation(), back([f.id]))}>
+                      <ArrowCounterClockwise />
+                    </button>
+                  </span>
+                </div>
+              );
+            })}
+          </div>
+          {faces.length > limit && (
+            <div className="row person-more">
+              <button className="btn sm" onClick={() => setLimit(limit + CHECK_PAGE)}>
+                Show more ({(faces.length - limit).toLocaleString("en-GB")} left)
+              </button>
+            </div>
+          )}
+        </>
+      )}
+      {looking && (
+        <WholePicture title={`${person.name} after all?`} face={looking} onClose={() => setLooking(null)}>
+          <button className="btn sm ghost" onClick={() => (back([looking.id]), setLooking(null))} title="It may be suggested for them again">
+            <ArrowCounterClockwise /> Take the no back
+          </button>
+          <button className="btn sm primary" onClick={() => (yes([looking.id]), setLooking(null))}>
+            <Check /> Yes, {person.name}
+          </button>
+        </WholePicture>
+      )}
     </section>
   );
 }
@@ -1456,4 +1974,3 @@ const PictureTile = memo(function PictureTile({ faces, doubts, picked, onPick, o
   );
 });
 
-export { kindOfFace };

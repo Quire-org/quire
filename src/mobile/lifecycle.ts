@@ -3,6 +3,7 @@ import { listen } from "@tauri-apps/api/event";
 import { api } from "../lib/api";
 import { can, useJobs } from "../lib/jobs";
 import { flushAll } from "../lib/pending";
+import { statsClosing } from "../lib/stats";
 import { useStore } from "../store";
 
 /**
@@ -28,9 +29,12 @@ export function resumeJobs() {
 async function left() {
   pauseJobs();
   const st = useStore.getState();
-  if (!st.root || !st.vault?.exists || !st.vault.unlocked) return;
-  useLock.setState({ locked: true });
-  // What is still waiting to be saved goes into the vault: the backend locks it a moment later.
+  if (!st.root) return;
+  // What is on show is noted as far as it got: the app may never come back from here.
+  statsClosing();
+  const vaulted = !!st.vault?.exists && st.vault.unlocked;
+  if (vaulted) useLock.setState({ locked: true });
+  // What is still waiting to be saved is saved (into the vault, which the backend locks a moment later).
   await flushAll().catch(() => {});
 }
 

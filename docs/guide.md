@@ -20,10 +20,14 @@ How Quire works, screen by screen, and its keys. The [README](../README.md) has 
   duplicates, series to decide, what saved Find searches found (each platform under its logo),
   what is in Find's basket (a row per platform under its logo, or the first few of each with
   their logo when small), what extensions share, artists suggested; the albums you were reading
-  at their page, recently viewed, newest, where you were, **Jump in** (saved searches you pick,
-  from any platform: one click runs it in its platform's Find); this day in other years, a random
-  handful, favourites, pictures you choose, pictures not seen in a year, a slideshow, one picture
-  (pinned or new each day), Scrapbook covers; Activity, the drive, backup; shortcuts to screens,
+  at their page, recently viewed, where you were, **Jump in** (saved searches you pick,
+  from any platform: one click runs it in its platform's Find); this day in other years,
+  **Pictures** (the newest first or a random handful, of the pictures its filters choose: your
+  favourites, a person, a folder), a slideshow, one picture (pinned or new each day), Scrapbook
+  covers; **A statistic** (numbers: how many pictures, videos, albums, people, tags, how much
+  room, what you viewed and for how long, each a count or a share; or a chart: file types,
+  folders, ratings, tags, people, artists, what was added when, time spent, as a pie, bars or a
+  line); Activity, the drive, backup; shortcuts to screens,
   Find platforms and plugins; the Theme, every look drawn in its own colours (its key goes to the
   next). Every picture block narrows its pictures with Browse's own filters
   (where, folders, type, tags, rating, artists, people) or shows one album's pages. Each block
@@ -114,7 +118,19 @@ How Quire works, screen by screen, and its keys. The [README](../README.md) has 
   byte of every file and lists the ones that fail. The maker's own apps, when installed, open
   from there for firmware and settings, which only they can change. SD cards expose no wear counters to a computer, so the
   panel says so instead of guessing; read errors and sharp slowdowns are the reliable early
-  warnings, and the recommendations reflect that.
+  warnings, and the recommendations reflect that. A library on a drive of its own (a card, a
+  stick, an external disk) can be wiped from there before the drive is given away: the whole
+  drive (reformatted under a plain name, then every free byte written over, in Activity), or
+  everything but the vault (what was on it before it was encrypted, gone for good; the vault and
+  what Quire keeps stay untouched).
+- **Viewing statistics** (Settings → Look and reading; on unless switched off): what you look at
+  is noted, with the library and inside its vault when it has one, and never sent anywhere. Which
+  pictures came up in Browse, which were opened, from where and how (picked, next, the slideshow),
+  for how long (only while the window is in front and someone is there), a video's place and how
+  much of it played, how far each album was read. Info shows it for a picture, a video or an
+  album; the Home's statistic block counts from it. It is kept as a log that is only ever added
+  to (a file a month, a picture a number in it), and a summary of it that the screens read; the
+  log's size is shown in Settings, where it can be cleared.
 - **Vault** (Settings → Encrypt folder…): optional per-folder encryption. Every file becomes
   an opaque blob with a random name under `.vault/objects/`; file names, folders, sizes and
   times exist only in an encrypted index, and the library, history and hash cache are
@@ -239,7 +255,15 @@ How Quire works, screen by screen, and its keys. The [README](../README.md) has 
   close up, and in a drawing the part marked is the face if none is found; a marked face is kept
   with its part and looked for there again on a rescan. Someone in a picture whose face doesn't
   show at all can be added to it all the same ("Someone with no face showing…"), and counts in
-  Info and the People filter. Kept with the
+  Info and the People filter. The screen has three parts (`1` `2` `3`): People (everyone
+  named), Suggested (the groups to name, then each person's faces to say yes or no to) and Said
+  no (the faces put aside, and each person's "not them", every one with how like them it is: a
+  yes after all, or the no taken back); a person's page has the same three. A name is asked in a
+  dialog: who the typing matches is listed under the box, the closest lit, and `⏎` takes it
+  (`↑` `↓` another, `⇧⏎` a new one by exactly what is typed). In the viewer several faces can be
+  picked at once and named together. On a phone or tablet People shows everyone named and their
+  pictures, and a person's suggested faces one at a time: swiped right for yes, left for no (a
+  tag's suggestions the same way, from its page). Kept with the
   library, in its vault when it has one, and following pictures through moves.
 - **Artists** (`W`, in Collections): who made the pictures, one artist a picture. Each artist has a
   page with their pictures, and when linked to their account on a platform Find has, their icon,
@@ -247,7 +271,8 @@ How Quire works, screen by screen, and its keys. The [README](../README.md) has 
   addresses of one account together; a site Find has a plugin for shows its icon and links them
   there in one press), downloaded and kept with the library; they are found by name or by their account (in Latin letters, for a name in another
   script), with their icon wherever one is picked. Pictures brought in through Find suggest their
-  artist at the top of the screen, to accept or turn down, and a work Find's "Do I have this?"
+  artist at the top of the screen, to accept or turn down (all at once too; the list folds away to
+  a line), and a work Find's "Do I have this?"
   surely finds in the library gives its copies the work's artist (undoably; copies with another
   artist are left as they are). Give pictures an artist by hand from a selection in Browse
   (Artist…), the picture on show in Sort (`⇧W`), or an album (right-click it in Albums; an album's

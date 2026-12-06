@@ -37,13 +37,13 @@ describe("a face suggested for someone", () => {
       byId: new Map([[5, face]]),
       sorted: { matches: [{ face: 5, person: "pe1", score: 0.6 }], doubts: [], groups: [], unnamed: [] },
       open: "pe1",
+      personPart: "suggested",
     } as never);
     const accept = vi.spyOn(usePeople.getState(), "accept").mockImplementation(() => {});
     const host = document.createElement("div");
     document.body.appendChild(host);
     const root = createRoot(host);
     await act(async () => root.render(createElement(People)));
-    await act(async () => (Array.from(document.body.querySelectorAll("button")).find((b) => b.textContent === "Check them") as HTMLButtonElement).click());
     const tile = document.body.querySelector(".found-face") as HTMLElement;
     await act(async () => void tile.dispatchEvent(new MouseEvent("dblclick", { bubbles: true })));
     const img = document.body.querySelector(".compare-one img") as HTMLImageElement;
@@ -70,6 +70,7 @@ describe("a face suggested for someone", () => {
       byId: new Map([[6, face]]),
       sorted: { matches: [{ face: 6, person: "pe1", score: 0.6 }], doubts: [], groups: [], unnamed: [] },
       open: "pe1",
+      personPart: "suggested",
     } as never);
     const st = usePeople.getState();
     const not = vi.spyOn(st, "notThem").mockImplementation(() => {});
@@ -78,14 +79,13 @@ describe("a face suggested for someone", () => {
     document.body.appendChild(host);
     const root = createRoot(host);
     await act(async () => root.render(createElement(People)));
-    // Open still from before (it is kept per person), or opened now.
-    const check = Array.from(document.body.querySelectorAll("button")).find((b) => b.textContent === "Check them");
-    if (check) await act(async () => check.click());
     await act(async () => void (document.body.querySelector(".found-face") as HTMLElement).dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, clientX: 10, clientY: 10 })));
     const item = Array.from(document.querySelectorAll(".context-menu button")).find((b) => b.textContent?.includes("This is someone else")) as HTMLButtonElement;
     await act(async () => item.click());
-    const field = document.body.querySelector(".split-field input") as HTMLInputElement;
-    expect(field.placeholder).toBe("Who is this, if not Kaze?");
+    // Asked in a dialog over the page, the face in it.
+    expect(document.body.querySelector('[role="dialog"]')?.getAttribute("aria-label")).toBe("Who is this, if not Kaze?");
+    expect(document.body.querySelectorAll(".name-dialog .face-crop")).toHaveLength(1);
+    const field = document.body.querySelector(".name-dialog input") as HTMLInputElement;
     const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!;
     await act(async () => {
       setter.call(field, "Rin");
@@ -111,6 +111,7 @@ describe("a face suggested for someone", () => {
       byId: new Map(faces.map((f) => [f.id, f])),
       sorted: { matches: [{ face: 1, person: "pe1", score: 0.5 }, { face: 2, person: "pe1", score: 0.9 }, { face: 3, person: "pe1", score: 0.7 }, { face: 4, person: "pe1", score: 0.42 }], doubts: [], groups: [] },
       open: "pe1",
+      personPart: "suggested",
     } as never);
     const accept = vi.spyOn(usePeople.getState(), "accept").mockImplementation(() => {});
     const notThem = vi.spyOn(usePeople.getState(), "notThem").mockImplementation(() => {});
@@ -119,9 +120,6 @@ describe("a face suggested for someone", () => {
     const root = createRoot(host);
     await act(async () => root.render(createElement(People)));
     const button = (text: string) => Array.from(document.body.querySelectorAll("button")).find((b) => b.textContent?.includes(text)) as HTMLButtonElement;
-    // Open already, when an earlier test left them open.
-    const check = button("Check them");
-    if (check) await act(async () => check.click());
     const scores = () => Array.from(document.body.querySelectorAll(".match-score")).map((e) => e.textContent);
     expect(scores()).toEqual(["90%", "70%", "50%", "42%"]);
     // The least sure first, and kept so.
@@ -156,18 +154,99 @@ describe("a face suggested for someone", () => {
       byId: new Map([[9, face]]),
       sorted: { matches: [{ face: 9, person: "pe1", score: 0.6 }], doubts: [], groups: [] },
       open: "pe1",
+      personPart: "suggested",
     } as never);
     const sort = vi.spyOn(usePeople.getState(), "sort").mockImplementation(() => new Promise(() => {}));
     const host = document.createElement("div");
     document.body.appendChild(host);
     const root = createRoot(host);
     await act(async () => root.render(createElement(People)));
-    const check = Array.from(document.body.querySelectorAll("button")).find((b) => b.textContent === "Check them");
-    if (check) await act(async () => check.click());
     expect(document.body.querySelectorAll(".found-face")).toHaveLength(1);
     await act(async () => usePeople.getState().notThem([9], "pe1"));
     expect(document.body.querySelectorAll(".found-face")).toHaveLength(0);
     sort.mockRestore();
+    root.unmount();
+  });
+});
+
+describe("a no, looked at again", () => {
+  const face = (id: number, size = 200) => ({ id, key: `in/${id}.jpg`, kind: "photo" as const, bbox: [0.1, 0.1, 0.3, 0.3] as [number, number, number, number], score: 0.9, size });
+  const kaze = { id: "pe1", name: "Kaze", kind: "person" as const, from: null, portrait: null, added: 0 };
+
+  it("on their page: the faces said not to be them, the most like them first, a yes after all or the no taken back", async () => {
+    (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+    const faces = [face(41), face(42), face(43), face(44)];
+    usePeople.setState({
+      // 44 was said not to be Kaze and named Rin since: who it is is known.
+      doc: { version: 1, people: { pe1: kaze, pe2: { ...kaze, id: "pe2", name: "Rin" } }, faces: { "41": { p: "pe1", ok: true }, "44": { p: "pe2", ok: true } }, no: [], not: { "42": ["pe1"], "43": ["pe1"], "44": ["pe1"] }, exclude: [], converted: null },
+      docRoot: "/vol",
+      faces,
+      byId: new Map(faces.map((x) => [x.id, x])),
+      sorted: { matches: [], doubts: [], turnedDown: [{ face: 43, person: "pe1", score: 0.61 }, { face: 42, person: "pe1", score: 0.18 }], groups: [] },
+      open: "pe1",
+      personPart: "no",
+    } as never);
+    const st = usePeople.getState();
+    const accept = vi.spyOn(st, "accept").mockImplementation(() => {});
+    const again = vi.spyOn(st, "suggestAgain").mockImplementation(() => {});
+    const host = document.createElement("div");
+    document.body.appendChild(host);
+    const root = createRoot(host);
+    await act(async () => root.render(createElement(People)));
+    const section = Array.from(document.body.querySelectorAll("section.found")).find((x) => x.textContent?.includes("Said no")) as HTMLElement;
+    expect(section.querySelector("b")?.textContent).toBe("Said no: 2 faces, 1 that looks a lot like them");
+    const cells = Array.from(section.querySelectorAll(".found-face")) as HTMLElement[];
+    expect(cells.map((c) => [c.querySelector(".match-score")?.textContent, c.classList.contains("unsure")])).toEqual([["61%", true], ["18%", false]]);
+    await act(async () => (cells[0].querySelector('button[title="Yes, Kaze after all"]') as HTMLButtonElement).click());
+    expect(accept).toHaveBeenCalledWith([43], "pe1");
+    await act(async () => (cells[1].querySelector(".found-actions button:last-child") as HTMLButtonElement).click());
+    expect(again).toHaveBeenCalledWith([42], "pe1");
+    accept.mockRestore();
+    again.mockRestore();
+    root.unmount();
+  });
+
+  it("put aside: counted under the groups, looked through with who each looks like, and brought back", async () => {
+    (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+    const faces = [face(51), face(52, 300), face(53, 100)];
+    usePeople.setState({
+      doc: { version: 1, people: { pe1: kaze }, faces: { "51": { p: "pe1", ok: true } }, no: [52, 53], not: {}, exclude: [], converted: null },
+      docRoot: "/vol",
+      faces,
+      byId: new Map(faces.map((x) => [x.id, x])),
+      sorted: { matches: [], doubts: [], groups: [] },
+      open: null,
+      part: "people",
+    } as never);
+    const st = usePeople.getState();
+    const like = vi.spyOn(st, "likeAside").mockImplementation(async () => [{ face: 53, person: "pe1", score: 0.44 }]);
+    const back = vi.spyOn(st, "bringBack").mockImplementation(() => {});
+    const accept = vi.spyOn(st, "accept").mockImplementation(() => {});
+    const host = document.createElement("div");
+    document.body.appendChild(host);
+    const root = createRoot(host);
+    await act(async () => root.render(createElement(People)));
+    // The screen's third part, counted on its tab (3 goes there).
+    const tab = Array.from(document.body.querySelectorAll('[role="tab"]')).find((b) => b.textContent?.includes("Said no")) as HTMLElement;
+    expect(tab.textContent).toContain("2");
+    expect(document.body.querySelector(".roster")).not.toBeNull();
+    await act(async () => void window.dispatchEvent(new KeyboardEvent("keydown", { key: "3", bubbles: true })));
+    expect(document.body.querySelector(".roster")).toBeNull();
+    const section = Array.from(document.body.querySelectorAll("section.found")).find((x) => x.textContent?.includes("Put aside")) as HTMLElement;
+    expect(section.querySelector("b")?.textContent).toBe("Put aside: 2 faces");
+    await act(async () => await new Promise((r) => setTimeout(r, 0)));
+    // The one that looks like someone first, saying so.
+    const cells = Array.from(section.querySelectorAll(".found-face")) as HTMLElement[];
+    expect(cells.map((c) => c.querySelector(".match-score")?.textContent ?? null)).toEqual(["44% Kaze?", null]);
+    await act(async () => (cells[0].querySelector('button[title="It is Kaze"]') as HTMLButtonElement).click());
+    expect(accept).toHaveBeenCalledWith([53], "pe1");
+    // Both picked, brought back together.
+    await act(async () => cells[0].click());
+    await act(async () => cells[1].click());
+    await act(async () => (Array.from(section.querySelectorAll("button")).find((b) => b.textContent?.trim() === "Bring back") as HTMLButtonElement).click());
+    expect(back).toHaveBeenCalledWith([53, 52]);
+    for (const spy of [like, back, accept]) spy.mockRestore();
+    usePeople.setState({ part: "people" });
     root.unmount();
   });
 });
@@ -186,6 +265,7 @@ describe("a person's pictures", () => {
       byId: new Map(faces.map((f) => [f.id, f])),
       sorted: { matches: [], doubts: [], groups: [] },
       open: "pe1",
+      personPart: "people",
     } as never);
     const host = document.createElement("div");
     document.body.appendChild(host);
@@ -220,7 +300,7 @@ describe("faces in the picture on show", () => {
       sorted: { matches: [], groups: [] },
       open: null,
     } as never);
-    useFaceMode.setState({ on: true, marking: false, picked: null });
+    useFaceMode.setState({ on: true, marking: false, picked: [] });
     const host = document.createElement("div");
     document.body.appendChild(host);
     const root = createRoot(host);
@@ -253,6 +333,70 @@ describe("faces in the picture on show", () => {
     root.unmount();
   });
 
+  it("picked several at once are named together: the closest name under the box on Enter, a new one by ⇧⏎", async () => {
+    (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+    const pic = { key: "manga/p2.png", primary: "/vol/manga/p2.png", files: ["/vol/manga/p2.png"], name: "p2", kind: "image", dir: "manga", size: 1, modified: 0, hasRaw: false, hasVideo: false };
+    const f = (id: number, x: number) => ({ id, key: pic.key, kind: "drawn" as const, bbox: [x, 0.1, x + 0.1, 0.3] as [number, number, number, number], score: 0.9, size: 100 });
+    const faces = [f(31, 0.1), f(32, 0.3), f(33, 0.5), f(34, 0.7)];
+    const who = (id: string, name: string) => ({ id, name, kind: "character" as const, from: null, portrait: null, added: 0 });
+    useStore.setState({ root: "/vol", screen: "viewer", editMode: false, allItems: [pic], queue: [pic], index: 0, albums: [], library: { version: 1, targets: [], ratings: {}, ids: {}, trashDir: "_deleted", albumRoots: [], albumRatings: {} } } as never);
+    usePeople.setState({
+      // Rin has the one face; Rinko none: typing "ri" finds both, Rin first (more faces).
+      doc: { version: 1, people: { pe1: who("pe1", "Rinko"), pe2: who("pe2", "Rin") }, faces: { "31": { p: "pe2", ok: true } }, no: [], not: {}, exclude: [], converted: null },
+      docRoot: "/vol",
+      faces,
+      byId: new Map(faces.map((x) => [x.id, x])),
+      scanned: { [pic.key]: [1, 0] },
+      sorted: { matches: [], groups: [] },
+      open: null,
+    } as never);
+    useFaceMode.setState({ on: true, marking: false, picked: [] });
+    const host = document.createElement("div");
+    document.body.appendChild(host);
+    const root = createRoot(host);
+    await act(async () => root.render(createElement("div", null, createElement(FaceLayer, { itemKey: pic.key }), createElement(FacesPanel))));
+    await act(async () => await new Promise((r) => setTimeout(r, 0)));
+    const boxes = () => Array.from(document.body.querySelectorAll(".face-box")) as HTMLElement[];
+    // Each click picks one more; again, puts it back.
+    await act(async () => boxes()[1].click());
+    await act(async () => boxes()[2].click());
+    await act(async () => boxes()[3].click());
+    await act(async () => boxes()[3].click());
+    expect(useFaceMode.getState().picked).toEqual([32, 33]);
+    expect(document.querySelector(".faces-naming")?.textContent).toContain("2 faces picked");
+    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!;
+    const type = async (text: string) => {
+      const input = document.querySelector(".faces-panel .faces-naming input") as HTMLInputElement;
+      await act(async () => {
+        setter.call(input, text);
+        input.dispatchEvent(new Event("input", { bubbles: true }));
+      });
+      return input;
+    };
+    const press = (input: HTMLInputElement, key: string, shiftKey = false) => act(async () => void input.dispatchEvent(new KeyboardEvent("keydown", { key, shiftKey, bubbles: true })));
+    // Part of a name: those it matches under the box, the closest lit, a new one last.
+    const input = await type("ri");
+    const options = () => Array.from(document.querySelectorAll(".faces-naming .name-option")) as HTMLElement[];
+    expect(options().map((o) => [o.textContent?.includes("Rinko") ? "Rinko" : o.textContent?.includes("Rin") ? "Rin" : "new", o.classList.contains("lit")])).toEqual([["Rin", true], ["Rinko", false], ["new", false]]);
+    await press(input, "Enter");
+    expect(usePeople.getState().doc!.faces).toMatchObject({ "32": { p: "pe2", ok: true }, "33": { p: "pe2", ok: true } });
+    expect(useFaceMode.getState().picked).toEqual([]);
+    // The one left, with no name: ↓ to the next (Rinko), or ⇧⏎ for a new one by just what is typed.
+    await act(async () => boxes()[3].click());
+    await press(await type("ri"), "Enter", true);
+    const made = Object.values(usePeople.getState().doc!.people).find((x) => x.name === "ri")!;
+    expect(usePeople.getState().doc!.faces["34"]).toEqual({ p: made.id, ok: true });
+    // Named lately come up before anything is typed, none lit: Enter alone names no one.
+    await act(async () => boxes()[3].click());
+    expect(options().map((o) => o.classList.contains("lit"))).toEqual([false, false]);
+    const empty = document.querySelector(".faces-panel .faces-naming input") as HTMLInputElement;
+    await press(empty, "ArrowDown");
+    await press(empty, "ArrowDown");
+    await press(empty, "Enter");
+    expect(usePeople.getState().doc!.faces["34"]).toEqual({ p: "pe2", ok: true });
+    root.unmount();
+  });
+
   it("missed by the scan, is marked by dragging over it and looked for there", async () => {
     (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
     const pic = { key: "in/b.jpg", primary: "/vol/in/b.jpg", files: ["/vol/in/b.jpg"], name: "b", kind: "image", dir: "in", size: 1, modified: 0, hasRaw: false, hasVideo: false };
@@ -260,7 +404,7 @@ describe("faces in the picture on show", () => {
     usePeople.setState({ doc: { version: 1, people: {}, faces: {}, no: [], not: {}, exclude: [], converted: null }, docRoot: "/vol", faces: [], byId: new Map(), scanned: { [pic.key]: [1, 0] }, sorted: { matches: [], groups: [] } } as never);
     const found = { id: 11, key: pic.key, kind: "photo" as const, bbox: [0.2, 0.2, 0.4, 0.5] as [number, number, number, number], score: 0.8, size: 60, marked: true };
     const mark = vi.spyOn(usePeople.getState(), "mark").mockImplementation(async () => (usePeople.setState({ faces: [found], byId: new Map([[11, found]]) }), [found]));
-    useFaceMode.setState({ on: true, marking: false, picked: null });
+    useFaceMode.setState({ on: true, marking: false, picked: [] });
     const host = document.createElement("div");
     document.body.appendChild(host);
     const root = createRoot(host);
@@ -274,7 +418,7 @@ describe("faces in the picture on show", () => {
     await act(async () => void window.dispatchEvent(new MouseEvent("mousemove", { clientX: 80, clientY: 50 })));
     await act(async () => void window.dispatchEvent(new MouseEvent("mouseup", {})));
     expect(mark).toHaveBeenCalledWith(pic, [0.2, 0.2, 0.4, 0.5]);
-    expect(useFaceMode.getState()).toMatchObject({ marking: false, picked: 11 });
+    expect(useFaceMode.getState()).toMatchObject({ marking: false, picked: [11] });
     expect(document.querySelector(".faces-panel .faces-row")?.textContent).toContain("marked");
     mark.mockRestore();
     root.unmount();

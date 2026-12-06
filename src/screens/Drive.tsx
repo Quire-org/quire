@@ -5,6 +5,7 @@ import { useStore } from "../store";
 import { api } from "../lib/api";
 import { Modal } from "../components/Modal";
 import { formatBytes } from "../lib/format";
+import { WipeSection } from "./DriveWipe";
 import type { Benchmark, DriveInfo, VerifyProgress, VerifyResult } from "../lib/types";
 
 const BUS_LABEL: Record<string, string> = {
@@ -331,6 +332,7 @@ export function Drive() {
               )}
             </ul>
           </section>
+          {s.root && <WipeSection root={s.root} />}
         </>
       )}
     </Modal>

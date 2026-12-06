@@ -1,4 +1,6 @@
 import { useEffect, useMemo, useState, type ReactNode } from "react";
+import { ask } from "../components/Confirm";
+import { clearStats, useStatsDoc } from "../lib/stats";
 import { useStore } from "../store";
 import { api } from "../lib/api";
 import { notForAlbums, notForTarget, pickLibraryFolder } from "../components/FolderBrowser";
@@ -13,7 +15,7 @@ import { RESERVED_KEYS } from "../lib/hotkeys";
 import { bucketOf } from "../lib/filing";
 import { CUES, cue, useSounds } from "../lib/sounds";
 import { formatBytes, tailPath } from "../lib/format";
-import { ArrowCircleUp, ArrowsClockwise, List, Plugs, SpeakerHigh, BookOpen, CloudArrowUp, Cpu, Eye, FolderMinus, FolderOpen, FolderPlus, Folders, HardDrive, LockKey, MagnifyingGlass, PuzzlePiece, Smiley, Tray, Trash as TrashIcon, X } from "@phosphor-icons/react";
+import { ArrowCircleUp, ArrowsClockwise, CaretLeft, Plugs, SpeakerHigh, BookOpen, CloudArrowUp, Cpu, Eye, FolderMinus, FolderOpen, FolderPlus, Folders, HardDrive, LockKey, MagnifyingGlass, PuzzlePiece, Smiley, Tray, Trash as TrashIcon, X } from "@phosphor-icons/react";
 import { kindFromTags, usePeople } from "../peopleStore";
 import { useTags } from "../tagsStore";
 import { useOnline } from "../lib/online";
@@ -56,7 +58,7 @@ const GROUPS: { label: string; pages: { id: Page; label: string; icon: ReactNode
       { id: "trash", label: "Trash", icon: <TrashIcon />, words: "deleted restore empty" },
     ],
   },
-  { label: "Viewing", pages: [{ id: "viewing", label: "Look and reading", icon: <Eye />, words: "theme image fit fill crop page turns albums animation series together burst opens on home sort where you were start sound sounds audio volume click menu" }] },
+  { label: "Viewing", pages: [{ id: "viewing", label: "Look and reading", icon: <Eye />, words: "theme image fit fill crop page turns albums animation series together burst opens on home sort where you were start sound sounds audio volume click menu viewing statistics log history clear" }] },
   { label: "People", pages: [{ id: "faces", label: "Faces", icon: <Smiley />, words: "people face scan leave out folders photos drawings characters buckets" }] },
   {
     label: "Add-ons",
@@ -91,8 +93,9 @@ export function Settings() {
   const flagged = FLAGS.find(([, f]) => s[f])?.[0];
   const [own, setOwn] = useState<Page>(IS_MOBILE ? "viewing" : "folders");
   const page = flagged ?? own;
-  // A phone's list of pages is a side panel, as Find's sections are, open only when asked for.
-  const [navOpen, setNavOpen] = useState(false);
+  // A phone's list of pages is a screen of its own, the one Settings opens on (unless it was opened
+  // at a page: Drive health from elsewhere, say); a page goes back to it.
+  const [navOpen, setNavOpen] = useState(IS_MOBILE && !flagged);
   const [q, setQ] = useState("");
   const updateCount = useUpdateCount();
   const close = () => s.set({ settingsOpen: false, ...NONE });
@@ -125,13 +128,19 @@ export function Settings() {
   return (
     <div className={`settings-screen ${navOpen ? "nav-open" : ""}`} role="dialog" aria-label="Settings">
       {IS_MOBILE && (
-        <button className="m-icon settings-menu" aria-label="Settings pages" onClick={() => setNavOpen(true)}>
-          <List />
+        <button className="m-icon settings-menu" aria-label="All settings" onClick={() => setNavOpen(true)}>
+          <CaretLeft />
         </button>
       )}
-      {IS_MOBILE && navOpen && <div className="m-scrim" onClick={() => setNavOpen(false)} />}
       <aside className="settings-nav">
-        <h2 className="settings-nav-head">Settings</h2>
+        <h2 className="settings-nav-head">
+          Settings
+          {IS_MOBILE && (
+            <button className="m-icon settings-nav-close" aria-label="Close settings" onClick={close}>
+              <X />
+            </button>
+          )}
+        </h2>
         <label className="settings-find">
           <MagnifyingGlass />
           <input
@@ -376,6 +385,16 @@ function OnlinePage() {
 
 function ViewingPage() {
   const s = useStore();
+  const stats = s.library?.settings?.stats !== false;
+  // How much has been written to the log (its summary keeps count).
+  const size = useStatsDoc()?.doc.bytes ?? null;
+  const forget = async () => {
+    if (!(await ask({ title: "Clear the viewing statistics", message: "Remove everything logged about what you looked at? It can't be brought back.", confirm: "Clear", danger: true }))) return;
+    await clearStats().then(
+      () => s.toast("The viewing statistics are cleared", "ok"),
+      (e) => s.toast(`They couldn't be cleared: ${String(e)}`, "error"),
+    );
+  };
   const opensOn = useHome((h) => h.doc?.opensOn);
   return (
     <>
@@ -426,6 +445,23 @@ function ViewingPage() {
           title="Keep series together"
           info="A series is a few pictures alike that you keep all of: a burst, glasses on and off, an artist's variations. Together, it is one tile in Browse, comes up whole in Sort and the viewer, and one target key files all of it. Apart, each picture comes on its own. Sort suggests series as you go, and Duplicates can keep a group as one."
           toggle={{ on: s.seriesTogether, label: s.seriesTogether ? "Together" : "Apart", onChange: (on) => s.setSeriesTogether(on) }}
+        />
+        <OptionRow
+          title="Viewing statistics"
+          info="What you look at, noted with the library (inside its vault when it has one) and never sent anywhere: which pictures came up in Browse, which you opened and from where, how long each was looked at (only while the window is in front and someone is there), a video's place and how much of it played, how far each album was read. Info shows it for a picture or an album, and the Home's statistic block counts from it."
+          toggle={{ on: stats, label: stats ? "Kept" : "Off", onChange: (on) => s.keepSettings({ stats: on }) }}
+        />
+        <OptionRow
+          title="Clear the viewing statistics"
+          info="Everything noted so far, gone for good: the log (its size is shown here) and what it adds up to. When each picture was last viewed (Recently viewed, Surprise me) is kept: that is apart from it."
+          control={
+            <span className="row">
+              {size !== null && <span className="mono small dim">{formatBytes(size)}</span>}
+              <button className="btn sm" disabled={size === 0} onClick={() => void forget()}>
+                Clear
+              </button>
+            </span>
+          }
         />
         <OptionRow
           title="Pictures on boards"

@@ -2,10 +2,11 @@ import { create } from "zustand";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { debounced, flushAll } from "./lib/pending";
 import { api, setCurrentRoot, storedPath } from "./lib/api";
+import { stat, statsClosing } from "./lib/stats";
 import { closeViews, loadViews, setView, view } from "./lib/views";
 import { isPdfPage } from "./lib/pdf";
 import { versionsKey } from "./lib/versions";
-import { joined, pairKey, seriesIndex, together, without } from "./lib/series";
+import { joined, ordered, pairKey, seriesIndex, together, without } from "./lib/series";
 import { withSource } from "./lib/sources";
 import { suggestHotkey } from "./lib/hotkeys";
 import { findMoves, identityOf, nextSnapshot, readSnapshot, seenIn, snapshotSig, type Orphan } from "./lib/reconcile";
@@ -203,7 +204,8 @@ interface State {
 
 interface Actions {
   openRoot(root: string): Promise<void>;
-  closeRoot(): void;
+  /** The library closed: done once what it had to write is written and it is let go of. */
+  closeRoot(): Promise<void>;
   rescan(quiet?: boolean): Promise<void>;
   saveLibrary(): Promise<void>;
   /** Settings changed: into the open library (see lib/librarySettings), saved when anything differs. */
@@ -239,6 +241,8 @@ interface Actions {
   setBoardFix(v: Fix | null): void;
   /** These pictures one series (with any series they are in); in the viewer, its members come right after the one on show. */
   makeSeries(keys: string[]): void;
+  /** A series put in this order (`keys`: all of it): the order Sort shows it in, its first on its stack in Browse. */
+  orderSeries(keys: string[]): void;
   /** These pictures out of their series. */
   leaveSeries(keys: string[]): void;
   /** A suggested series turned down: these pictures aren't suggested with `key` again. */
@@ -747,6 +751,7 @@ export const useStore = create<Store>((set, get) => ({
   },
 
   closeRoot() {
+    statsClosing();
     // Written before anything is forgotten (a rating given just now is kept), then let go of.
     const saved = flushAll().then(() => {
       closeViews();
@@ -785,6 +790,7 @@ export const useStore = create<Store>((set, get) => ({
       editItems: [],
       slideshow: { ...get().slideshow, playing: false },
     });
+    return saved;
   },
 
   async rescan(quiet = false) {
@@ -1661,6 +1667,21 @@ export const useStore = create<Store>((set, get) => ({
     set({ queue: [...rest.slice(0, at + 1), ...after, ...rest.slice(at + 1)], index: at });
   },
 
+  orderSeries(keys) {
+    const { library, queue, index } = get();
+    if (!library?.series?.length) return;
+    const series = ordered(library.series, keys);
+    if (series.every((s, i) => s === library.series![i])) return;
+    // In the viewer, its pictures take the new order where they stand; the one on show stays on show.
+    const cur = queue[index];
+    const spots = queue.flatMap((q, i) => (keys.includes(q.key) ? [i] : []));
+    const inOrder = keys.flatMap((k) => queue.filter((q) => q.key === k));
+    const next = queue.slice();
+    spots.forEach((at, i) => (next[at] = inOrder[i]));
+    set({ library: { ...library, series }, queue: next, index: cur ? Math.max(0, next.indexOf(cur)) : index });
+    get().saveLibrary();
+  },
+
   leaveSeries(keys) {
     const { library } = get();
     if (!library?.series?.length) return;
@@ -1841,6 +1862,7 @@ export function goneTest(g: Gone): (key: string) => boolean {
  */
 export function forgetGone(g: Gone) {
   if (!g.keys.length && !g.folders.length) return;
+  stat({ e: "gone", keys: g.keys, folders: g.folders });
   const gone = goneTest(g);
   const s = useStore.getState();
   const lib = s.library;
@@ -2021,6 +2043,8 @@ async function reconcileNow(items: MediaItem[]): Promise<void> {
 export function followMoves(pairs: MovePair[]) {
   const move = mover(pairs);
   if (!pairs.some(([a, b]) => a !== b)) return;
+  // The viewing log is only added to: it notes the move, and its reader follows it.
+  stat({ e: "moved", pairs: pairs.filter(([a, b]) => a !== b) });
   // Show similar's picture, and those it found, moved while its likes show.
   void import("./similarStore")
     .then(({ followSimilar }) => followSimilar(move))

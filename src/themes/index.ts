@@ -70,6 +70,13 @@ export const themes: Theme[] = [
     iconWeight: "thin",
     native: "light",
   },
+  {
+    id: "paper",
+    name: "Paper",
+    description: "A photocopied zine: newsprint, ink, marker headlines, two colours a little out of register. By night, a blueprint.",
+    iconWeight: "bold",
+    native: "light",
+  },
 ];
 
 const KEY = "quire.theme";

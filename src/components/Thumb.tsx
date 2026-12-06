@@ -2,6 +2,7 @@ import { useEffect, useRef, useState, type MouseEvent } from "react";
 import { canThumb, mediaUrl, rawPreviewUrl, thumbUrl } from "../lib/api";
 import { useStore } from "../store";
 import { videoPoster } from "../lib/poster";
+import { useSeen } from "../lib/stats";
 import type { MediaItem } from "../lib/types";
 import { Books, Check, FilmStrip, Play, Star } from "@phosphor-icons/react";
 
@@ -23,6 +24,7 @@ export function Thumb({
   eager,
   onAspect,
   aspect,
+  seenIn,
 }: {
   item: MediaItem;
   rating?: number;
@@ -34,12 +36,15 @@ export function Thumb({
   /** Shown instead of the file name (an album's name, say). */
   name?: string;
   eager?: boolean;
+  /** The list it is a tile of ("browse"): on screen a moment, it is noted as seen there (lib/stats). */
+  seenIn?: string;
   /** Reports width / height of the loaded media, for masonry layouts. */
   onAspect?: (key: string, ratio: number) => void;
   /** Aspect ratio to size the media box with (width / height). Default 4:3. */
   aspect?: number;
 }) {
   const ref = useRef<HTMLDivElement>(null);
+  useSeen(ref, item.key, seenIn);
   const [visible, setVisible] = useState(!!eager);
   const [url, failed] = useThumbSrc(item, () => ref.current?.clientWidth || 240, visible);
 

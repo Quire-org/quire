@@ -98,3 +98,22 @@ describe("a face on a translated page", () => {
     expect(usePeople.getState().doc!.not).toEqual({ 1: ["aoi"], 3: ["aoi"] });
   });
 });
+
+describe("a face and its twin, asked about once", () => {
+  it("keeps the first of each, and carries what was kept from one list to the next", async () => {
+    const { oneOfTwins } = await import("../lib/faceTwins");
+    const twins = new Map([
+      [1, [11]],
+      [11, [1]],
+      [2, [12]],
+      [12, [2]],
+    ]);
+    expect(oneOfTwins([1, 11, 3, 12, 2], (f) => f, twins)).toEqual([1, 3, 12]);
+    // A group of a face and its twin only: one face left, so not two that agree.
+    const kept = new Set<number>();
+    expect(oneOfTwins([2, 12], (f) => f, twins, kept)).toEqual([2]);
+    expect(oneOfTwins([12, 4], (f) => f, twins, kept)).toEqual([4]);
+    // No albums linked: as it was.
+    expect(oneOfTwins([1, 11], (f) => f, new Map())).toEqual([1, 11]);
+  });
+});

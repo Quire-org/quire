@@ -332,6 +332,59 @@
   overflow-x: auto;
   padding-bottom: 2px;
 }
+/* Groups marked not duplicates, looked through again: each a row of its pictures, ticked to make a series. */
+.not-dupes {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  max-height: 70vh;
+  overflow-y: auto;
+}
+.not-dupes p {
+  margin: 0;
+}
+.not-dupe-group {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-top: 12px;
+  border-top: 1px solid var(--border);
+}
+.not-dupe-pics {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(120px, 1fr));
+  gap: 8px;
+}
+.not-dupe-pic {
+  position: relative;
+}
+.not-dupe-pic > .badge {
+  position: absolute;
+  top: 6px;
+  left: 6px;
+  pointer-events: none;
+}
+.series-order {
+  display: flex;
+  flex: none;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+}
+.series-order[draggable="true"] {
+  cursor: grab;
+}
+.series-order.dragging {
+  opacity: 0.4;
+}
+.series-order-bar {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+}
+.series-order-first {
+  font-size: 11px;
+}
 .series-add-in {
   flex: none;
   width: 88px;
@@ -2089,6 +2142,35 @@ button.badge-button:hover {
 .verdict.unknown {
   border-left-color: var(--warn);
 }
+/* Wiping the drive: each way a row, what it does beside its button. */
+.wipe-option {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 10px 0;
+  border-top: 1px solid var(--border);
+}
+.wipe-option p {
+  margin: 4px 0 0;
+}
+.wipe-option > .btn {
+  flex: none;
+}
+.wipe-confirm {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.wipe-confirm p {
+  margin: 0;
+}
+.wipe-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
 .reco {
   margin: 6px 0 0 18px;
   padding: 0;
@@ -3462,8 +3544,20 @@ button.badge-button:hover {
   border-radius: 6px;
   background: var(--bg-2);
 }
-.faces-naming .name-field .row {
+.faces-naming .name-field {
+  margin-top: 0;
+}
+/* A long name in what is said of the faces picked: cut short, not out of the panel. */
+.faces-naming > .row {
   flex-wrap: wrap;
+  min-width: 0;
+}
+.faces-naming > .row > .btn {
+  display: block;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .faces-present {
   display: flex;
@@ -6583,6 +6677,92 @@ img.tag-banner.wide {
   border-radius: 0 4px 4px 0;
 }
 
+/* Paper: a zine, stapled. A photocopied cover, newsprint pages with halftone dots, clippings held down with blue tape. */
+.sticker-book-wrap.book-paper .book-cover {
+  border-radius: 2px;
+  background: radial-gradient(circle at 1px 1px, rgba(23, 20, 17, 0.2) 1px, transparent 1.6px) 0 0 / 6px 6px, #d9d1bf;
+  box-shadow: 5px 5px 0 rgba(23, 20, 17, 0.85), inset 0 0 0 2px #171411;
+}
+/* Two staples down the fold. */
+.sticker-book-wrap.book-paper .book-cover::before {
+  inset: 22% 4px 22% auto;
+  width: 3px;
+  border: 0;
+  border-radius: 2px;
+  background: linear-gradient(#8f8f8f 0 14%, transparent 14% 86%, #8f8f8f 86%);
+  z-index: 8;
+}
+.sticker-book-wrap.book-paper .book-page {
+  background: radial-gradient(circle at 1px 1px, rgba(23, 20, 17, 0.1) 1px, transparent 1.6px) 0 0 / 7px 7px, #f1ebdd;
+  color: #171411;
+  font-family: "American Typewriter", "Courier New", monospace;
+}
+.sticker-book-wrap.book-paper .book-page.left {
+  box-shadow: inset -18px 0 22px -16px rgba(23, 20, 17, 0.35);
+}
+.sticker-book-wrap.book-paper .book-page.right {
+  box-shadow: inset 18px 0 22px -16px rgba(23, 20, 17, 0.35);
+}
+.sticker-book-wrap.book-paper .book-washi {
+  transform: translateX(-50%) rotate(-2deg);
+  background: #171411;
+  color: #f6f1e6;
+  font: 400 16px "Permanent Marker", cursive;
+  letter-spacing: 0.04em;
+}
+.sticker-book-wrap.book-paper .book-slot {
+  border: 0;
+  border-radius: 0;
+}
+.sticker-book-wrap.book-paper .book-slot::before {
+  content: "";
+  position: absolute;
+  top: 3px;
+  left: 50%;
+  width: 38%;
+  height: 12px;
+  transform: translateX(-50%) rotate(-4deg);
+  background: rgba(47, 78, 168, 0.5);
+  z-index: 2;
+}
+.sticker-book-wrap.book-paper .book-slot.picked {
+  background: rgba(240, 80, 46, 0.16);
+  outline: 2px solid #171411;
+}
+.sticker-book-wrap.book-paper .book-number {
+  font: 400 12px "Share Tech Mono", monospace;
+  color: #7a7163;
+}
+.sticker-book-wrap.book-paper .book-title-name {
+  font: 400 clamp(30px, 4.4vw, 54px) "Permanent Marker", cursive;
+  color: #171411;
+  text-shadow: 3px 2px 0 rgba(240, 80, 46, 0.6);
+}
+.sticker-book-wrap.book-paper .book-title-sub,
+.sticker-book-wrap.book-paper .book-empty {
+  font: 400 16px "American Typewriter", "Courier New", monospace;
+  color: #5f574c;
+}
+.sticker-book-wrap.book-paper .book-title-hint {
+  font: 400 13px "Share Tech Mono", monospace;
+  color: #7a7163;
+}
+.sticker-book-wrap.book-paper .book-spine {
+  background: linear-gradient(90deg, rgba(23, 20, 17, 0.25), rgba(255, 255, 255, 0.35), rgba(23, 20, 17, 0.25));
+}
+.sticker-book-wrap.book-paper .book-corner {
+  background: #171411;
+  color: #f6f1e6;
+  border-radius: 0;
+}
+.sticker-book-wrap.book-paper .book-ribbon {
+  background: #f0502e;
+  color: #171411;
+  font: 400 11px "Share Tech Mono", monospace;
+  border-radius: 0;
+  box-shadow: 2px 2px 0 rgba(23, 20, 17, 0.85);
+}
+
 /* Midnight: a star atlas. Navy leather with a silver line, night pages with faint stars and a constellation. */
 .sticker-book-wrap.book-midnight .book-cover {
   border-radius: 16px;
@@ -8440,6 +8620,10 @@ button.source-pic:focus-visible {
 .artist-suggestions h2 {
   font-size: 18px;
 }
+.artist-suggestions-head {
+  align-items: center;
+  gap: 8px;
+}
 .artist-suggestions {
   display: flex;
   flex-direction: column;
@@ -9004,11 +9188,50 @@ button.source-pic:focus-visible {
 .find-corner:hover {
   border-color: var(--accent-2);
 }
-.find-pages-kept {
+/* How a work comes in: Import as, its pages kept, the series among them. */
+.find-import-as {
   display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.find-import-as .row {
   flex-wrap: wrap;
   align-items: center;
-  gap: 4px 10px;
+  gap: 4px 8px;
+}
+.find-series-picking {
+  padding: 6px 8px;
+  border: 1px solid var(--accent-2);
+}
+/* The series a page is in: its number, top right; clicked, the page is out of it. */
+.find-page-series {
+  position: absolute;
+  top: 8px;
+  right: 8px;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 24px;
+  padding: 0 6px;
+  border: 1px solid var(--accent);
+  background: var(--hud-bg);
+  color: var(--accent);
+  cursor: pointer;
+}
+.find-strip-page .find-page-series {
+  top: 2px;
+  right: 2px;
+  height: 18px;
+  font-size: 10px;
+}
+/* Choosing a series' pages: every page is a choice, the chosen outlined. */
+.find-preview-page.choosing {
+  cursor: pointer;
+}
+.find-preview-page.chosen img,
+.find-strip-page.chosen .find-strip-pic {
+  outline: 3px solid var(--accent);
+  outline-offset: -3px;
 }
 .find-preview-page {
   position: relative;
@@ -9110,14 +9333,9 @@ button.source-pic:focus-visible {
 .find-strip-page.on .find-strip-pic {
   border-color: var(--accent);
 }
-/* Picked to come in on its own: marked in the accent's second colour. */
-.find-strip-page.picked .find-strip-pic {
-  border-color: var(--accent-2);
-}
-.find-strip-page.picked.on .find-strip-pic {
-  border-color: var(--accent);
-  outline: 2px solid var(--accent-2);
-  outline-offset: -4px;
+/* Left out: faded, as the pages of a work of another platform are. */
+.find-strip-page.left-out .find-strip-pic img {
+  opacity: 0.3;
 }
 .find-strip-page .find-page-keep {
   top: auto;
@@ -9269,14 +9487,87 @@ button.source-pic:focus-visible {
   margin-top: 8px;
 }
 .name-field .input {
-  width: min(360px, 100%);
+  width: 100%;
   font-size: 15px;
 }
-.name-field .row {
-  flex-wrap: wrap;
-  gap: 6px;
+/* Who the typing matches, under the box: the one lit is the one Enter takes. */
+.name-options {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
 }
-.name-field .chip img,
+.name-option {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  padding: 4px 8px 4px 4px;
+  border: 1px solid transparent;
+  border-radius: calc(var(--radius) / 2);
+  background: transparent;
+  color: var(--fg);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.name-option.lit {
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 10%, var(--bg-3));
+}
+.name-option-new {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 28px;
+  height: 28px;
+  border-radius: 999px;
+  background: var(--bg-3);
+  color: var(--fg-dim);
+}
+/* A name asked in a dialog: the faces it is for, the box, and room for the list so it doesn't jump. */
+.name-dialog {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-height: 330px;
+}
+.name-dialog .name-field {
+  margin-top: 0;
+  flex: 1;
+}
+.name-dialog-faces {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.name-dialog-keys {
+  padding-top: 8px;
+  border-top: 1px solid var(--border);
+}
+/* The People screen's parts, and whose faces a panel is about where several people's follow each other. */
+.people-parts {
+  display: flex;
+}
+/* The parts' keys follow the ⌘ rule, as the navigation bar's do. */
+.people-parts .kbd {
+  display: none;
+}
+html.show-keys .people-parts .kbd {
+  display: inline-flex;
+}
+.whose {
+  flex: none;
+  max-width: 40%;
+}
+/* A panel further down the page, not made yet: room held for it, so the page's length doesn't jump much. */
+.near-wait {
+  min-height: 190px;
+}
+.match-score.ellipsis {
+  max-width: calc(100% - 8px);
+}
 .with .chip img,
 .merge-menu img {
   width: 20px;
@@ -9554,14 +9845,6 @@ button.source-pic:focus-visible {
   gap: 6px;
   margin-top: 8px;
 }
-.split-field .name-field {
-  flex-direction: row;
-  align-items: center;
-  margin: 0;
-}
-.split-field .name-field .input {
-  width: 260px;
-}
 .person-pics-head {
   flex-wrap: wrap;
   display: flex;
@@ -9773,11 +10056,6 @@ button.source-pic:focus-visible {
 }
 .found-face .face-crop {
   display: block;
-}
-/* The face being said to be someone else's, while their name is typed. */
-.found-face.naming .face-crop {
-  outline: 2px solid var(--accent);
-  outline-offset: -2px;
 }
 .found-face.unsure .face-crop {
   outline: 2px solid var(--warn);
@@ -10873,4 +11151,187 @@ html.show-keys .home-block-head .kbd {
 
 .github-repos-note {
   padding: 6px 12px;
+}
+/* ---------- Home: statistics (numbers, and the library split up as a pie, bars or a line) ---------- */
+.home-numbers {
+  flex: 1;
+  min-height: 0;
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(96px, 1fr));
+  align-content: center;
+  gap: 12px 16px;
+  overflow: hidden;
+}
+.home-number {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+.home-number b {
+  font-family: var(--font-display);
+  font-size: 30px;
+  line-height: 1.05;
+  font-weight: 700;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.home-number-bar,
+.stat-bar {
+  display: block;
+  height: 4px;
+  background: var(--bg-3);
+  border-radius: 999px;
+  overflow: hidden;
+}
+.home-number-bar i,
+.stat-bar i {
+  display: block;
+  height: 100%;
+  background: var(--accent-2);
+  border-radius: inherit;
+}
+.home-pie {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  align-items: center;
+  gap: 14px;
+}
+.home-pie svg {
+  flex: 0 1 44%;
+  min-width: 64px;
+  max-height: 100%;
+  aspect-ratio: 1;
+}
+.home-pie path {
+  stroke: var(--bg-2);
+  stroke-width: 0.6;
+}
+.home-legend,
+.home-bars {
+  flex: 1;
+  min-width: 0;
+  max-height: 100%;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-height: 0;
+  /* More parts than fit: the rest a scroll away, not cut off unseen. */
+  overflow-y: auto;
+}
+.home-legend li > *,
+.home-bars li > * {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  min-width: 0;
+  padding: 1px 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+}
+.home-legend button,
+.home-bars button {
+  cursor: pointer;
+}
+.home-legend button:hover,
+.home-bars button:hover {
+  color: var(--accent-2);
+}
+.home-legend i {
+  flex: none;
+  width: 10px;
+  height: 10px;
+  border-radius: calc(var(--radius) / 4);
+}
+.home-legend-pct {
+  flex: none;
+  width: 34px;
+  text-align: right;
+}
+.stat-bar-label {
+  flex: 0 0 34%;
+}
+.stat-bar {
+  flex: 1;
+  height: 8px;
+}
+.home-line {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.home-line svg {
+  flex: 1;
+  min-height: 0;
+  width: 100%;
+}
+.home-line-fill {
+  fill: color-mix(in srgb, var(--accent-2) 22%, transparent);
+}
+.home-line-stroke {
+  fill: none;
+  stroke: var(--accent-2);
+  stroke-width: 2;
+  stroke-linejoin: round;
+}
+/* A chart's parts, each its own colour from the theme's: told apart in the pie and its list. */
+.stat-c0 {
+  fill: var(--accent-2);
+  background: var(--accent-2);
+}
+.stat-c1 {
+  fill: var(--accent);
+  background: var(--accent);
+}
+.stat-c2 {
+  fill: var(--ok);
+  background: var(--ok);
+}
+.stat-c3 {
+  fill: var(--warn);
+  background: var(--warn);
+}
+.stat-c4 {
+  fill: var(--danger);
+  background: var(--danger);
+}
+.stat-c5 {
+  fill: color-mix(in srgb, var(--accent-2) 55%, var(--bg-3));
+  background: color-mix(in srgb, var(--accent-2) 55%, var(--bg-3));
+}
+.stat-c6 {
+  fill: color-mix(in srgb, var(--accent) 55%, var(--bg-3));
+  background: color-mix(in srgb, var(--accent) 55%, var(--bg-3));
+}
+.stat-c7 {
+  fill: var(--fg-dim);
+  background: var(--fg-dim);
+}
+/* Arrange: one number's settings, a line of its own. */
+.home-stat-line {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px;
+  border: 1px solid var(--border);
+  border-radius: calc(var(--radius) / 2);
+}
+.home-stat-line .row {
+  gap: 6px;
+  flex-wrap: wrap;
+  align-items: center;
+}
+.home-stat-filter summary {
+  cursor: pointer;
 }

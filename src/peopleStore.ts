@@ -78,6 +78,26 @@ export interface PeopleDoc {
 
 const empty = (): PeopleDoc => ({ version: 1, people: {}, faces: {}, no: [], not: {}, exclude: [], converted: null });
 const presentOf = (d: PeopleDoc) => d.present ?? {};
+/** `not` with these faces no longer said not to be this person (a yes after all, or the no taken back). */
+const withoutNot = (not: PeopleDoc["not"], faces: number[], person: string) => {
+  let out = not;
+  for (const f of faces) {
+    const had = out[String(f)];
+    if (!had?.includes(person)) continue;
+    if (out === not) out = { ...not };
+    const left = had.filter((p) => p !== person);
+    if (left.length) out[String(f)] = left;
+    else delete out[String(f)];
+  }
+  return out;
+};
+/** What the matching goes by: whose each face is (and whether checked), the faces put aside, and who each isn't. */
+const labelsOf = (doc: PeopleDoc) => ({
+  // Only the faces the user gave stand for each person: the found ones are found again from those.
+  assigned: Object.entries(doc.faces).filter(([, a]) => !a.auto).map(([id, a]) => [Number(id), a.p, !!a.ok] as [number, string, boolean]),
+  no: doc.no,
+  not: Object.entries(doc.not).flatMap(([id, ps]) => ps.map((p) => [Number(id), p] as [number, string])),
+});
 
 /** `person` out of these pictures' "in it, no face to show it" (a picture left with no one drops out). */
 function withoutPresent(present: PeopleDoc["present"], keys: string[], person: string): PeopleDoc["present"] {
@@ -149,11 +169,19 @@ interface PeopleState {
   undo: { doc: PeopleDoc; what: string } | null;
   /** The person whose page is open. */
   open: string | null;
+  /** The People screen's part on show: everyone named; what waits for a yes or a no; what was said no to. */
+  part: "people" | "suggested" | "no";
+  /** The same on the page of the person open: their pictures, their faces to check, their faces said no to. */
+  personPart: "people" | "suggested" | "no";
+  /** Each face's twins on the other version of its album (lib/faceTwins). */
+  twins(): ReadonlyMap<number, number[]>;
   /** The folders-left-out dialog, asked for from Settings. */
   leaveOutOpen: boolean;
   load(force?: boolean): Promise<void>;
   /** Faces matched to people again, and the rest grouped. */
   sort(): Promise<void>;
+  /** The matching put off while on (asked for meanwhile, it runs once when let go). */
+  holdSort(on: boolean): void;
   /** Faces are this person's (one by that name, else a new one); `leftOut`, from the same group, aren't. `checked`: each was looked at. */
   name(faces: number[], name: string, from?: string | null, leftOut?: number[], checked?: boolean): string | null;
   /** Faces given them are theirs after all, checked (ones like none of their others). */
@@ -170,6 +198,12 @@ interface PeopleState {
   /** Faces looked for in the part of a picture marked (fractions); the faces found. */
   mark(item: MediaItem, area: [number, number, number, number]): Promise<FaceView[]>;
   notThem(faces: number[], person: string): void;
+  /** A "not them" taken back: the faces may be suggested for the person again. */
+  suggestAgain(faces: number[], person: string): void;
+  /** Faces put aside brought back: to name again (in a group, or suggested for who they look like). */
+  bringBack(faces: number[]): void;
+  /** Who each face put aside looks most like, if anyone. */
+  likeAside(): Promise<FacesSorted["matches"]>;
   setPortrait(person: string, face: number): void;
   setBanner(person: string, banner: string | null): void;
   rename(person: string, name: string): void;
@@ -213,11 +247,13 @@ interface PeopleState {
 
 /** The viewer's faces in the picture on show (⇧P): on, dragging to mark one, and the one picked to name. */
 /**
- * Faces on the item on show (⇧P): on or off, marking a missed one, the face picked; `moment`: a
+ * Faces on the item on show (⇧P): on or off, marking a missed one, the faces picked; `moment`: a
  * video opened at a face's moment (from People), which it goes to, paused, with that face picked.
  */
-export const useFaceMode = create<{ on: boolean; marking: boolean; picked: number | null; moment: { key: string; at: number; face: number } | null }>(() => ({ on: false, marking: false, picked: null, moment: null }));
-export const toggleFaceMode = () => useFaceMode.setState((m) => ({ on: !m.on, marking: false, picked: null }));
+export const useFaceMode = create<{ on: boolean; marking: boolean; picked: number[]; moment: { key: string; at: number; face: number } | null }>(() => ({ on: false, marking: false, picked: [], moment: null }));
+export const toggleFaceMode = () => useFaceMode.setState((m) => ({ on: !m.on, marking: false, picked: [] }));
+/** A face picked, or put back: several can be (one person many times on a manga page), named together. */
+export const pickFace = (id: number) => useFaceMode.setState((m) => ({ picked: m.picked.includes(id) ? m.picked.filter((x) => x !== id) : [...m.picked, id], marking: false }));
 
 const peopleSave = debounced("people", 300, async (root) => {
   const { doc, docRoot } = usePeople.getState();
@@ -246,6 +282,8 @@ export const usePeople = create<PeopleState>((set, get) => {
     peopleSave.schedule(get().docRoot!);
   };
   const resort = () => void get().sort();
+  let held = false;
+  let sortWaits = false;
   let sorting: Promise<void> | null = null;
   let sortAgain = false;
   const sortOnce = async () => {
@@ -255,11 +293,8 @@ export const usePeople = create<PeopleState>((set, get) => {
     if (carried) change((d) => ({ ...d, ...carried }));
     const { doc, docRoot } = get();
     if (!doc || !docRoot || !get().faces.length) return set({ sorted: { matches: [], groups: [] } });
-    // Only the faces the user gave stand for each person: the found ones are found again from those.
-    const assigned = Object.entries(doc.faces).filter(([, a]) => !a.auto).map(([id, a]) => [Number(id), a.p, !!a.ok] as [number, string, boolean]);
-    const not = Object.entries(doc.not).flatMap(([id, ps]) => ps.map((p) => [Number(id), p] as [number, string]));
     const hints = await taggerHints(doc, get().faces);
-    const sorted = await api.facesSort(docRoot, { assigned, no: doc.no, not, ...hints }).catch(() => null);
+    const sorted = await api.facesSort(docRoot, { ...labelsOf(doc), ...hints }).catch(() => null);
     if (!sorted || get().docRoot !== docRoot) return;
     // Faces close to a person are suggestions (`sorted.matches`), theirs only once said yes to; any
     // an earlier version let join by themselves go.
@@ -279,7 +314,10 @@ export const usePeople = create<PeopleState>((set, get) => {
     scanning: false,
     undo: null,
     open: null,
+    part: "people",
+    personPart: "people",
     leaveOutOpen: false,
+    twins,
 
     async load(force) {
       const root = useStore.getState().root;
@@ -291,7 +329,18 @@ export const usePeople = create<PeopleState>((set, get) => {
       await get().sort();
     },
 
+    holdSort(on) {
+      if (held === on) return;
+      held = on;
+      if (!on && sortWaits) ((sortWaits = false), resort());
+    },
+
     sort() {
+      // Held (a deck of faces being answered on a phone, where each answer would set the whole matching going): once, after.
+      if (held) {
+        sortWaits = true;
+        return Promise.resolve();
+      }
       // One at a time: asked again meanwhile (a yes, then a no, quickly), once more after it with the
       // latest, rather than a sort behind every click.
       if (sorting) {
@@ -324,7 +373,8 @@ export const usePeople = create<PeopleState>((set, get) => {
           // Their face in a picture said to have them in it with none: there it is now.
           present: withoutPresent(doc.present, faces.map((f) => get().byId.get(f)?.key).filter((k): k is string => !!k), id),
           // Left out of the group when it was named: not theirs, and never found for them again.
-          not: leftOut.length ? { ...doc.not, ...Object.fromEntries(leftOut.map((f) => [String(f), [...new Set([...(doc.not[String(f)] ?? []), id])]])) } : doc.not,
+          // And said theirs now, a face is no longer said not to be them.
+          not: withoutNot(leftOut.length ? { ...doc.not, ...Object.fromEntries(leftOut.map((f) => [String(f), [...new Set([...(doc.not[String(f)] ?? []), id])]])) } : doc.not, faces, id),
         }),
         `${faces.length} face${faces.length === 1 ? "" : "s"} named ${clean}`,
       );
@@ -341,7 +391,7 @@ export const usePeople = create<PeopleState>((set, get) => {
       if (!get().doc?.people[person]) return;
       const gone = new Set(faces);
       change(
-        (d) => ({ ...d, faces: { ...d.faces, ...Object.fromEntries(faces.map((f) => [String(f), { p: person, ok: true }])) }, no: d.no.filter((n) => !gone.has(n)), present: withoutPresent(d.present, faces.map((f) => get().byId.get(f)?.key).filter((k): k is string => !!k), person) }),
+        (d) => ({ ...d, faces: { ...d.faces, ...Object.fromEntries(faces.map((f) => [String(f), { p: person, ok: true }])) }, no: d.no.filter((n) => !gone.has(n)), not: withoutNot(d.not, faces, person), present: withoutPresent(d.present, faces.map((f) => get().byId.get(f)?.key).filter((k): k is string => !!k), person) }),
         `${faces.length} face${faces.length === 1 ? "" : "s"} added to ${get().doc!.people[person].name}`,
       );
       resort();
@@ -408,6 +458,24 @@ export const usePeople = create<PeopleState>((set, get) => {
       resort();
     },
 
+    suggestAgain(faces, person) {
+      const who = get().doc?.people[person]?.name ?? "them";
+      change((d) => ({ ...d, not: withoutNot(d.not, faces, person) }), `${faces.length} face${faces.length === 1 ? "" : "s"} may be ${who} again`);
+      resort();
+    },
+
+    bringBack(faces) {
+      const back = new Set(faces);
+      change((d) => ({ ...d, no: d.no.filter((n) => !back.has(n)) }), `${faces.length} face${faces.length === 1 ? "" : "s"} brought back`);
+      resort();
+    },
+
+    async likeAside() {
+      const { doc, docRoot } = get();
+      if (!doc || !docRoot || !doc.no.length) return [];
+      return api.facesLike(docRoot, labelsOf(doc), doc.no);
+    },
+
     setPortrait(person, face) {
       change((d) => (d.people[person] ? { ...d, people: { ...d.people, [person]: { ...d.people[person], portrait: face } } } : d), "Portrait changed");
     },
@@ -451,6 +519,8 @@ export const usePeople = create<PeopleState>((set, get) => {
     merge(from, into) {
       const d = get().doc;
       if (!d?.people[from] || !d.people[into] || from === into) return;
+      // The Home's filters go by who people are: the one joined is the other now.
+      void import("./home/store").then(({ useHome }) => useHome.getState().refer("people", (id) => (id === from ? into : id))).catch(() => {});
       change(
         (doc) => {
           const { [from]: gone, ...people } = doc.people;
@@ -585,7 +655,7 @@ export const usePeople = create<PeopleState>((set, get) => {
     },
 
     setOpen(id) {
-      set({ open: id });
+      set({ open: id, personPart: "people" });
     },
 
     async convert(folder) {
