@@ -13,6 +13,7 @@ import { useHome } from "../home/store";
 import type { HomeDoc } from "../home/board";
 import { RESERVED_KEYS } from "../lib/hotkeys";
 import { bucketOf } from "../lib/filing";
+import { CAN_FEEL, haptic, useHaptics } from "../lib/haptics";
 import { CUES, cue, useSounds } from "../lib/sounds";
 import { formatBytes, tailPath } from "../lib/format";
 import { ArrowCircleUp, ArrowsClockwise, CaretLeft, Plugs, SpeakerHigh, BookOpen, CloudArrowUp, Cpu, Eye, FolderMinus, FolderOpen, FolderPlus, Folders, HardDrive, LockKey, MagnifyingGlass, PuzzlePiece, Smiley, Tray, Trash as TrashIcon, X } from "@phosphor-icons/react";
@@ -30,7 +31,7 @@ import { PluginsDialog } from "./PluginsDialog";
 import { LocalModels } from "./LocalModels";
 import { Updates } from "./Updates";
 import { useUpdateCount } from "../lib/updates";
-import { IS_MOBILE } from "../lib/platform";
+import { HOME_DEVICE, IS_MOBILE } from "../lib/platform";
 import { MobileVault } from "../mobile/Vault";
 
 type Page = "folders" | "import" | "trash" | "viewing" | "faces" | "plugins" | "online" | "models" | "backup" | "drive" | "vault" | "updates";
@@ -124,6 +125,8 @@ export function Settings() {
   const needle = q.trim().toLowerCase();
   const groups = PAGES.map((g) => ({ ...g, pages: g.pages.filter((p) => !needle || `${g.label} ${p.label} ${p.words}`.toLowerCase().includes(needle)) })).filter((g) => g.pages.length);
   const title = PAGES.flatMap((g) => g.pages).find((p) => p.id === page)?.label ?? "";
+  // A phone's list is a screen of its own, with no page open beside it to mark.
+  const listOnly = HOME_DEVICE === "phone" && navOpen;
 
   return (
     <div className={`settings-screen ${navOpen ? "nav-open" : ""}`} role="dialog" aria-label="Settings">
@@ -160,7 +163,7 @@ export function Settings() {
             <div key={g.label} className="settings-group">
               <div className="label">{g.label}</div>
               {g.pages.map((p) => (
-                <button key={p.id} className={`btn sm ${page === p.id ? "active" : "ghost"}`} onClick={() => go(p.id)}>
+                <button key={p.id} className={`btn sm ${page === p.id && !listOnly ? "active" : "ghost"}`} onClick={() => go(p.id)}>
                   {p.icon} {p.label}
                   {p.id === "updates" && updateCount > 0 && <span className="update-dot" aria-label={`${updateCount} waiting`} />}
                 </button>
@@ -386,6 +389,7 @@ function OnlinePage() {
 function ViewingPage() {
   const s = useStore();
   const stats = s.library?.settings?.stats !== false;
+  const haptics = useHaptics();
   // How much has been written to the log (its summary keeps count).
   const size = useStatsDoc()?.doc.bytes ?? null;
   const forget = async () => {
@@ -441,6 +445,13 @@ function ViewingPage() {
           toggle={{ on: s.pageTurns, label: s.pageTurns ? "On" : "Off", onChange: (on) => s.setPageTurns(on) }}
         />
         <SoundRows />
+        {CAN_FEEL && (
+          <OptionRow
+            title="Haptics"
+            info="Touches felt under the finger: a tick for a choice made or a page turned, a tap for a switch, more weight for a long press, a picture filed or one put in the trash. Nothing is felt with System Haptics off in the iPhone's own Settings, under Sounds & Haptics."
+            toggle={{ on: haptics.on, label: haptics.on ? "On" : "Off", onChange: (on) => (haptics.set(on), on && haptic("medium")) }}
+          />
+        )}
         <OptionRow
           title="Keep series together"
           info="A series is a few pictures alike that you keep all of: a burst, glasses on and off, an artist's variations. Together, it is one tile in Browse, comes up whole in Sort and the viewer, and one target key files all of it. Apart, each picture comes on its own. Sort suggests series as you go, and Duplicates can keep a group as one."
@@ -453,7 +464,7 @@ function ViewingPage() {
         />
         <OptionRow
           title="Clear the viewing statistics"
-          info="Everything noted so far, gone for good: the log (its size is shown here) and what it adds up to. When each picture was last viewed (Recently viewed, Surprise me) is kept: that is apart from it."
+          info="Everything noted so far, gone for good: the log (its size is shown here) and what it adds up to. When each picture was last viewed (Recently viewed, Surprise me) is kept: that is apart from it. So are the answers you gave comparing pictures."
           control={
             <span className="row">
               {size !== null && <span className="mono small dim">{formatBytes(size)}</span>}

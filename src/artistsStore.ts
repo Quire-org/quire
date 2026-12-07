@@ -116,7 +116,7 @@ const empty = (): ArtistsDoc => ({ version: 1, artists: {}, items: {}, dismissed
 
 /** Where an album's artists are kept (a translated version's are its original's), beside the pictures' (as the tags keep an album's). */
 export const albumArtistKey = (albumKey: string) => `album:${originalOf(albumKey)}`;
-export const isAlbumArtistKey = (key: string) => key.startsWith("album:");
+const isAlbumArtistKey = (key: string) => key.startsWith("album:");
 const keptKey = (key: string) => (isAlbumArtistKey(key) ? albumArtistKey(key.slice("album:".length)) : key);
 
 /** Linked albums are one: a translated version's artist joins its original (whose own wins). */

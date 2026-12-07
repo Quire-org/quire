@@ -25,7 +25,7 @@ vi.mock("../lib/api", () => ({
 vi.mock("@tauri-apps/api/core", () => ({ convertFileSrc: (p: string) => p, invoke: vi.fn(async () => null), Channel: class {} }));
 
 const { useStore, followMoves, forgetGone } = await import("../store");
-const { stat, clearStats, useViewStats, useStatsDoc, statsClosing, runs, unruns } = await import("../lib/stats");
+const { stat, clearStats, useViewStats, useStatsDoc, statsClosing, runs, unruns, duelStanding, haveMet } = await import("../lib/stats");
 const { flushAll, cancelAll } = await import("../lib/pending");
 
 const item = (key: string, kind = "image", more = {}) => ({ key, kind, primary: `/vol/${key}`, name: key, files: [key], ...more }) as never;
@@ -194,6 +194,85 @@ describe("the viewing statistics", () => {
     await clearStats();
     expect([be.cleared, be.logs, be.text]).toEqual([1, {}, null]);
     expect((await shown()).items).toEqual({});
+  });
+});
+
+describe("pictures compared two at a time", () => {
+  const duel = (s: number, a: string, b: string, r: 1 | 0 | -1) => stat({ e: "duel", s, filter: { kind: "photos" }, order: "browse", a, b, r });
+  const pairs = async () => ((await shown()).duels?.pairs ?? []).map(([, session, a, b, r]) => [session, a, b, r]);
+
+  it("are written with their sitting and its filter at the first answer, and add up to where each stands", async () => {
+    duel(1000, "b.jpg", "a.jpg", 1);
+    duel(1000, "c.jpg", "b.jpg", -1);
+    duel(1000, "d.jpg", "c.jpg", 0);
+    await shown();
+    expect(duelStanding("b.jpg")!.score).toBeGreaterThan(duelStanding("a.jpg")!.score);
+    expect(duelStanding("b.jpg")).toMatchObject({ n: 2, better: 2 });
+    expect([haveMet("a.jpg", "b.jpg"), haveMet("b.jpg", "a.jpg"), haveMet("a.jpg", "c.jpg")]).toEqual([true, true, false]);
+    await flushAll();
+    expect(logged()).toEqual([["n", 1, "b.jpg"], ["n", 2, "a.jpg"], ["C", 1, { kind: "photos" }, "browse"], ["c", 1, 1, 2, 1], ["n", 3, "c.jpg"], ["c", 1, 3, 1, -1], ["n", 4, "d.jpg"], ["c", 1, 4, 3, 0]]);
+    expect(summary().duels).toMatchObject({ next: 2, sessions: { 1: [expect.any(Number), { kind: "photos" }, "browse"] } });
+    // Another sitting, after the app started again: read back, and its own number.
+    restart();
+    duel(2000, "a.jpg", "d.jpg", 1);
+    expect(await pairs()).toEqual([[1, 1, 2, 1], [1, 3, 1, -1], [1, 4, 3, 0], [2, 2, 4, 1]]);
+  });
+
+  it("the last answer of a sitting can be taken back, and only that sitting's", async () => {
+    duel(1000, "b.jpg", "a.jpg", 1);
+    duel(1000, "c.jpg", "b.jpg", 1);
+    stat({ e: "duel-undo", s: 1000 });
+    stat({ e: "duel-undo", s: 7777 });
+    expect(await pairs()).toEqual([[1, 1, 2, 1]]);
+    // Made again from the log alone, it is the same.
+    await flushAll();
+    be.text = null;
+    restart();
+    expect(await pairs()).toEqual([[1, 1, 2, 1]]);
+  });
+
+  it("are kept with the viewing statistics off, and follow a picture that moves even then", async () => {
+    useStore.setState({ library: library({ stats: false }) } as never);
+    stat({ e: "seen", k: "a.jpg", in: "browse" });
+    duel(1000, "b.jpg", "a.jpg", 1);
+    followMoves([["b.jpg", "kept/b.jpg"]]);
+    await shown();
+    expect(duelStanding("kept/b.jpg")).toMatchObject({ n: 1, better: 1 });
+    expect(duelStanding("b.jpg")).toBeUndefined();
+    await flushAll();
+    expect(logged().map((e) => e[0])).toEqual(["n", "n", "C", "c", "m"]);
+  });
+
+  it("one moved onto another is one picture from then on, and one gone for good no longer stands anywhere", async () => {
+    duel(1000, "b.jpg", "a.jpg", 1);
+    duel(1000, "c.jpg", "b.jpg", 1);
+    followMoves([["c.jpg", "a.jpg"]]);
+    await shown();
+    expect(duelStanding("a.jpg")).toMatchObject({ n: 2, better: 1, worse: 1 });
+    forgetGone({ keys: ["b.jpg"], folders: [] });
+    await shown();
+    expect(duelStanding("b.jpg")).toBeUndefined();
+    expect(duelStanding("a.jpg")).toMatchObject({ n: 2 });
+  });
+
+  it("stay when the viewing statistics are cleared: written again as a log of their own", async () => {
+    stat({ e: "view", k: "a.jpg", from: "browse", by: "pick", ms: 1000 });
+    duel(1000, "b.jpg", "a.jpg", 1);
+    duel(1000, "c.jpg", "b.jpg", -1);
+    await flushAll();
+    await clearStats();
+    const s = await shown();
+    expect(s.items["a.jpg"]).toMatchObject({ 3: 0, 5: 0 });
+    expect(s.days).toEqual({});
+    expect(logged().map((e) => e[0])).toEqual(["n", "n", "n", "C", "c", "c"]);
+    expect(await pairs()).toHaveLength(2);
+    // From what was written back alone, and with the next answer in the same sitting.
+    duel(1000, "d.jpg", "c.jpg", 1);
+    await flushAll();
+    be.text = null;
+    restart();
+    expect((await pairs()).map(([session]) => session)).toEqual([1, 1, 1]);
+    expect(duelStanding("b.jpg")).toMatchObject({ n: 2, better: 2 });
   });
 });
 

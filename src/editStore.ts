@@ -16,7 +16,7 @@ export interface Pipeline {
   quality: "small" | "balanced" | "high";
 }
 
-export const EMPTY: Pipeline = { rotate: 0, flipH: false, flipV: false, crop: null, resizeWidth: null, upscale: null, trim: null, speed: null, mute: false, extractFrame: null, format: null, quality: "balanced" };
+const EMPTY: Pipeline = { rotate: 0, flipH: false, flipV: false, crop: null, resizeWidth: null, upscale: null, trim: null, speed: null, mute: false, extractFrame: null, format: null, quality: "balanced" };
 
 export const LOSSY = new Set(["jpg", "webp", "mp4-h264", "mp4-h265", "webm-vp9", "mp3"]);
 

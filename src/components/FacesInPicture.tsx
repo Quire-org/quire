@@ -3,7 +3,7 @@ import { createPortal } from "react-dom";
 import { Check, CircleNotch, Selection, UserFocus, X } from "@phosphor-icons/react";
 import { selectCurrent, useStore } from "../store";
 import { faceKind, kindOfFace, pickFace, toggleFaceMode, useFaceMode, usePeople, type Person, type PersonKind } from "../peopleStore";
-import { FaceCrop, NameField } from "../screens/People";
+import { FaceCrop, NameField } from "./faces";
 import { usePillsBottom } from "./PluginPanel";
 import { useTags } from "../tagsStore";
 import { isTypingTarget } from "../lib/hotkeys";

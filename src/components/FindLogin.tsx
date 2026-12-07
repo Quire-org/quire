@@ -4,7 +4,7 @@ import { ArrowSquareOut } from "@phosphor-icons/react";
 import { Modal } from "./Modal";
 import { useStore } from "../store";
 import { useFinders } from "../plugins/find";
-import { whereKept } from "../screens/Find";
+import { whereKept } from "../findStore";
 
 /**
  * While a platform's sign-in page is open in its own window: what happens, where the sign-in is

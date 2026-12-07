@@ -27,6 +27,11 @@ struct KeepAwake {
 }
 
 #[derive(Serialize)]
+struct Haptic<'a> {
+    kind: &'a str,
+}
+
+#[derive(Serialize)]
 struct HoldOtherAudio {
     hold: bool,
 }
@@ -118,6 +123,11 @@ impl<R: Runtime> Bridge<R> {
     /// The screen kept from dimming and locking, or left to again.
     pub fn keep_awake(&self, on: bool) -> Result<(), String> {
         self.0.run_mobile_plugin::<serde_json::Value>("keepAwake", KeepAwake { on }).map(|_| ()).map_err(|e| e.to_string())
+    }
+
+    /// A touch felt on a phone: "tick", "light", "medium", "rigid" or "error".
+    pub fn haptic(&self, kind: &str) -> Result<(), String> {
+        self.0.run_mobile_plugin::<serde_json::Value>("haptic", Haptic { kind }).map(|_| ()).map_err(|e| e.to_string())
     }
 
     /// Other apps' audio taken for a video with sound, or given back with word that they can go on.

@@ -14,6 +14,7 @@ import { StickerBanner } from "../components/StickerBanner";
 import { FollowButton } from "../components/FollowButton";
 import { ContextMenu, type MenuItem } from "../components/ContextMenu";
 import { ask } from "../components/Confirm";
+import { Popover } from "../components/Popover";
 import { eachOnce, loadPref, savePref, useStore } from "../store";
 import { albumArtistKey, countsOf, worksOf, foundOnce, linkedArtist, sameArtists, suggestionsFor, useArtists, type ArtistLink, type ArtistSuggestion, type FoundWork, type LocalArtist, type StyleLike } from "../artistsStore";
 import { SURE_MATCH } from "../lib/findCheck";
@@ -409,20 +410,23 @@ function ArtistPage({ artist }: { artist: LocalArtist }) {
         <button className="btn sm ghost" onClick={() => setRenaming(true)}>
           <PencilSimple /> Rename
         </button>
-        <span className="merge">
-          <button className="btn sm ghost" disabled={!others.length} onClick={() => setMerging(!merging)}>
-            <GitMerge /> Same as…
-          </button>
-          {merging && (
-            <div className="merge-menu panel">
-              {others.map((x) => (
-                <button key={x.id} className="btn sm ghost" onClick={() => (setMerging(false), a.merge(artist.id, x.id))} title={`${artist.name}'s pictures and links go to ${x.name}`}>
-                  {x.name}
-                </button>
-              ))}
-            </div>
-          )}
-        </span>
+        <Popover
+          open={merging}
+          onClose={() => setMerging(false)}
+          width={240}
+          className="merge-menu"
+          trigger={
+            <button className="btn sm ghost" disabled={!others.length} onClick={() => setMerging(!merging)}>
+              <GitMerge /> Same as…
+            </button>
+          }
+        >
+          {others.map((x) => (
+            <button key={x.id} className="btn sm ghost" onClick={() => (setMerging(false), a.merge(artist.id, x.id))} title={`${artist.name}'s pictures and links go to ${x.name}`}>
+              {x.name}
+            </button>
+          ))}
+        </Popover>
         {sure ? (
           <>
             <span className="small">Remove {artist.name}? Their pictures stay.</span>

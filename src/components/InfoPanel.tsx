@@ -9,14 +9,14 @@ import { useTags, albumKeyOf } from "../tagsStore";
 import { faceKind, folderKind, kindFromTags, outOfPlace, usePeople, type Person } from "../peopleStore";
 import { DRAWN_MIN, drawnScore } from "../lib/drawn";
 import { albumArtistKey, artistKeyOf, useArtists } from "../artistsStore";
-import { FaceCrop } from "../screens/People";
+import { FaceCrop } from "./faces";
 import { usePlugins } from "../plugins/store";
 import { useVersionInfo } from "../versionsStore";
 import { showWork } from "../findStore";
 import { useFinders } from "../plugins/find";
 import { seriesCount, seriesIndex } from "../lib/series";
 import { formatBytes, formatDate, formatTime } from "../lib/format";
-import { statsOn, useAlbumStats, useItemStats } from "../lib/stats";
+import { statsOn, useAlbumStats, useItemDuels, useItemStats } from "../lib/stats";
 import { LABEL } from "./TopNav";
 import type { Album, FaceView, ItemSource, MediaInfo, MediaItem, VersionLink } from "../lib/types";
 
@@ -166,6 +166,37 @@ function Viewing({ itemKey }: { itemKey: string }) {
       ) : (
         none("it")
       )}
+    </Section>
+  );
+}
+
+/** With few answers a standing is a first guess: said so under this many. */
+const FEW = 5;
+
+/**
+ * What comparing says of a picture or video (Browse's Compare on a phone or tablet; lib/duels): its
+ * answers counted, and where it stands among the others of its kind that were compared. Shown once
+ * it has been compared, whatever the viewing statistics are set to.
+ */
+function Comparing({ item }: { item: MediaItem }) {
+  const kinds = useStore((s) => s.allItems);
+  const video = item.kind === "video";
+  // Among its own kind: a photo is never set against a video. (One not listed now, a library still loading, counts.)
+  const alike = useMemo(() => {
+    const kind = new Map(kinds.map((i) => [i.key, i.kind === "video"]));
+    return (key: string) => (kind.get(key) ?? video) === video;
+  }, [kinds, video]);
+  const d = useItemDuels(item.key, alike);
+  if (!d) return null;
+  const said = [d.better && `better ${d.better}`, d.worse && `worse ${d.worse}`, d.same && `about the same ${d.same}`].filter(Boolean).join(", ");
+  return (
+    <Section label="Comparing">
+      <Rows
+        rows={[
+          ["Compared", `${times(d.n)}: ${said}`],
+          ["Stands", d.of > 1 ? `above ${Math.round(d.above * 100)}% of the ${d.of} ${video ? "videos" : "pictures"} compared${d.n < FEW ? " (a first guess: few answers yet)" : ""}` : null],
+        ]}
+      />
     </Section>
   );
 }
@@ -419,6 +450,7 @@ function ItemInfo({ item, onClose }: { item: MediaItem; onClose: () => void }) {
           <TagChips tags={itemTags} />
         </Section>
         <Viewing itemKey={item.key} />
+        <Comparing item={item} />
         <Section label="File">
           <Rows
             rows={[

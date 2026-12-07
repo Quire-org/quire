@@ -7,6 +7,7 @@ import MobileApp from "./MobileApp";
 import { showMoon } from "../themes/moon";
 import { applyLook, loadModeId, loadThemeId } from "../themes";
 import { longPressIsRightClick } from "./gestures";
+import { listenForHaptics } from "../lib/haptics";
 import { leaveOtherAudioAlone } from "../lib/otherAudio";
 
 async function bootstrap() {
@@ -17,6 +18,7 @@ async function bootstrap() {
   document.addEventListener("contextmenu", (e) => e.preventDefault());
   longPressIsRightClick();
   leaveOtherAudioAlone();
+  listenForHaptics();
   ReactDOM.createRoot(document.getElementById("root") as HTMLElement).render(
     <React.StrictMode>
       <MobileApp />

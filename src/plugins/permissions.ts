@@ -35,7 +35,7 @@ export function describePermission(p: string): { title: string; detail: string; 
 }
 
 /** Permissions in effect: granted by the user and still asked for by the manifest. */
-export function effective(p: PluginInfo): Set<string> {
+function effective(p: PluginInfo): Set<string> {
   if (!p.manifest || !p.state.enabled) return new Set();
   const asked = new Set(p.manifest.permissions);
   const out = new Set(p.state.granted.filter((g) => asked.has(g)));

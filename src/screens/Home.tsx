@@ -94,7 +94,8 @@ function Board({ doc, arranging }: { doc: HomeDoc; arranging: boolean }) {
     const scroll = el.parentElement ?? el;
     const measure = () => {
       setWidth(el.clientWidth);
-      setHeight(scroll.clientHeight);
+      const cs = getComputedStyle(scroll);
+      setHeight(scroll.clientHeight - parseFloat(cs.paddingTop) - parseFloat(cs.paddingBottom));
     };
     const ro = new ResizeObserver(measure);
     ro.observe(el);

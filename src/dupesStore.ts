@@ -26,10 +26,10 @@ import { useVersions, versionPairs } from "./versionsStore";
 import { seriesIndex } from "./lib/series";
 import { inTarget } from "./lib/filing";
 
-export type Scope = "all" | "unsorted" | string;
+type Scope = "all" | "unsorted" | string;
 export type Sensitivity = keyof typeof SENSITIVITY;
 
-export interface Progress {
+interface Progress {
   stage: "idle" | "loading" | "images" | "videos" | "matching" | "done";
   done: number;
   total: number;
@@ -231,7 +231,7 @@ function entryHash(e: DupeEntry): [number, number] {
   return [a >>> 0, b >>> 0];
 }
 
-export function matchSig(entries: DupeEntry[], sensitivity: string): MatchSig {
+function matchSig(entries: DupeEntry[], sensitivity: string): MatchSig {
   let a = 0;
   let b = 0;
   for (const e of entries) {

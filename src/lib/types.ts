@@ -228,7 +228,7 @@ export interface ItemSource {
   also?: ItemSource[];
 }
 
-export interface BackupEntry {
+interface BackupEntry {
   rel: string;
   size: number;
   mtime: number;
@@ -296,7 +296,7 @@ export interface AlbumGuess {
   first: MediaItem[];
 }
 
-export interface SmartInfo {
+interface SmartInfo {
   passed: boolean | null;
   temperatureC: number | null;
   powerOnHours: number | null;

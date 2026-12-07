@@ -1,9 +1,28 @@
+import { haptic } from "../lib/haptics";
+
 /** How long a finger stays down before it counts as a long press, and how far it may wander. */
 const HOLD_MS = 450;
 const WANDER = 10;
-/** How far a finger goes across, at the least, for a swipe; and the share of an album's page at either side that turns it when tapped. */
-export const SWIPE = 56;
+/** The share of an album's page at either side that turns it when tapped. */
 export const TURN_ZONE = 1 / 3;
+/** How far a finger goes across, at the least, for a swipe; or, flicked (this fast, in px a ms), this far. */
+const SWIPE = 40;
+const FLICK_SWIPE = 18;
+const FLICK = 0.45;
+
+/**
+ * Whether a finger that went (dx, dy) in ms swiped across, and which way (-1 to the left, 1 to the
+ * right, 0 not a swipe). More across than up or down is enough: a thumb's swipe is an arc.
+ */
+export function swipeOf(dx: number, dy: number, ms: number): -1 | 0 | 1 {
+  const far = Math.abs(dx);
+  if (far <= Math.abs(dy) * 1.2) return 0;
+  if (far < SWIPE && !(far >= FLICK_SWIPE && far / Math.max(1, ms) >= FLICK)) return 0;
+  return dx < 0 ? -1 : 1;
+}
+
+/** What floats over the app: a long press that opened one of these is felt. */
+const OPENED = ".context-menu, .pop, .sel-pop, .modal-backdrop";
 
 /**
  * A long press is a right-click: whatever the app offers on a right-click (a tile's menu, a work's,
@@ -29,7 +48,10 @@ export function longPressIsRightClick() {
       timer = setTimeout(() => {
         held = true;
         clear();
+        const before = document.querySelectorAll(OPENED).length;
         target.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: x, clientY: y, button: 2 }));
+        // Felt once what it opened is there; a long press on nothing is nothing.
+        requestAnimationFrame(() => requestAnimationFrame(() => document.querySelectorAll(OPENED).length > before && haptic("medium")));
       }, HOLD_MS);
     },
     { capture: true, passive: true },

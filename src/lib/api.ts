@@ -225,6 +225,7 @@ export const api = {
   iosKeepAwake: (on: boolean) => invoke<void>("ios_keep_awake", { on }),
   /** Other apps' audio taken for a video with sound, or given back with word that they can go on (iOS only). */
   iosHoldOtherAudio: (hold: boolean) => invoke<void>("ios_hold_other_audio", { hold }),
+  iosHaptic: (kind: string) => invoke<void>("ios_haptic", { kind }),
   githubStatus: () => invoke<GitHubStatus>("github_status"),
   /** Every repository the sign-in reaches, private ones too. */
   githubMyRepos: () => invoke<GitHubRepo[]>("github_my_repos"),

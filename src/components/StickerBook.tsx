@@ -12,7 +12,7 @@ import { formatDate } from "../lib/format";
 import { canThumb, mediaUrl, thumbUrl } from "../lib/api";
 
 /** How stickers sit on a page at each size, smallest first: so many across, so many down. */
-export const GRIDS = [
+const GRIDS = [
   { cols: 6, rows: 8 },
   { cols: 5, rows: 7 },
   { cols: 4, rows: 5 },
@@ -84,7 +84,7 @@ export function nextTurn(at: number, target: number): { skipTo: number; dir: 1 |
  * its title page. A paper book turns a leaf (a manga volume right to left); Night City's holopad
  * swipes from screen to screen with a glitch.
  */
-export interface BookKind {
+interface BookKind {
   id: string;
   motion: "leaf" | "swipe";
   /** Read right to left: the first page of a spread on the right, the next spread to the left. */
@@ -97,7 +97,7 @@ export interface BookKind {
 
 const plural = (n: number, one: string, many: string) => `${n} ${n === 1 ? one : many}`;
 
-export const BOOKS: BookKind[] = [
+const BOOKS: BookKind[] = [
   { id: "cozy", motion: "leaf", title: "Sticker book", count: (n) => `${plural(n, "sticker", "stickers")} collected`, askew: true },
   { id: "cp2077", motion: "swipe", title: "Sticker databank", count: (n) => `${plural(n, "entry", "entries")} // synced`, askew: false },
   { id: "ghost", motion: "leaf", title: "Field notes", count: (n) => plural(n, "specimen", "specimens"), askew: true },

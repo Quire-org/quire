@@ -4,8 +4,8 @@
   --bg-2: #f6f1e6;
   --bg-3: #dcd4c2;
   --fg: #171411;
-  --fg-dim: #5f574c;
-  --fg-faint: #a59c8c;
+  --fg-dim: #5b5449;
+  --fg-faint: #6c665b;
   --accent: #f0502e;
   --accent-fg: #171411;
   --accent-text: #ac3014;
@@ -108,7 +108,7 @@
   --bg-3: #1a3f6e;
   --fg: #eaf2ff;
   --fg-dim: #9db7d8;
-  --fg-faint: #58779f;
+  --fg-faint: #8199ba;
   --accent: #ffe27a;
   --accent-fg: #0c2340;
   --accent-text: var(--accent);

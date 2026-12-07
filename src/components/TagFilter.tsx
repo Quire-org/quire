@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { CaretDown, Minus, Plus, X } from "@phosphor-icons/react";
 import { useTags } from "../tagsStore";
+import { useFloating } from "./floating";
 
 /** Tags an item must carry (any or all of them) and tags it must not (any or all of them). */
 export interface TagQuery {
@@ -39,6 +40,7 @@ export function TagFilter({ value, onChange }: { value: TagQuery; onChange: (pat
   const [q, setQ] = useState("");
   const btn = useRef<HTMLButtonElement>(null);
   const pop = useRef<HTMLDivElement>(null);
+  useFloating(btn, pop, open);
   useEffect(() => {
     void useTags.getState().load();
   }, []);
@@ -72,7 +74,6 @@ export function TagFilter({ value, onChange }: { value: TagQuery; onChange: (pat
     const on = value[list].includes(id);
     onChange({ [list]: on ? value[list].filter((x) => x !== id) : [...value[list], id], [other]: value[other].filter((x) => x !== id) } as Partial<TagQuery>);
   };
-  const rect = btn.current?.getBoundingClientRect();
   return (
     <>
       <button ref={btn} className={`btn sm tag-filter-btn ${n ? "active" : ""}`} onClick={() => setOpen(!open)} title="Filter by tags">
@@ -99,9 +100,8 @@ export function TagFilter({ value, onChange }: { value: TagQuery; onChange: (pat
         </div>
       )}
       {open &&
-        rect &&
         createPortal(
-          <div ref={pop} className="tag-filter-pop panel" style={{ left: Math.min(rect.left, window.innerWidth - 320), top: rect.bottom + 4 }}>
+          <div ref={pop} className="tag-filter-pop panel">
             <input className="input" autoFocus placeholder="Find a tag…" value={q} onChange={(e) => setQ(e.target.value)} />
             <div className="side-row small">
               <span className="dim grow">Needs</span>

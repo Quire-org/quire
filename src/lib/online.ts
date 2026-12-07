@@ -8,7 +8,7 @@ import type { LibrarySettings } from "./types";
  * For a reader on mobile data or a public Wi-Fi. Kept with the library (see librarySettings) and on
  * this computer as last used; a connection lasts until the app closes, or until Disconnect.
  */
-export interface OnlineSettings {
+interface OnlineSettings {
   ask: boolean;
   /** Connect each platform on its own, rather than all at once. */
   each: boolean;

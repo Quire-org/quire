@@ -629,9 +629,9 @@ export function pickStable<T extends { key: string }>(items: T[], n: number, see
 export const today = (now = new Date()) => now.getFullYear() * 1000 + Math.floor((now.getTime() - new Date(now.getFullYear(), 0, 1).getTime()) / 86_400_000);
 
 /** The kinds that show a grid of pictures, which can be a mosaic instead. */
-export const MOSAIC_KINDS: BlockType[] = ["viewed", "onthisday", "source"];
+const MOSAIC_KINDS: BlockType[] = ["viewed", "onthisday", "source"];
 /** A mosaic needs room for a few pictures of each shape: a block at least this many cells. */
-export const MOSAIC_MIN = { w: 4, h: 3 };
+const MOSAIC_MIN = { w: 4, h: 3 };
 export const canMosaic = (b: Block) => MOSAIC_KINDS.includes(b.type) && b.w >= MOSAIC_MIN.w && b.h >= MOSAIC_MIN.h;
 /** The kinds whose pictures fill rows (a grid, a mosaic, a row a platform): their rows can be capped. */
 export const GALLERY_KINDS: BlockType[] = [...MOSAIC_KINDS, "sort", "dupes", "series", "basket", "shared"];

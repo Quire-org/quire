@@ -14,7 +14,7 @@
 
 import type { Tune } from "./subjects";
 
-export type TargetKind = "album" | "tag" | "board";
+type TargetKind = "album" | "tag" | "board";
 export type Target = { kind: "album"; key: string; name: string } | { kind: "tag"; id: string; name: string } | { kind: "board"; id: string; name: string };
 
 /** The rendered size of each kind of cover, in pixels (a board's is its own; this is where a new one starts). */
@@ -76,7 +76,7 @@ export type Background =
   | { kind: "photo"; blob: string; blur: number; color: string };
 
 /** Where a layer sits: its centre in fractions of the page, its width a fraction of the page's, turned `rot` degrees. */
-export interface Placement {
+interface Placement {
   x: number;
   y: number;
   w: number;

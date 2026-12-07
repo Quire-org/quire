@@ -8,6 +8,7 @@ import { albumKeyOf, ancestorsOf, blockerOf, nameOf, tagIdFrom, treeOfType, type
 import type { MediaItem } from "../lib/types";
 import { SwipeDeck, type SwipeCard } from "./SwipeDeck";
 import { TileGrid } from "./TileGrid";
+import { BarSearch } from "./ThumbBar";
 import { MobileTop } from "./TopBar";
 
 const ignoreMenu = (e: MouseEvent) => e.preventDefault();
@@ -69,9 +70,9 @@ function Folders({ onOpen }: { onOpen: (id: string) => void }) {
         </button>
       </MobileTop>
       {searching && (
-        <div className="m-search">
+        <BarSearch>
           <input className="input" autoFocus type="search" autoCorrect="off" autoCapitalize="off" spellCheck={false} placeholder="Search tags" value={q} onChange={(e) => setQ(e.target.value)} />
-        </div>
+        </BarSearch>
       )}
       <div className="m-collection-body">
         {!d && <p className="m-empty dim">Loading the tags…</p>}

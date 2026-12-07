@@ -5868,6 +5868,8 @@ pub fn run() {
             ios::ios_keep_awake,
             #[cfg(target_os = "ios")]
             ios::ios_hold_other_audio,
+            #[cfg(target_os = "ios")]
+            ios::ios_haptic,
             artist_avatar_save,
             find_download,
             find_clear,

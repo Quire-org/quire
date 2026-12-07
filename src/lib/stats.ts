@@ -1,6 +1,7 @@
 import { useEffect, type RefObject } from "react";
 import { create } from "zustand";
 import { api } from "./api";
+import { standings, type Pair, type Standing } from "./duels";
 import { registerPending } from "./pending";
 import type { MediaItem } from "./types";
 import { useStore } from "../store";
@@ -24,6 +25,11 @@ import { useStore } from "../store";
  *     - `r`: an album read in, and left: `[dt, "r", id, pages, seen, furthest, at, ms]`.
  *     - `m`: a picture moved (`[dt, "m", from, to]`); `M`: a folder, with all in it.
  *     - `x`: a picture gone for good; `X`: a folder.
+ *     - `C`: a sitting of comparing begun (lib/duels): `[dt, "C", session, filter, order]`, the
+ *       Browse filter it ran over as it was; `c`: one answer in it: `[dt, "c", session, shown, last,
+ *       result]` (1: the one shown was better than the one before it, -1 worse, 0 about the same);
+ *       `u`: that sitting's last answer taken back. These are kept whether the viewing statistics
+ *       are on or off (they are answers given, not something noted), and through a clearing.
  * - **The summary** (`stats`): what the log adds up to, by picture, album and day. The screens read
  *   only this; it is changed as things happen and saved when the library closes (and after ten quiet
  *   minutes). It counts how many of each month's batches it holds (`through`), so that after a
@@ -32,11 +38,11 @@ import { useStore } from "../store";
  */
 
 /** A picture or video in the summary: its number, tiles seen and when last, times opened and when last, how long on show, from where how often, and a video's place. Times in seconds. */
-export type ItemRow = [id: number, seen: number, lastSeen: number, opens: number, lastOpen: number, ms: number, from?: Record<string, number>, video?: VideoRow];
+type ItemRow = [id: number, seen: number, lastSeen: number, opens: number, lastOpen: number, ms: number, from?: Record<string, number>, video?: VideoRow];
 /** Where a video was last stopped, the furthest it was stopped at, its length, seconds played in all, skips, and times it reached its end. */
 type VideoRow = [at: number, furthest: number, of: number, played: number, seeks: number, ends: number];
 /** An album: its number, times read in and when last, how long, its pages then, the furthest page reached and the one last left on (from 1). */
-export type AlbumRow = [id: number, reads: number, lastRead: number, ms: number, pages: number, furthest: number, at: number];
+type AlbumRow = [id: number, reads: number, lastRead: number, ms: number, pages: number, furthest: number, at: number];
 
 export interface StatsDoc {
   version: 2;
@@ -50,6 +56,16 @@ export interface StatsDoc {
   albums: Record<string, AlbumRow>;
   /** Day (`yyyymmdd`, as the reader's clock had it) → ms on show. */
   days: Record<string, number>;
+  /** Pictures compared two at a time: every answer, and the sittings they were given in. */
+  duels?: Duels;
+}
+
+interface Duels {
+  /** The next sitting's number. */
+  next: number;
+  /** Sitting → when it began (seconds), the Browse filter it ran over, and its order. */
+  sessions: Record<string, [t: number, filter: unknown, order: string]>;
+  pairs: Pair[];
 }
 
 type By = "pick" | "next" | "prev" | "jump" | "auto";
@@ -59,6 +75,8 @@ export type StatEvent =
   | { e: "seen"; k: string; in: string }
   | { e: "view"; k: string; from: string; by: By; ms: number; video?: Video }
   | { e: "read"; k: string; pages: number; seen: number; furthest: number; at: number; ms: number }
+  | { e: "duel"; s: number; filter: unknown; order: string; a: string; b: string; r: 1 | 0 | -1 }
+  | { e: "duel-undo"; s: number }
   | { e: "moved"; pairs: [string, string][] }
   | { e: "gone"; keys: string[]; folders: string[] };
 
@@ -68,6 +86,9 @@ type Logged =
   | [e: "s", where: string, ids: number[]]
   | [e: "v", id: number, from: string, by: By, ms: number, video?: [at: number, of: number, played: number, seeks: number, ends: number]]
   | [e: "r", id: number, pages: number, seen: number, furthest: number, at: number, ms: number]
+  | [e: "C", session: number, filter: unknown, order: string]
+  | [e: "c", session: number, shown: number, last: number, result: number]
+  | [e: "u", session: number]
   | [e: "m" | "M", from: string, to: string]
   | [e: "x" | "X", key: string];
 
@@ -118,7 +139,15 @@ interface Open {
   first: boolean;
   /** The summary has what its saved copy hasn't. */
   dirty: boolean;
+  /** This sitting's comparing: when each began (ms) → its number in the log. */
+  sessions: Map<number, number>;
+  /** Counts up as the comparisons change: what is worked out from them is worked out again. */
+  duelRev: number;
+  /** Which pictures have been set against each other, by the numbers they have (`a b`, both ways): added to as answers come, made again (null) after anything else. */
+  met: Set<string> | null;
 }
+
+const duelsOf = (d: StatsDoc): Duels => (d.duels ??= { next: 1, sessions: {}, pairs: [] });
 
 const under = (key: string, folder: string) => key === folder || key.startsWith(`${folder}/`);
 
@@ -139,10 +168,11 @@ const mergeAlbums = (into: AlbumRow, from: AlbumRow): AlbumRow => {
 };
 
 /** A row under a new key: what the number it had finds from now on; one there already takes it in. */
-function rekey<R extends ItemRow | AlbumRow>(rows: Record<string, R>, byId: Map<number, string>, from: string, to: string, merge: (into: R, from: R) => R) {
+function rekey<R extends ItemRow | AlbumRow>(rows: Record<string, R>, byId: Map<number, string>, from: string, to: string, merge: (into: R, from: R) => R, merged?: (from: number, into: number) => void) {
   const row = rows[from];
   if (!row || from === to) return;
   delete rows[from];
+  if (rows[to]) merged?.(row[0], rows[to][0]);
   rows[to] = rows[to] ? merge(rows[to], row) : row;
   byId.set(row[0], to);
 }
@@ -150,7 +180,29 @@ function rekey<R extends ItemRow | AlbumRow>(rows: Record<string, R>, byId: Map<
 /** One event of the log, taken into the summary. */
 function apply(o: Open, t: number, ev: Logged) {
   const d = o.doc;
+  // Two pictures that became one (one moved onto the other): what was said of either is said of it.
+  const asOne = (from: number, into: number) => {
+    for (const p of d.duels?.pairs ?? []) ((p[2] = p[2] === from ? into : p[2]), (p[3] = p[3] === from ? into : p[3]));
+    o.duelRev++;
+    o.met = null;
+  };
   switch (ev[0]) {
+    case "C": {
+      const duels = duelsOf(d);
+      duels.sessions[ev[1]] = [t, ev[2], ev[3]];
+      duels.next = Math.max(duels.next, ev[1] + 1);
+      break;
+    }
+    case "c":
+      duelsOf(d).pairs.push([t, ev[1], ev[2], ev[3], ev[4]]);
+      o.met?.add(`${ev[2]} ${ev[3]}`).add(`${ev[3]} ${ev[2]}`);
+      o.duelRev++;
+      break;
+    case "u": {
+      const pairs = d.duels?.pairs;
+      if (pairs?.length && pairs[pairs.length - 1][1] === ev[1]) (pairs.pop(), o.duelRev++, (o.met = null));
+      break;
+    }
     case "n":
       d.items[ev[2]] ??= [ev[1], 0, 0, 0, 0, 0];
       o.items.set(ev[1], ev[2]);
@@ -188,16 +240,20 @@ function apply(o: Open, t: number, ev: Logged) {
       break;
     }
     case "m":
-      rekey(d.items, o.items, ev[1], ev[2], mergeItems);
+      rekey(d.items, o.items, ev[1], ev[2], mergeItems, asOne);
+      o.duelRev++;
       break;
     case "M":
-      for (const k of Object.keys(d.items)) if (under(k, ev[1])) rekey(d.items, o.items, k, ev[2] + k.slice(ev[1].length), mergeItems);
+      for (const k of Object.keys(d.items)) if (under(k, ev[1])) rekey(d.items, o.items, k, ev[2] + k.slice(ev[1].length), mergeItems, asOne);
+      o.duelRev++;
       for (const k of Object.keys(d.albums)) if (under(k, ev[1])) rekey(d.albums, o.albums, k, ev[2] + k.slice(ev[1].length), mergeAlbums);
       break;
     case "x":
       delete d.items[ev[1]];
+      o.duelRev++;
       break;
     case "X":
+      o.duelRev++;
       for (const k of Object.keys(d.items)) if (under(k, ev[1])) delete d.items[k];
       for (const k of Object.keys(d.albums)) if (under(k, ev[1])) delete d.albums[k];
       break;
@@ -219,10 +275,29 @@ function take(o: Open, at: number, ev: StatEvent) {
   const t = Math.floor(at / 1000);
   const emit = (e: Logged) => (apply(o, t, e), o.out.push([t, ...e]));
   const item = (key: string) => o.doc.items[key]?.[0] ?? (emit(["n", o.doc.next, key]), o.doc.items[key][0]);
+  // With the viewing statistics off, moves are still followed for what was compared (and nothing else is there to follow).
+  if ((ev.e === "moved" || ev.e === "gone") && !statsOn() && !o.doc.duels?.pairs.length) return;
   switch (ev.e) {
     case "seen":
       emit(["s", ev.in, [item(ev.k)]]);
       break;
+    case "duel": {
+      const [a, b] = [item(ev.a), item(ev.b)];
+      let session = o.sessions.get(ev.s);
+      // A sitting is written at its first answer: one left without any leaves nothing.
+      if (session === undefined) {
+        session = duelsOf(o.doc).next;
+        o.sessions.set(ev.s, session);
+        emit(["C", session, ev.filter, ev.order]);
+      }
+      emit(["c", session, a, b, ev.r]);
+      break;
+    }
+    case "duel-undo": {
+      const session = o.sessions.get(ev.s);
+      if (session !== undefined) emit(["u", session]);
+      break;
+    }
     case "view": {
       const v = ev.video;
       emit(v ? ["v", item(ev.k), ev.from, ev.by, ev.ms, [v.at, v.of, v.played, v.seeks, v.ends]] : ["v", item(ev.k), ev.from, ev.by, ev.ms]);
@@ -292,7 +367,7 @@ function ensure(root: string): Promise<Open> {
     const start = (await api.statsStart(root)) ?? { text: null, open: false, months: [] };
     const saved = parsed(start.text);
     const doc = saved ?? fresh();
-    const o: Open = { root, doc, items: new Map(Object.entries(doc.items).map(([k, r]) => [r[0], k])), albums: new Map(Object.entries(doc.albums).map(([k, r]) => [r[0], k])), out: [], first: !start.open, dirty: false };
+    const o: Open = { root, doc, items: new Map(Object.entries(doc.items).map(([k, r]) => [r[0], k])), albums: new Map(Object.entries(doc.albums).map(([k, r]) => [r[0], k])), out: [], first: !start.open, dirty: false, sessions: new Map(), duelRev: 0, met: null };
     // The last sitting ended without saving it, or there is none: each month's batches past those it has.
     if (start.open || !saved)
       for (const month of [...start.months].sort()) {
@@ -416,7 +491,9 @@ registerPending("stats", {
 /** Something happened (`at`: when, ms; now unless said). */
 export function stat(ev: StatEvent, at = Date.now()) {
   const root = useStore.getState().root;
-  if (!root || !statsOn()) return;
+  // Comparisons are answers given: kept whatever the viewing statistics are set to. (Moves: see `take`.)
+  const always = ev.e === "duel" || ev.e === "duel-undo" || ev.e === "moved" || ev.e === "gone";
+  if (!root || (!always && !statsOn())) return;
   if (open?.root === root) {
     take(open, at, ev);
     changed();
@@ -427,16 +504,34 @@ export function stat(ev: StatEvent, at = Date.now()) {
   }
 }
 
-/** Everything kept about viewing gone: the summary, the logs, and what waited to be written. */
+/**
+ * Everything kept about viewing gone: the summary, the logs, and what waited to be written. The
+ * comparisons stay: they are written again, with the pictures they name, as a log of their own.
+ */
 export async function clearStats() {
   const root = useStore.getState().root;
   if (!root) return;
   await serial(async () => {
     stopTimers();
+    const was = open?.root === root ? open : await ensure(root).catch(() => null);
+    const duels = was?.doc.duels;
     await api.statsClear(root);
     inbox = [];
     opening = null;
-    open = { root, doc: fresh(), items: new Map(), albums: new Map(), out: [], first: true, dirty: false };
+    const o: Open = (open = { root, doc: fresh(), items: new Map(), albums: new Map(), out: [], first: true, dirty: false, sessions: new Map(was?.sessions), duelRev: (was?.duelRev ?? 0) + 1, met: null });
+    if (!duels?.pairs.length || !was) return;
+    const write = (t: number, e: Logged) => (apply(o, t, e), o.out.push([t, ...e]));
+    const t0 = duels.pairs[0][0];
+    // Each compared picture by the number it had, then the sittings and their answers at their own times.
+    for (const id of new Set(duels.pairs.flatMap((p) => [p[2], p[3]]))) {
+      const key = was.items.get(id);
+      if (key) write(t0, ["n", id, key]);
+    }
+    for (const [session, [t, filter, order]] of Object.entries(duels.sessions)) if (duels.pairs.some((p) => p[1] === Number(session))) write(Math.max(t0, t), ["C", Number(session), filter, order]);
+    for (const [t, session, a, b, r] of duels.pairs) write(t, ["c", session, a, b, r]);
+    o.doc.next = Math.max(o.doc.next, was.doc.next);
+    o.out.sort((x, y) => x[0] - y[0]);
+    await checkpoint(o);
   });
   changed();
 }
@@ -488,6 +583,60 @@ export function useAlbumStats(key: string): AlbumStats | null | undefined {
   if (!s) return undefined;
   const r = s.doc.albums[key];
   return r?.[1] ? { reads: r[1], lastRead: r[2] * 1000, ms: r[3], pages: r[4], furthest: r[5], at: r[6] } : null;
+}
+
+/* ---------- compared ---------- */
+
+/** What the comparisons add up to, by picture (as it is named now): worked out when asked for after they changed, from where each stood before. */
+let duelCache: { o: Open; rev: number; by: Map<string, Standing> } | null = null;
+function standingsNow(): Map<string, Standing> {
+  const o = open;
+  if (!o) return new Map();
+  if (duelCache?.o === o && duelCache.rev === o.duelRev) return duelCache.by;
+  // One gone for good keeps its place in the sums (what beat it still did) under its number.
+  const name = (id: number) => ((k) => (k !== undefined && o.doc.items[k] ? k : `\n${id}`))(o.items.get(id));
+  const by = standings(
+    (o.doc.duels?.pairs ?? []).map(([, , a, b, r]) => [name(a), name(b), r] as const),
+    duelCache?.o === o ? duelCache.by : undefined,
+  );
+  for (const k of [...by.keys()]) if (k.startsWith("\n")) by.delete(k);
+  duelCache = { o, rev: o.duelRev, by };
+  return by;
+}
+
+/** Where a picture stands among those compared, if it has been. */
+export const duelStanding = (key: string): Standing | undefined => standingsNow().get(key);
+
+/** Whether two pictures have been set against each other: asked at every answer while comparing, so kept as the answers come, not worked out from them all. */
+export function haveMet(a: string, b: string): boolean {
+  const o = open;
+  if (!o) return false;
+  o.met ??= new Set((o.doc.duels?.pairs ?? []).flatMap(([, , x, y]) => [`${x} ${y}`, `${y} ${x}`]));
+  const [x, y] = [o.doc.items[a]?.[0], o.doc.items[b]?.[0]];
+  return x !== undefined && y !== undefined && o.met.has(`${x} ${y}`);
+}
+
+export interface ItemDuels extends Standing {
+  /** Of how many compared (of its kind), and the share of them it stands above. */
+  of: number;
+  above: number;
+}
+
+/** What comparing says of a picture or video: undefined while the summary is read, null when it was never compared. `alike` says which others to count it among (its kind). */
+export function useItemDuels(key: string, alike?: (key: string) => boolean): ItemDuels | null | undefined {
+  const s = useStatsDoc();
+  if (!s) return undefined;
+  const by = standingsNow();
+  const mine = by.get(key);
+  if (!mine) return null;
+  let of = 0;
+  let below = 0;
+  for (const [k, other] of by) {
+    if (k === key || (alike && !alike(k))) continue;
+    of++;
+    if (other.score < mine.score) below++;
+  }
+  return { ...mine, of: of + 1, above: of ? below / of : 0 };
 }
 
 /* ---------- seen in a list ---------- */

@@ -26,7 +26,7 @@ import { IS_MAC, IS_MOBILE } from "./lib/platform";
 export type Screen = "welcome" | "home" | "viewer" | "browse" | "dupes" | "albums" | "files" | "tags" | "people" | "artists" | "find" | "activity" | "scrapbook" | "cover";
 
 /** Where the viewer's queue came from. */
-export type QueueSource = { kind: "unsorted" } | { kind: "browse" } | { kind: "dupes" } | { kind: "albums" };
+type QueueSource = { kind: "unsorted" } | { kind: "browse" } | { kind: "dupes" } | { kind: "albums" };
 export type FitMode = "fit" | "fill";
 
 export interface BrowseFilters {
@@ -95,7 +95,7 @@ export function savePref(key: string, v: unknown) {
 }
 
 
-export interface Toast {
+interface Toast {
   id: string;
   text: string;
   tone: "info" | "ok" | "warn" | "error";
@@ -335,7 +335,7 @@ interface Actions {
 
 export type Store = State & Actions;
 
-export interface ImportRequest {
+interface ImportRequest {
   sources?: string[];
   /** After an import ran, as the dialog closes (not when it closes without one); `back`: closed, not left for the pictures. */
   done?: (back: boolean) => void;
@@ -374,7 +374,7 @@ export async function moveIntoBucket(items: MediaItem[], targetId: string): Prom
 }
 
 /** The first folder of a filed set with room for `need` more files (a pair needs two): the folder itself, then its parts. */
-export async function roomIn(root: string, base: string, need = 1): Promise<string> {
+async function roomIn(root: string, base: string, need = 1): Promise<string> {
   for (let k = 1; ; k++) {
     const folder = partOf(base, k);
     const n = await api.listDir(root, folder).then(
@@ -406,12 +406,12 @@ function saveRecent(list: string[]) {
 
 const itemOrder = (a: MediaItem, b: MediaItem) => plainCompare(a.dir, b.dir) || naturalCompare(a.name, b.name);
 
-export function sortItems(items: MediaItem[]): MediaItem[] {
+function sortItems(items: MediaItem[]): MediaItem[] {
   return items.slice().sort(itemOrder);
 }
 
 /** A sorted list with one more item, put in its place: a move or an edit needn't sort the whole library again. */
-export function withSorted(sorted: MediaItem[], item: MediaItem): MediaItem[] {
+function withSorted(sorted: MediaItem[], item: MediaItem): MediaItem[] {
   let lo = 0;
   let hi = sorted.length;
   while (lo < hi) {
@@ -1836,7 +1836,7 @@ export const useStore = create<Store>((set, get) => ({
 let reconciling: Promise<void> = Promise.resolve();
 
 /** How long a file deleted outside the app stays known (its rating waiting for it to come back). */
-export const FORGET_AFTER_MS = 30 * 24 * 60 * 60 * 1000;
+const FORGET_AFTER_MS = 30 * 24 * 60 * 60 * 1000;
 
 /** Everything kept by these files' keys let go: the library's, the history's, the tags', faces', artists'. */
 /** Things gone for good: items by key, and folders (an album's too) with everything under them. */
@@ -1846,7 +1846,7 @@ export interface Gone {
 }
 
 /** Whether a key (an item's, an album's, a folder's) is one of what is gone, or under it. */
-export function goneTest(g: Gone): (key: string) => boolean {
+function goneTest(g: Gone): (key: string) => boolean {
   const keys = new Set(g.keys);
   const folders = g.folders.map((f) => f.replace(/\/+$/, "")).filter(Boolean);
   return (k) => keys.has(k) || folders.some((f) => k === f || k.startsWith(`${f}/`));

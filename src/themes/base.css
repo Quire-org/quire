@@ -9,7 +9,7 @@
   --bg-3: #1e2129;
   --fg: #e8eaf0;
   --fg-dim: #9aa0ad;
-  --fg-faint: #5c6270;
+  --fg-faint: #7b808c;
   --accent: #8ab4ff;
   --accent-fg: #0b0c10;
   /* The accent as the colour of text or an icon on the page's ground (a theme whose accent is too
@@ -27,6 +27,8 @@
   --radius: 4px;
   --clip-btn: none;
   --clip-panel: none;
+  /* A panel whose foot follows something else (the phone's bar, along the curve of the screen): only its top cut. */
+  --clip-top: none;
   --glow: none;
   --glow-strong: none;
   --scanlines: none;
@@ -141,10 +143,26 @@ h3 {
     box-shadow var(--transition);
   white-space: nowrap;
 }
-.btn:hover {
-  background: var(--bg-3);
-  border-color: var(--accent);
-  box-shadow: var(--glow);
+/* Where there is a pointer to hover with. A finger has none: a tapped button would stay "hovered",
+   its glow left behind it, until something else was tapped. */
+@media (hover: hover) {
+  .btn:hover {
+    background: var(--bg-3);
+    border-color: var(--accent);
+    box-shadow: var(--glow);
+  }
+  .btn.primary:hover {
+    box-shadow: var(--glow-strong);
+    filter: brightness(1.08);
+  }
+  .btn.danger:hover {
+    background: var(--danger);
+    color: var(--accent-fg);
+    border-color: var(--danger);
+  }
+  .btn.ghost:hover {
+    border-color: var(--border-strong);
+  }
 }
 .btn:active {
   transform: translateY(1px);
@@ -158,10 +176,6 @@ h3 {
   color: var(--accent-fg);
   border-color: var(--accent);
 }
-.btn.primary:hover {
-  box-shadow: var(--glow-strong);
-  filter: brightness(1.08);
-}
 .btn.accent2 {
   color: var(--accent-2);
   border-color: var(--accent-2);
@@ -170,17 +184,9 @@ h3 {
   color: var(--danger);
   border-color: var(--danger);
 }
-.btn.danger:hover {
-  background: var(--danger);
-  color: var(--accent-fg);
-  border-color: var(--danger);
-}
 .btn.ghost {
   background: transparent;
   border-color: transparent;
-}
-.btn.ghost:hover {
-  border-color: var(--border-strong);
 }
 .btn.sm {
   padding: 4px 10px;

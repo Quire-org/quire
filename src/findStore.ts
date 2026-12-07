@@ -17,7 +17,7 @@ import { finder, useFinders, type FindAccount, type FindArtist, type FindFiles, 
 import { freshIn, nameFor, newestOf, sameView, saveable, type SavedSearch } from "./lib/savedSearches";
 import { allSources, hasWork } from "./lib/sources";
 
-export interface FindView {
+interface FindView {
   section: string;
   query: string;
   option: string;
@@ -925,7 +925,7 @@ export function keepFetchedIcon(url: string, objectUrl: string) {
 }
 
 /** Every platform's and site's icon not kept yet, fetched and kept, where going online is allowed. */
-export async function keepIcons() {
+async function keepIcons() {
   const { icons, basketsFor } = useFind.getState();
   if (!basketsFor) return;
   for (const f of Object.values(useFinders.getState().finders)) {
@@ -1032,3 +1032,10 @@ useStore.subscribe((s, p) => {
   serial++;
   useFind.setState({ account: null, accountFor: null, items: [], artists: [], artist: null, next: null, title: null, total: null, error: null, loading: false, picks: [], checks: {}, sigs: {}, lookAt: null, visit: null });
 });
+
+/** Where a sign-in is kept, said plainly before it is made. */
+export function whereKept(vault: { exists: boolean; unlocked: boolean } | null): { text: string; ok: boolean } {
+  if (vault?.exists && vault.unlocked) return { text: "It is kept with this library, in its vault (encrypted), not on this computer.", ok: true };
+  if (vault?.exists) return { text: "This library's vault is locked: unlock it first, so the sign-in goes into it.", ok: false };
+  return { text: "It is kept with this library on its drive, not on this computer, unencrypted: anyone with the drive could use it until you sign out. Encrypt the library to keep it in its vault.", ok: true };
+}

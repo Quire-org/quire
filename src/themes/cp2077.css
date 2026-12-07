@@ -5,7 +5,7 @@
   --bg-3: #181b24;
   --fg: #f2f0e6;
   --fg-dim: #a6a69a;
-  --fg-faint: #5b5b56;
+  --fg-faint: #7e7d77;
   --accent: #fcee0a;
   --accent-fg: #0a0a06;
   --accent-2: #37ebf3;
@@ -18,6 +18,7 @@
   --radius: 0px;
   --clip-btn: polygon(0 0, calc(100% - 10px) 0, 100% 10px, 100% 100%, 10px 100%, 0 calc(100% - 10px));
   --clip-panel: polygon(0 0, calc(100% - 18px) 0, 100% 18px, 100% 100%, 18px 100%, 0 calc(100% - 18px));
+  --clip-top: polygon(0 0, calc(100% - 18px) 0, 100% 18px, 100% 100%, 0 100%);
   --glow: 0 0 10px rgba(252, 238, 10, 0.35);
   --glow-strong: 0 0 18px rgba(252, 238, 10, 0.6), 0 0 2px rgba(252, 238, 10, 0.9);
   --scanlines:
@@ -133,8 +134,8 @@
   --bg-2: #f5f3ec;
   --bg-3: #dcd8ca;
   --fg: #14140f;
-  --fg-dim: #5a594f;
-  --fg-faint: #9a9889;
+  --fg-dim: #56554b;
+  --fg-faint: #68675c;
   --accent: #f2e300;
   --accent-fg: #0a0a06;
   --accent-2: #0a9aa8;

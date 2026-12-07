@@ -38,7 +38,7 @@ type Pending =
   | { kind: "grant"; p: PluginInfo; perms: string[] };
 
 /** Permissions a plugin's manifest asks for that the user hasn't granted. */
-export function ungranted(p: PluginInfo): string[] {
+function ungranted(p: PluginInfo): string[] {
   return (p.manifest?.permissions ?? []).filter((x) => !p.state.granted.includes(x));
 }
 

@@ -14,6 +14,7 @@ import { albumPages, eachOnce, useStore } from "../store";
 import { albumKeyOf, useTags } from "../tagsStore";
 import { revertAll, useVersions } from "../versionsStore";
 import { useColumns } from "./columns";
+import { BarSearch } from "./ThumbBar";
 import { MobileTop } from "./TopBar";
 
 type Order = "name" | "newest" | "rating";
@@ -121,30 +122,35 @@ export function MobileAlbums() {
     if ((await revertAll(pages, `${a.name}'s pages`)) > 0) void loadAlbums(true);
   };
 
+  const phone = HOME_DEVICE === "phone";
+  const orderChips = (["name", "newest", "rating"] as Order[]).map((o) => (
+    <button key={o} className={`btn sm ${order === o ? "active" : ""}`} onClick={() => setOrder(o)}>
+      {o}
+    </button>
+  ));
+
   return (
     <div className="m-albums">
       <MobileTop current="albums">
         <button className={`m-icon ${searching ? "on" : ""}`} aria-label="Search" onClick={() => (searching && setQ(""), setSearching(!searching))}>
           <MagnifyingGlass />
         </button>
-        <button className="m-icon" aria-label="Layout" onClick={() => setLayoutOpen(true)}>
+        <button className="m-icon" aria-label={phone ? "Order and layout" : "Layout"} onClick={() => setLayoutOpen(true)}>
           <SlidersHorizontal />
         </button>
       </MobileTop>
       {searching && (
-        <div className="m-search">
+        <BarSearch>
           <input className="input" autoFocus type="search" autoCorrect="off" autoCapitalize="off" spellCheck={false} placeholder="Search albums" value={q} onChange={(e) => setQ(e.target.value)} />
+        </BarSearch>
+      )}
+      {!phone && (
+        <div className="m-filters-row chips">
+          {orderChips}
+          <span className="grow" />
+          <span className="mono faint small">{shown.length}</span>
         </div>
       )}
-      <div className="m-filters-row chips">
-        {(["name", "newest", "rating"] as Order[]).map((o) => (
-          <button key={o} className={`btn sm ${order === o ? "active" : ""}`} onClick={() => setOrder(o)}>
-            {o}
-          </button>
-        ))}
-        <span className="grow" />
-        <span className="mono faint small">{shown.length}</span>
-      </div>
       <div className="m-album-grid" ref={grid} onScroll={onScroll} style={{ gridTemplateColumns: `repeat(${across}, minmax(0, 1fr))` }}>
         {firstRow > 0 && <div className="album-grid-spacer" style={{ height: firstRow * stride - GAP }} />}
         {onScreen.map((a) => (
@@ -164,7 +170,13 @@ export function MobileAlbums() {
       </div>
       <ContextMenu at={menu?.at ?? null} items={menu?.items ?? []} onClose={() => setMenu(null)} />
       {layoutOpen && (
-        <Modal title="Layout" onClose={() => setLayoutOpen(false)}>
+        <Modal title={phone ? `Order and layout · ${shown.length}` : "Layout"} onClose={() => setLayoutOpen(false)}>
+          {phone && (
+            <>
+              <div className="label">Order</div>
+              <div className="chips">{orderChips}</div>
+            </>
+          )}
           <div className="label">Across</div>
           <div className="chips">
             {COLS_CHOICES.map((n) => (

@@ -365,6 +365,7 @@ async function invoke(cmd: string, args: Record<string, unknown> = {}): Promise<
     case "ios_close_folder":
     case "ios_keep_awake":
     case "ios_hold_other_audio":
+    case "ios_haptic":
       return null;
     case "library_claim":
     case "library_release":

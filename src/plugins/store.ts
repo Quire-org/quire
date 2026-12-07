@@ -6,7 +6,7 @@ import { RADIUS } from "./brush";
 import { dropFinder, libraryRoot } from "./find";
 
 /** Where the open library keeps the sites the reader allowed a plugin: a key of the app's own in the plugin's library store. */
-export const SITES_KEY = "__sites";
+const SITES_KEY = "__sites";
 
 interface DirectionEntry {
   pluginId: string;

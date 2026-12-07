@@ -5,11 +5,27 @@ import process from "node:process";
 const host = process.env.TAURI_DEV_HOST;
 
 // https://vite.dev/config/
+/**
+ * The fonts come in two formats, the newer listed first and always the one taken (every webview the
+ * app runs in reads it). The older is left out of the app: half the font files it would carry.
+ */
+const woff2Only = {
+  name: "woff2-only",
+  enforce: "pre" as const,
+  transform(code: string, id: string) {
+    if (!/@fontsource\/.*\.css$/.test(id.split("?")[0])) return null;
+    return { code: code.replace(/,\s*url\([^)]*\.woff\)\s*format\(['"]woff['"]\)/g, ""), map: null };
+  },
+};
+
 export default defineConfig(() => ({
-  plugins: [react()],
+  plugins: [woff2Only, react()],
 
   // Two pages: the computer's, and the phone's and tablet's.
   build: {
+    // Small pictures stay files of their own (not written into the code as text): the app reads
+    // its code whole at every start, and its files only when one is shown.
+    assetsInlineLimit: 0,
     rollupOptions: {
       input: { main: "index.html", mobile: "mobile.html" },
     },

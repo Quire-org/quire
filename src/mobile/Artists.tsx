@@ -1,12 +1,15 @@
 import { useEffect, useMemo, useState, type MouseEvent } from "react";
-import { ArrowLeft, MagnifyingGlass, PencilSimple, Plus, Trash } from "@phosphor-icons/react";
+import { ArrowLeft, MagnifyingGlass, PencilSimple, Plus, SlidersHorizontal, Trash } from "@phosphor-icons/react";
 import { albumArtistKey, countsOf, worksOf, useArtists, type LocalArtist } from "../artistsStore";
 import { ArtistIcon } from "../components/ArtistIcon";
 import { ask, askText } from "../components/Confirm";
+import { Modal } from "../components/Modal";
+import { HOME_DEVICE } from "../lib/platform";
 import { AlbumCard } from "../screens/Albums";
 import { ArtistCard } from "../screens/Artists";
 import { eachOnce, useStore } from "../store";
 import { TileGrid } from "./TileGrid";
+import { BarSearch } from "./ThumbBar";
 import { MobileTop } from "./TopBar";
 
 type Order = "pictures" | "name" | "newest";
@@ -34,6 +37,7 @@ function Roster() {
   const [q, setQ] = useState("");
   const [searching, setSearching] = useState(false);
   const [order, setOrder] = useState<Order>("pictures");
+  const [ordering, setOrdering] = useState(false);
   const counts = useMemo(() => countsOf(doc), [doc]);
   const albumCounts = useMemo(() => countsOf(doc, true), [doc]);
   const works = useMemo(() => worksOf(doc), [doc]);
@@ -47,30 +51,44 @@ function Roster() {
     const id = name ? create(name) : null;
     if (id) setOpen(id);
   };
+  const phone = HOME_DEVICE === "phone";
+  const orderChips = (["pictures", "name", "newest"] as Order[]).map((o) => (
+    <button key={o} className={`btn sm ${order === o ? "active" : ""}`} onClick={() => setOrder(o)}>
+      {o === "pictures" ? "most works" : o}
+    </button>
+  ));
   return (
     <>
       <MobileTop current="artists">
         <button className={`m-icon ${searching ? "on" : ""}`} aria-label="Search" onClick={() => (searching && setQ(""), setSearching(!searching))}>
           <MagnifyingGlass />
         </button>
+        {phone && (
+          <button className="m-icon" aria-label="Order" onClick={() => setOrdering(true)}>
+            <SlidersHorizontal />
+          </button>
+        )}
         <button className="m-icon" aria-label="New artist" onClick={() => void add()}>
           <Plus />
         </button>
       </MobileTop>
       {searching && (
-        <div className="m-search">
+        <BarSearch>
           <input className="input" autoFocus type="search" autoCorrect="off" autoCapitalize="off" spellCheck={false} placeholder="Search name or account" value={q} onChange={(e) => setQ(e.target.value)} />
+        </BarSearch>
+      )}
+      {!phone && (
+        <div className="m-filters-row chips">
+          {orderChips}
+          <span className="grow" />
+          <span className="mono faint small">{list.length}</span>
         </div>
       )}
-      <div className="m-filters-row chips">
-        {(["pictures", "name", "newest"] as Order[]).map((o) => (
-          <button key={o} className={`btn sm ${order === o ? "active" : ""}`} onClick={() => setOrder(o)}>
-            {o === "pictures" ? "most works" : o}
-          </button>
-        ))}
-        <span className="grow" />
-        <span className="mono faint small">{list.length}</span>
-      </div>
+      {ordering && (
+        <Modal title={`Order · ${list.length}`} onClose={() => setOrdering(false)}>
+          <div className="chips">{orderChips}</div>
+        </Modal>
+      )}
       <div className="m-collection-body">
         {!doc && <p className="m-empty dim">Loading the artists…</p>}
         {doc && !list.length && <p className="m-empty dim">{q ? "No artist is called that." : "No artists yet: add one with the plus above."}</p>}

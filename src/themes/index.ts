@@ -4,7 +4,7 @@
  * decorations (overlays, clip paths). Add a theme by importing its CSS in
  * main.tsx and listing it here.
  */
-export type IconWeight = "thin" | "light" | "regular" | "bold" | "fill" | "duotone";
+type IconWeight = "thin" | "light" | "regular" | "bold" | "fill" | "duotone";
 
 export interface Theme {
   id: string;
@@ -93,7 +93,7 @@ export function loadModeId(): Mode {
 }
 
 /** The system's light or dark, as the webview reports it (dark where it can't say). */
-export function systemMode(): ResolvedMode {
+function systemMode(): ResolvedMode {
   try {
     return typeof matchMedia === "function" && matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark";
   } catch {
@@ -146,6 +146,3 @@ export function loadThemeId(): string {
   return themes[0].id;
 }
 
-export function applyTheme(id: string) {
-  applyLook(id, loadModeId());
-}

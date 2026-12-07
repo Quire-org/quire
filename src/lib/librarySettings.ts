@@ -13,7 +13,7 @@ import { useUpdates } from "./updates";
 import type { LibrarySettings } from "./types";
 
 /** This computer's settings now: what a library without its own is given. */
-export function settingsHere(): LibrarySettings {
+function settingsHere(): LibrarySettings {
   const s = useStore.getState();
   const { menus, sorting, volume } = useSounds.getState();
   const online = useOnline.getState();

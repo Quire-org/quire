@@ -20,7 +20,7 @@ interface SeriesStore {
   looked: number;
 }
 
-export const useSeries = create<SeriesStore>(() => ({ looked: 0 }));
+const useSeries = create<SeriesStore>(() => ({ looked: 0 }));
 
 const isPicture = (i: MediaItem) => (i.kind === "image" || i.kind === "raw") && !i.albumKey;
 

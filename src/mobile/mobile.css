@@ -40,6 +40,22 @@ textarea {
   flex: 1;
 }
 
+/* No glow on a phone or tablet: it answers a pointer, and there is none. A press shows as the
+   button's face going a step darker, at once and only while the finger is down; what is on shows
+   by its colour and its edge. */
+:root {
+  --glow: none !important;
+  --glow-strong: none !important;
+}
+
+.btn:active:not(.primary, .danger) {
+  background: var(--bg-3);
+}
+
+.btn.primary:active {
+  filter: brightness(0.92);
+}
+
 /* Sizes a finger can hit. */
 .btn {
   min-height: 44px;
@@ -58,6 +74,39 @@ textarea {
   min-height: 32px;
 }
 
+/* What was sized for a pointer, sized for a finger: fields, a list's rows, a switch and its word,
+   a block's name, a slider. */
+.input,
+.pick-row {
+  min-height: 44px;
+}
+
+label.check {
+  display: inline-flex;
+  gap: 10px;
+  align-items: center;
+  min-height: 44px;
+}
+
+label.check input[type="checkbox"],
+label.check input[type="radio"] {
+  flex: none;
+  width: 24px;
+  height: 24px;
+}
+
+input[type="range"] {
+  min-height: 32px;
+}
+
+.chips > .btn.sm {
+  min-width: 44px;
+}
+
+.home-block-title {
+  min-height: 36px;
+}
+
 .chip-x {
   min-width: 28px;
   min-height: 28px;
@@ -65,11 +114,11 @@ textarea {
 
 /* ---------- the shell ---------- */
 
+/* Nothing painted behind the screens: the theme's own backdrop (its rain, its stars, its dusk) shows through, as on a computer. */
 .m-app {
   display: flex;
-  flex-direction: column-reverse;
+  flex-direction: column;
   height: 100%;
-  background: var(--bg);
 }
 
 .m-app.tablet {
@@ -90,62 +139,393 @@ textarea {
   min-height: 0;
 }
 
-.m-tabs {
+/* ---------- a tablet's sidebar: the Mac's groups, folding to icons ---------- */
+
+.m-side {
   display: flex;
   flex: none;
-  padding-bottom: env(safe-area-inset-bottom);
-  background: var(--bg-2);
-  border-top: 1px solid var(--border);
-}
-
-.m-app.tablet .m-tabs {
   flex-direction: column;
-  width: calc(84px + env(safe-area-inset-left));
+  width: calc(232px + env(safe-area-inset-left));
   padding: env(safe-area-inset-top) 0 env(safe-area-inset-bottom) env(safe-area-inset-left);
-  overflow-y: auto;
-  border-top: 0;
+  background: var(--bg-2);
   border-right: 1px solid var(--border);
 }
 
-.m-tab {
+.m-side.folded {
+  width: calc(68px + env(safe-area-inset-left));
+}
+
+.m-side-head {
+  display: flex;
+  flex: none;
+  align-items: center;
+  justify-content: space-between;
+  min-height: 52px;
+  padding: 0 4px 0 16px;
+}
+
+.m-side.folded .m-side-head {
+  justify-content: center;
+  padding: 0;
+}
+
+.m-side-mark {
+  width: 26px;
+  height: 26px;
+  color: var(--accent);
+}
+
+.m-side-list {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+}
+
+.m-side-name {
+  padding: 16px 16px 6px;
+  color: var(--fg-dim);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+}
+
+.m-side.folded .m-side-name {
+  height: 1px;
+  margin: 10px 16px;
+  padding: 0;
+  background: var(--border);
+}
+
+.m-side-item {
+  display: flex;
+  gap: 12px;
+  align-items: center;
+  width: 100%;
+  min-height: 46px;
+  padding: 0 16px;
+  color: var(--fg);
+  font: inherit;
+  font-size: 15px;
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  text-align: left;
+  text-transform: uppercase;
+  background: none;
+  border: 0;
+}
+
+.m-side.folded .m-side-item {
+  justify-content: center;
+  padding: 0;
+}
+
+.m-side-item.on {
+  color: var(--accent-2);
+  background: var(--bg-3);
+}
+
+.m-side-item img,
+.m-place-tile img,
+.m-place img {
+  width: 20px;
+  height: 20px;
+}
+
+.m-side-foot {
+  display: flex;
+  flex: none;
+  flex-direction: column;
+  padding: 6px 0 10px;
+  border-top: 1px solid var(--border);
+}
+
+.m-side-foot .activity-btn {
+  align-self: center;
+  margin: 4px 0;
+}
+
+/* ---------- a phone's one bar, at the foot where the thumb is ---------- */
+
+.m-app.phone {
+  --m-bar-room: calc(56px + env(safe-area-inset-bottom));
+  /* The screen's own corner, less the bar's gap to it: a phone with a home line has round corners of
+     about 47 to 55 points, one without (inset 0) square ones. */
+  --m-curve: min(46px, calc(env(safe-area-inset-bottom) * 1.4));
+}
+
+/* Down in the screen's curve: the home line runs inside the bar, under its buttons, and its foot
+   follows the corners of the glass whatever the theme; its top keeps the theme's corners. */
+.m-bar {
+  position: fixed;
+  right: calc(6px + env(safe-area-inset-right));
+  bottom: 6px;
+  left: calc(6px + env(safe-area-inset-left));
+  z-index: 20;
+  max-width: 520px;
+  margin: 0 auto;
+  padding-bottom: max(0px, calc(env(safe-area-inset-bottom) - 16px));
+  background: var(--hud-bg);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius) var(--radius) max(var(--radius), var(--m-curve)) max(var(--radius), var(--m-curve));
+  clip-path: var(--clip-top);
+  -webkit-backdrop-filter: blur(14px);
+  backdrop-filter: blur(14px);
+  transition:
+    transform 220ms cubic-bezier(0.2, 0.8, 0.2, 1),
+    opacity 220ms ease-out;
+}
+
+/* Over the keyboard, or across a phone held sideways, nothing curves under it. */
+.m-bar.lifted {
+  padding-bottom: 0;
+  border-radius: var(--radius);
+}
+
+@media (orientation: landscape) {
+  .m-bar {
+    bottom: max(6px, calc(env(safe-area-inset-bottom) - 10px));
+    padding-bottom: 0;
+    border-radius: var(--radius);
+  }
+}
+
+.m-bar.away {
+  transform: translateY(calc(100% + 16px + env(safe-area-inset-bottom)));
+  opacity: 0;
+  pointer-events: none;
+}
+
+.m-bar-row {
+  display: flex;
+  gap: 2px;
+  align-items: center;
+  min-height: 58px;
+  padding: 0 6px 0 4px;
+}
+
+.m-bar-search:not(:empty) {
+  padding: 8px 8px 0;
+}
+
+.m-bar-search .input {
+  width: 100%;
+}
+
+.m-place {
   display: flex;
   flex: 1;
-  flex-direction: column;
-  gap: 3px;
+  gap: 8px;
   align-items: center;
-  justify-content: center;
   min-width: 0;
-  min-height: 52px;
-  padding: 4px 2px;
-  color: var(--fg-dim);
+  height: 48px;
+  padding: 0 10px;
+  color: var(--accent-2);
   font: inherit;
-  font-size: 11px;
-  font-weight: 600;
+  font-family: var(--font-display);
+  font-size: 17px;
+  font-weight: 700;
   letter-spacing: 0.08em;
   text-transform: uppercase;
   background: none;
   border: 0;
 }
 
-.m-app.tablet .m-tab {
+.m-place-caret {
   flex: none;
-  min-height: 68px;
+  width: 14px;
+  height: 14px;
 }
 
-.m-tab.on {
+.m-bar-acts {
+  display: flex;
+  flex: none;
+  gap: 2px;
+  align-items: center;
+}
+
+/* Sort's buttons have the bar: each an icon over its name, as a tab would be. */
+.m-bar.wide .m-place {
+  flex: none;
+  padding: 0 8px;
+}
+
+.m-bar.wide .m-bar-acts {
+  flex: 1;
+  min-width: 0;
+}
+
+.m-bar .m-acts {
+  flex: 1;
+  gap: 0;
+}
+
+.m-bar .m-acts .btn,
+.m-bar .m-acts .m-show .btn {
+  flex-direction: column;
+  gap: 3px;
+  width: 100%;
+  height: 52px;
+  padding: 4px 2px;
+  font-size: 11px;
+  background: none;
+  border: 0;
+  box-shadow: none;
+  clip-path: none;
+}
+
+.m-bar .m-acts .m-show {
+  flex: 1;
+}
+
+.m-bar .m-acts .btn.active {
   color: var(--accent-2);
-  box-shadow: inset 0 2px 0 var(--accent-2);
 }
 
-.m-app.tablet .m-tab.on {
-  box-shadow: inset 2px 0 0 var(--accent-2);
+.m-bar .m-acts .btn.danger {
+  color: var(--danger);
 }
 
-.m-tab-label {
+/* Where Sort's buttons were under the picture: the room the bar takes over it. */
+.m-bar-room {
+  flex: none;
+  order: 3;
+  height: var(--m-bar-room);
+}
+
+/* Sent away by a scroll: a handle at the foot brings the bar back. */
+.m-bar-peek {
+  position: fixed;
+  bottom: 0;
+  left: 50%;
+  z-index: 19;
+  width: 96px;
+  height: calc(22px + env(safe-area-inset-bottom));
+  margin-left: -48px;
+  padding: 8px 0 0;
+  background: none;
+  border: 0;
+}
+
+.m-bar-peek::before {
+  display: block;
+  width: 44px;
+  height: 6px;
+  margin: 0 auto;
+  background: var(--fg-dim);
+  border: 1px solid var(--bg);
+  border-radius: 3px;
+  content: "";
+}
+
+/* While pictures are picked, their own bar is the one at the foot. */
+.m-app.phone:has(.m-selection) .m-bar,
+.m-app.phone:has(.m-selection) .m-bar-peek {
+  display: none;
+}
+
+.m-app.phone .m-selection {
+  padding-bottom: calc(2px + env(safe-area-inset-bottom));
+}
+
+/* A work looked at closer in Find has its own way out and its own bars: the bar makes way, as for a picture. */
+.m-app.phone:has(.find-preview) .m-bar,
+.m-app.phone:has(.find-preview) .m-bar-peek {
+  display: none;
+}
+
+.m-app.phone .find-main.previewing {
+  padding-bottom: env(safe-area-inset-bottom);
+}
+
+/* Find's picks sit over the bar, which stays while there are some. */
+.m-app.phone .find-main:not(.previewing) .find-pickbar {
+  margin-bottom: var(--m-bar-room);
+}
+
+.m-app.phone:has(.find-pickbar) .m-bar.away {
+  transform: none;
+  opacity: 1;
+  pointer-events: auto;
+}
+
+.m-app.phone:has(.find-pickbar) .m-bar-peek {
+  display: none;
+}
+
+.m-app.phone .find-grid {
+  padding-bottom: calc(var(--m-bar-room) + 8px);
+}
+
+.m-app.phone:has(.find-pickbar) .find-grid {
+  padding-bottom: 16px;
+}
+
+/* Lists scroll clear of the bar. */
+.m-app.phone .m-scroller::after {
+  display: block;
+  height: var(--m-bar-room);
+  content: "";
+}
+
+.m-app.phone .m-album-grid,
+.m-app.phone .m-collection-body,
+.m-app.phone .home-scroll {
+  padding-bottom: var(--m-bar-room);
+}
+
+/* Every screen, for a thumb: the Mac's groups as big targets. */
+.m-places .label {
+  margin: 12px 0 6px;
+}
+
+.m-places-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.m-places > .m-places-grid {
+  margin-top: 16px;
+}
+
+.m-place-tile {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  align-items: center;
+  justify-content: center;
+  min-width: 0;
+  height: 74px;
+  padding: 0 6px;
+  color: var(--fg);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  background: var(--bg-3);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+}
+
+.m-place-tile span {
   max-width: 100%;
-  overflow: hidden;
-  white-space: nowrap;
-  text-overflow: ellipsis;
+}
+
+.m-place-tile.on {
+  color: var(--accent-2);
+  border-color: var(--accent-2);
+}
+
+.m-place-tile.quiet {
+  color: var(--fg-dim);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .m-bar {
+    transition: none;
+  }
 }
 
 /* ---------- a screen's head ---------- */
@@ -155,6 +535,11 @@ textarea {
   padding-top: env(safe-area-inset-top);
   background: var(--bg-2);
   border-bottom: 1px solid var(--border);
+}
+
+.m-top.thin {
+  background: none;
+  border-bottom: 0;
 }
 
 .m-top-row {
@@ -345,6 +730,9 @@ textarea {
   flex: 1;
   order: 1;
   min-height: 0;
+  /* See the viewer's evening out of its two bars. */
+  margin-top: var(--even-top, 0);
+  margin-bottom: var(--even-foot, 0);
   touch-action: none;
 }
 
@@ -437,22 +825,13 @@ textarea {
   flex-direction: column;
   order: 3;
   gap: 6px;
-  padding: 8px calc(10px + env(safe-area-inset-right)) 6px calc(10px + env(safe-area-inset-left));
+  padding: 8px calc(10px + env(safe-area-inset-right)) calc(6px + env(safe-area-inset-bottom)) calc(10px + env(safe-area-inset-left));
   border-top: 1px solid var(--border);
 }
 
-.m-viewer.hud-hidden .m-hud {
+.m-viewer.hud-hidden .m-hud,
+.m-viewer.hud-hidden .m-bar-room {
   display: none;
-}
-
-/* With a tab bar under it (Sort), that bar has the home indicator; opened from a list, these bars do. */
-.m-app:has(.m-tabs) .m-hud-bottom {
-  padding-bottom: 6px;
-}
-
-.m-app:not(:has(.m-tabs)) .m-hud-bottom,
-.m-app .m-viewer.over .m-hud-bottom {
-  padding-bottom: calc(6px + env(safe-area-inset-bottom));
 }
 
 .m-acts {
@@ -507,31 +886,6 @@ textarea {
   justify-content: flex-start;
   width: 100%;
   min-width: 0;
-}
-
-/* Landscape on a phone: the picture has the height. */
-@media (orientation: landscape) and (max-height: 500px) {
-  .m-app:not(.tablet) {
-    flex-direction: row;
-  }
-
-  .m-app:not(.tablet) .m-tabs {
-    flex-direction: column;
-    width: calc(64px + env(safe-area-inset-left));
-    padding: 0 0 0 env(safe-area-inset-left);
-    border-top: 0;
-    border-right: 1px solid var(--border);
-  }
-
-  .m-app:not(.tablet) .m-tab {
-    min-height: 0;
-  }
-
-  .m-app:not(.tablet) .m-top-row,
-  .m-app:not(.tablet) .m-search,
-  .m-app:not(.tablet) .m-filters-row {
-    padding-left: 6px;
-  }
 }
 
 /* The video's own bar: a finger on the line, not a pointer on a hairline. */
@@ -669,18 +1023,6 @@ textarea {
 }
 
 /* ---------- the collections (Tags, Artists, Scrapbook) ---------- */
-
-.m-collections {
-  display: flex;
-  flex: none;
-  gap: 6px;
-  padding: 0 calc(12px + env(safe-area-inset-right)) 8px calc(12px + env(safe-area-inset-left));
-  overflow-x: auto;
-}
-
-.m-collections .btn {
-  flex: none;
-}
 
 .m-collection {
   display: flex;
@@ -959,6 +1301,31 @@ textarea {
 
 /* ---------- Find ---------- */
 
+/* A sheet's head: a grip to say it came up from the foot, and its way out. */
+.m-sheet-head {
+  position: sticky;
+  top: -6px;
+  z-index: 1;
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  min-height: 44px;
+  margin: 0 -10px;
+  background: var(--bg-2);
+}
+
+.m-sheet-head::before {
+  position: absolute;
+  top: 8px;
+  left: 50%;
+  width: 40px;
+  height: 4px;
+  margin-left: -20px;
+  background: var(--fg-faint);
+  border-radius: 2px;
+  content: "";
+}
+
 .m-scrim {
   position: fixed;
   inset: 0;
@@ -1088,17 +1455,40 @@ textarea {
     height: 100%;
   }
 
+  /* Find's sections: a sheet up from the bar that opens it, its choices two across and thumb-sized. */
   .find-side {
     position: fixed;
-    top: 0;
+    top: auto;
+    right: 0;
     bottom: 0;
     left: 0;
     z-index: 30;
-    width: min(86vw, 320px);
+    width: auto;
     max-width: none;
-    padding-top: calc(10px + env(safe-area-inset-top));
-    padding-bottom: env(safe-area-inset-bottom);
+    max-height: 84dvh;
+    padding: 6px 16px calc(16px + env(safe-area-inset-bottom));
+    border-width: 1px 0 0;
+    border-color: var(--border-strong);
+    border-radius: var(--radius) var(--radius) 0 0;
+    clip-path: var(--clip-top);
     overflow-y: auto;
+    overscroll-behavior: contain;
+  }
+
+  .find-side .side-list {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 8px;
+  }
+
+  .find-side .btn.sm {
+    min-height: 46px;
+    font-size: 14px;
+  }
+
+  .find-side input[type="range"] {
+    width: 100%;
+    min-height: 32px;
   }
 
   .find-layout.side-hidden .find-side {
@@ -1322,9 +1712,70 @@ textarea {
   .settings-page h1 {
     display: flex;
     align-items: center;
+    width: auto;
     min-height: 48px;
     margin: 0 44px 8px;
+    overflow: hidden;
     font-size: 18px;
+    white-space: nowrap;
+    text-overflow: ellipsis;
+  }
+
+  /* The list of pages: rows the width of the screen, each a thumb tall, with the arrow of a row that leads on. */
+  .settings-list {
+    gap: 18px;
+  }
+
+  .settings-group {
+    gap: 0;
+  }
+
+  .settings-group .btn {
+    gap: 14px;
+    min-height: 52px;
+    padding: 0 8px;
+    font-size: 16px;
+    border-width: 0 0 1px;
+    border-color: var(--border);
+    border-radius: 0;
+    box-shadow: none;
+    clip-path: none;
+  }
+
+  .settings-group .btn::after {
+    width: 8px;
+    height: 8px;
+    margin-left: auto;
+    border: solid var(--fg-faint);
+    border-width: 2px 2px 0 0;
+    transform: rotate(45deg);
+    content: "";
+  }
+
+  .settings-group .btn .update-dot {
+    margin-left: auto;
+  }
+
+  .settings-group .btn .update-dot + *,
+  .settings-group .btn:has(.update-dot)::after {
+    margin-left: 10px;
+  }
+
+  /* A reader's own bar: its four things in the one row. */
+  .find-reader-bar {
+    gap: 2px;
+    padding: 4px 6px;
+  }
+
+  .find-reader-bar .btn.sm {
+    padding-inline: 8px;
+    font-size: 12px;
+    letter-spacing: 0.04em;
+  }
+
+  .find-reader-bar > .mono,
+  .find-reader-bar > span {
+    white-space: nowrap;
   }
 
   .settings-close {
@@ -1476,6 +1927,21 @@ textarea {
   --turn: -14deg;
 }
 
+.swipe-card.off.skip {
+  animation-name: swipe-up;
+}
+
+@keyframes swipe-up {
+  from {
+    transform: translateY(var(--from, 0));
+  }
+
+  to {
+    transform: translateY(-110vh);
+    opacity: 0;
+  }
+}
+
 @keyframes swipe-off {
   from {
     transform: translateX(var(--from, 0));
@@ -1498,7 +1964,8 @@ textarea {
   height: auto;
 }
 
-.swipe-pic img {
+.swipe-pic img,
+.swipe-pic video {
   display: block;
   width: 100%;
   height: 100%;
@@ -1508,7 +1975,6 @@ textarea {
 
 .swipe-caption {
   display: flex;
-  flex: 1;
   flex-direction: column;
   gap: 1px;
   align-items: center;
@@ -1542,6 +2008,105 @@ textarea {
   right: 18px;
   color: var(--danger);
   transform: rotate(10deg);
+}
+
+/* Comparing: which order the pictures come in, in the head; the one before, small in a corner, whole while held. */
+.swipe-order {
+  flex: none;
+  min-height: 36px;
+  padding-inline: 8px;
+  font-size: 12px;
+}
+
+.swipe-last {
+  position: absolute;
+  top: calc(env(safe-area-inset-top) + 58px);
+  left: calc(env(safe-area-inset-left) + 10px);
+  z-index: 1;
+  display: flex;
+  flex-direction: column;
+  width: 76px;
+  padding: 0;
+  overflow: hidden;
+  color: var(--fg-dim);
+  font: inherit;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+  background: var(--bg-2);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius);
+  touch-action: none;
+  -webkit-user-select: none;
+  user-select: none;
+}
+
+.swipe-last img {
+  display: block;
+  width: 100%;
+  aspect-ratio: 1;
+  object-fit: cover;
+  pointer-events: none;
+}
+
+.swipe-last span {
+  padding: 3px 0;
+}
+
+.swipe-deck.bare .swipe-last {
+  display: none;
+}
+
+.swipe-last-whole {
+  position: absolute;
+  inset: 0;
+  z-index: 3;
+  display: grid;
+  place-items: center;
+  padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left);
+  background: var(--bg);
+  pointer-events: none;
+}
+
+.swipe-last-whole img {
+  max-width: 100%;
+  max-height: 100%;
+  object-fit: contain;
+}
+
+.swipe-stamp.skip {
+  top: auto;
+  bottom: calc(env(safe-area-inset-bottom) + 120px);
+  left: 50%;
+  color: var(--fg-dim);
+  transform: translateX(-50%);
+}
+
+.swipe-middle {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 4px;
+  align-items: center;
+  min-width: 0;
+}
+
+.swipe-skip {
+  display: inline-flex;
+  gap: 6px;
+  align-items: center;
+  min-height: 40px;
+  padding: 0 14px;
+  color: var(--fg-dim);
+  font: inherit;
+  font-size: 13px;
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  background: var(--bg-2);
+  border: 1px solid var(--border-strong);
+  border-radius: 999px;
 }
 
 .swipe-done {

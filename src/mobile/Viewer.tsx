@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { useShallow } from "zustand/react/shallow";
 import { ArrowCounterClockwise, ArrowLeft, CaretDoubleLeft, CaretDoubleRight, ClockCounterClockwise, FolderOpen, Info, PaintBrush, Pause, Play, Shuffle, Sparkle, Star, Tag as TagIcon, Trash } from "@phosphor-icons/react";
 import { ArtistPicker } from "../components/ArtistPicker";
@@ -17,7 +17,9 @@ import { artistKeyOf, useArtists } from "../artistsStore";
 import { mediaUrl } from "../lib/api";
 import { bucketOf } from "../lib/filing";
 import { basename } from "../lib/format";
+import { haptic } from "../lib/haptics";
 import { isTypingTarget } from "../lib/hotkeys";
+import { HOME_DEVICE } from "../lib/platform";
 import type { Target } from "../lib/types";
 import { directionFor, usePlugins } from "../plugins/store";
 import { canShowSimilar, showSimilar } from "../similarStore";
@@ -25,7 +27,8 @@ import { usePeople, useFaceMode } from "../peopleStore";
 import { originalOf, selectCurrent, selectRating, SLIDESHOW_SECONDS, useStore } from "../store";
 import { albumKeyOf, useTags } from "../tagsStore";
 import { useVersionInfo, useVersions } from "../versionsStore";
-import { SWIPE, TURN_ZONE } from "./gestures";
+import { swipeOf, TURN_ZONE } from "./gestures";
+import { BarActions } from "./ThumbBar";
 import { useSlideshow } from "./useSlideshow";
 
 /** How long two taps are apart at most to be one double tap. */
@@ -93,6 +96,7 @@ export function MobileViewer({ over }: { over?: boolean }) {
     else s.setRating(current, r);
   };
   const inSort = s.source.kind === "unsorted";
+  const phone = HOME_DEVICE === "phone";
   const shownRating = albumKey ? albumRating : rating;
   const forward = rtl ? s.prev : s.next;
   const back = rtl ? s.next : s.prev;
@@ -139,6 +143,7 @@ export function MobileViewer({ over }: { over?: boolean }) {
     if (!v || !v.duration) return;
     v.currentTime = Math.max(0, Math.min(v.duration, v.currentTime + side * SKIP_S));
     setSkip((was) => ({ side, secs: was?.side === side ? was.secs + SKIP_S : SKIP_S }));
+    haptic("tick");
   };
   const setPull = (dy: number) => {
     const el = root.current;
@@ -153,6 +158,7 @@ export function MobileViewer({ over }: { over?: boolean }) {
     el.classList.remove("pulling");
     el.classList.add("settling");
     setPull(leaving ? el.clientHeight : 0);
+    if (leaving) haptic("light");
     setTimeout(() => (leaving ? useStore.getState().closeViewer() : el.classList.remove("settling")), SETTLE_MS);
   };
   const onTouchStart = (e: React.TouchEvent) => {
@@ -184,7 +190,10 @@ export function MobileViewer({ over }: { over?: boolean }) {
       const height = root.current?.clientHeight ?? 1;
       return settle(dy > height * PULL_AWAY || dy / Math.max(1, Date.now() - f.at) > FLICK);
     }
-    if (Math.abs(dx) >= SWIPE && Math.abs(dx) > Math.abs(dy) * 2) (dx < 0 ? forward : back)();
+    const way = swipeOf(dx, dy, Date.now() - f.at);
+    if (!way) return;
+    haptic("tick");
+    (way < 0 ? forward : back)();
   };
   const onTouchCancel = () => {
     if (finger.current?.axis === "down") settle(false);
@@ -197,6 +206,7 @@ export function MobileViewer({ over }: { over?: boolean }) {
     const at = (e.clientX - r.left) / r.width;
     if (at > TURN_ZONE && at < 1 - TURN_ZONE) return;
     e.stopPropagation();
+    haptic("tick");
     (at < 0.5 ? back : forward)();
   };
   const onTap = (e: React.MouseEvent) => {
@@ -219,7 +229,150 @@ export function MobileViewer({ over }: { over?: boolean }) {
     }, DOUBLE_TAP_MS);
   };
 
+  // The bar over the picture and the one under it differ in height. What the taller has more is left
+  // empty on the other side, so the picture's middle is the screen's with the bars and without them,
+  // and it stays where it is as a tap hides them.
+  const footInBar = phone && inSort;
+  useLayoutEffect(() => {
+    const el = root.current;
+    if (!el) return;
+    const bars = [el.querySelector<HTMLElement>(".m-hud-top"), el.querySelector<HTMLElement>(".m-hud-bottom, .m-bar-room")];
+    const even = () => {
+      const [top, foot] = bars.map((b) => b?.offsetHeight ?? 0);
+      el.style.setProperty("--even-top", `${Math.max(0, foot - top)}px`);
+      el.style.setProperty("--even-foot", `${Math.max(0, top - foot)}px`);
+    };
+    const ro = new ResizeObserver(even);
+    for (const b of bars) if (b) ro.observe(b);
+    even();
+    return () => ro.disconnect();
+  }, [footInBar]);
+
   const upcoming = s.queue.slice(s.index + 1, s.index + 3).filter((i) => i.kind === "image");
+
+  // Slideshow, Undo, Rate, File and Trash: under the picture, or in Sort on a phone in the bar at the foot.
+  const acts = (
+    <div className="m-acts">
+      <div className="m-show">
+        <Popover
+          className="m-drop"
+          open={menu === "show"}
+          onClose={closeMenu}
+          width={256}
+          trigger={
+            <button
+              className={`btn ${s.slideshow.playing || menu === "show" ? "active" : "ghost"}`}
+              disabled={!current}
+              aria-label={s.slideshow.playing ? "Pause slideshow" : "Start slideshow"}
+              aria-expanded={menu === "show"}
+              onClick={s.toggleSlideshow}
+              onContextMenu={(e) => {
+                e.preventDefault();
+                setMenu("show");
+              }}
+            >
+              {s.slideshow.playing ? <Pause /> : <Play />}
+            </button>
+          }
+        >
+          <div className="m-list">
+            <div className="pop-title">Seconds per picture</div>
+            <div className="m-rate-all">
+              {SLIDESHOW_SECONDS.map((n) => (
+                <button key={n} className={`btn ${s.slideshow.interval === n ? "active" : ""}`} onClick={() => s.setSlideshowInterval(n)}>
+                  {n}
+                </button>
+              ))}
+            </div>
+            <label className="check side-row">
+              <input type="checkbox" checked={s.slideshow.hideUi} onChange={(e) => s.setSlideshowHideUi(e.target.checked)} /> Hide the bars while playing
+            </label>
+            <button className={`btn ${s.shuffle ? "active" : "ghost"}`} onClick={s.toggleShuffle}>
+              <Shuffle /> Shuffle
+            </button>
+          </div>
+        </Popover>
+      </div>
+      <button className="btn ghost" onClick={() => void s.undo()} disabled={!s.undoStack.length || s.busy}>
+        <ArrowCounterClockwise /> Undo
+      </button>
+      <Popover
+        className="m-drop"
+        open={menu === "rate"}
+        onClose={closeMenu}
+        width={256}
+        trigger={
+          <button className={`btn ${menu === "rate" ? "active" : "ghost"}`} disabled={!current} aria-expanded={menu === "rate"} onClick={() => setMenu(menu === "rate" ? null : "rate")}>
+            <Star weight={shownRating != null ? "fill" : "regular"} /> {shownRating ?? "Rate"}
+          </button>
+        }
+      >
+        <div className="m-rate-all">
+          {Array.from({ length: 10 }, (_, i) => i + 1).map((n) => (
+            <button
+              key={n}
+              className={`btn ${shownRating === n ? "active" : ""}`}
+              onClick={() => {
+                rate(shownRating === n ? null : n);
+                closeMenu();
+              }}
+            >
+              {n}
+            </button>
+          ))}
+        </div>
+        {shownRating != null && (
+          <button
+            className="btn sm ghost"
+            onClick={() => {
+              rate(null);
+              closeMenu();
+            }}
+          >
+            Clear rating
+          </button>
+        )}
+      </Popover>
+      {!albumKey && (
+        <Popover
+          className="m-drop"
+          open={menu === "file"}
+          onClose={closeMenu}
+          width={240}
+          trigger={
+            <button className={`btn ${menu === "file" ? "active" : "ghost"}`} disabled={!current || s.busy} aria-expanded={menu === "file"} onClick={() => setMenu(menu === "file" ? null : "file")}>
+              <FolderOpen /> File
+            </button>
+          }
+        >
+          <div className="m-list">
+            {targets.map((t) => (
+              <button
+                key={t.id}
+                className="btn m-target"
+                onClick={() => {
+                  closeMenu();
+                  void s.moveCurrent(t.id);
+                }}
+                onContextMenu={(e) => {
+                  e.preventDefault();
+                  if (!bucketOf(t, targets)) return;
+                  closeMenu();
+                  setChooseIn(t);
+                }}
+              >
+                <span className="ellipsis">{t.name}</span>
+              </button>
+            ))}
+            {!targets.length && <span className="dim small">No folders to sort into yet: add them on your computer.</span>}
+          </div>
+        </Popover>
+      )}
+      <button className="btn danger" data-own-sound onClick={() => void s.trashCurrent()} disabled={!current || s.busy}>
+        <Trash /> Trash
+      </button>
+    </div>
+  );
 
   return (
     <div ref={root} className={`m-viewer ${over ? "over" : ""} ${s.hudHidden ? "hud-hidden" : ""}`}>
@@ -307,128 +460,19 @@ export function MobileViewer({ over }: { over?: boolean }) {
         )}
       </div>
 
-      <div className="m-hud m-hud-bottom">
-        <div className="m-acts">
-          <div className="m-show">
-            <Popover
-              className="m-drop"
-              open={menu === "show"}
-              onClose={closeMenu}
-              width={256}
-              trigger={
-                <button
-                  className={`btn ${s.slideshow.playing || menu === "show" ? "active" : "ghost"}`}
-                  disabled={!current}
-                  aria-label={s.slideshow.playing ? "Pause slideshow" : "Start slideshow"}
-                  aria-expanded={menu === "show"}
-                  onClick={s.toggleSlideshow}
-                  onContextMenu={(e) => {
-                    e.preventDefault();
-                    setMenu("show");
-                  }}
-                >
-                  {s.slideshow.playing ? <Pause /> : <Play />}
-                </button>
-              }
-            >
-              <div className="m-list">
-                <div className="pop-title">Seconds per picture</div>
-                <div className="m-rate-all">
-                  {SLIDESHOW_SECONDS.map((n) => (
-                    <button key={n} className={`btn ${s.slideshow.interval === n ? "active" : ""}`} onClick={() => s.setSlideshowInterval(n)}>
-                      {n}
-                    </button>
-                  ))}
-                </div>
-                <label className="check side-row">
-                  <input type="checkbox" checked={s.slideshow.hideUi} onChange={(e) => s.setSlideshowHideUi(e.target.checked)} /> Hide the bars while playing
-                </label>
-                <button className={`btn ${s.shuffle ? "active" : "ghost"}`} onClick={s.toggleShuffle}>
-                  <Shuffle /> Shuffle
-                </button>
-              </div>
-            </Popover>
-          </div>
-          <button className="btn ghost" onClick={() => void s.undo()} disabled={!s.undoStack.length || s.busy}>
-            <ArrowCounterClockwise /> Undo
-          </button>
-          <Popover
-            className="m-drop"
-            open={menu === "rate"}
-            onClose={closeMenu}
-            width={256}
-            trigger={
-              <button className={`btn ${menu === "rate" ? "active" : "ghost"}`} disabled={!current} aria-expanded={menu === "rate"} onClick={() => setMenu(menu === "rate" ? null : "rate")}>
-                <Star weight={shownRating != null ? "fill" : "regular"} /> {shownRating ?? "Rate"}
-              </button>
-            }
-          >
-            <div className="m-rate-all">
-              {Array.from({ length: 10 }, (_, i) => i + 1).map((n) => (
-                <button
-                  key={n}
-                  className={`btn ${shownRating === n ? "active" : ""}`}
-                  onClick={() => {
-                    rate(shownRating === n ? null : n);
-                    closeMenu();
-                  }}
-                >
-                  {n}
-                </button>
-              ))}
-            </div>
-            {shownRating != null && (
-              <button
-                className="btn sm ghost"
-                onClick={() => {
-                  rate(null);
-                  closeMenu();
-                }}
-              >
-                Clear rating
-              </button>
-            )}
-          </Popover>
-          {!albumKey && (
-            <Popover
-              className="m-drop"
-              open={menu === "file"}
-              onClose={closeMenu}
-              width={240}
-              trigger={
-                <button className={`btn ${menu === "file" ? "active" : "ghost"}`} disabled={!current || s.busy} aria-expanded={menu === "file"} onClick={() => setMenu(menu === "file" ? null : "file")}>
-                  <FolderOpen /> File
-                </button>
-              }
-            >
-              <div className="m-list">
-                {targets.map((t) => (
-                  <button
-                    key={t.id}
-                    className="btn m-target"
-                    onClick={() => {
-                      closeMenu();
-                      void s.moveCurrent(t.id);
-                    }}
-                    onContextMenu={(e) => {
-                      e.preventDefault();
-                      if (!bucketOf(t, targets)) return;
-                      closeMenu();
-                      setChooseIn(t);
-                    }}
-                  >
-                    <span className="ellipsis">{t.name}</span>
-                  </button>
-                ))}
-                {!targets.length && <span className="dim small">No folders to sort into yet: add them on your computer.</span>}
-              </div>
-            </Popover>
-          )}
-          <button className="btn danger" data-own-sound onClick={() => void s.trashCurrent()} disabled={!current || s.busy}>
-            <Trash /> Trash
-          </button>
+      {/* In Sort on a phone these are the bar's own buttons, so the picture has one bar under it. */}
+      {phone && inSort ? (
+        <>
+          <div className="m-bar-room" />
+          <BarActions wide>
+            {acts}
+          </BarActions>
+        </>
+      ) : (
+        <div className="m-hud m-hud-bottom">
+          {acts}
         </div>
-      </div>
+      )}
 
       {sheet === "tags" && current && (
         <Modal title="Tags" onClose={() => setSheet(null)}>

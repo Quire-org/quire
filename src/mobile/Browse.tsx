@@ -1,14 +1,17 @@
 import { useEffect, useMemo, useReducer, useRef, useState, type MouseEvent } from "react";
 import { useShallow } from "zustand/react/shallow";
-import { ArrowCounterClockwise, FolderOpen, Info, MagnifyingGlass, PaintBrush, Selection, SlidersHorizontal, Sparkle, Stack, Star, Tag as TagIcon, Trash, X } from "@phosphor-icons/react";
+import { ArrowCounterClockwise, FolderOpen, Info, MagnifyingGlass, PaintBrush, Scales, Selection, SlidersHorizontal, Sparkle, Stack, Star, Tag as TagIcon, Trash, X } from "@phosphor-icons/react";
 import { ArtistPicker } from "../components/ArtistPicker";
+import { ask } from "../components/Confirm";
 import { ContextMenu, type MenuItem } from "../components/ContextMenu";
 import { FiltersButton, FiltersPanel } from "../components/Filters";
 import { Modal } from "../components/Modal";
 import { SimilarBar } from "../components/SimilarBar";
 import { TagEditor } from "../components/TagPicker";
 import { Thumb } from "../components/Thumb";
+import { haptic } from "../lib/haptics";
 import { useScrollMemory } from "../lib/scrollMemory";
+import { statsOn } from "../lib/stats";
 import { HOME_DEVICE } from "../lib/platform";
 import { tileShapes } from "../lib/tileShapes";
 import type { MediaItem } from "../lib/types";
@@ -19,6 +22,8 @@ import { useStore } from "../store";
 import { useTags } from "../tagsStore";
 import { revertAll, useVersions } from "../versionsStore";
 import { TILE_COLS_DEFAULT, TILE_COLS_KEY, useColumns } from "./columns";
+import { canCompare, Compare } from "./Compare";
+import { BarSearch } from "./ThumbBar";
 import { MobileTop } from "./TopBar";
 
 const GAP = 3;
@@ -40,6 +45,7 @@ export function MobileBrowse() {
   const [filtersOpen, setFiltersOpen] = useState(false);
   const [sheet, setSheet] = useState<Sheet | null>(null);
   const [selecting, setSelecting] = useState(false);
+  const [comparing, setComparing] = useState(false);
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [cols, setCols] = useColumns(TILE_COLS_KEY, TILE_COLS_DEFAULT);
   const [menu, setMenu] = useState<{ at: { x: number; y: number }; items: MenuItem[] } | null>(null);
@@ -136,7 +142,7 @@ export function MobileBrowse() {
     setSelecting(false);
     setSelected(new Set());
   };
-  const onTile = (i: number) => (selecting ? toggle(i) : open(i));
+  const onTile = (i: number) => (selecting ? (haptic("tick"), toggle(i)) : open(i));
   const selectedItems = useMemo(() => items.filter((i) => selected.has(i.key)), [items, selected]);
   const seriesAction = useMemo(() => seriesActionFor(selectedItems, seriesOf), [selectedItems, seriesOf]);
   const hasVersions = useVersions((v) => Object.keys(v.links).length > 0);
@@ -177,6 +183,15 @@ export function MobileBrowse() {
     });
   };
   const chip = (on: boolean) => `btn sm ${on ? "active" : ""}`;
+  /** What is on show compared two at a time. The answers are kept whatever the viewing statistics are set to: said before the first one, where they are off. */
+  const compare = async () => {
+    if (!canCompare(tiles.map((t) => t.item))) return s.toast("Comparing takes two pictures, or two videos: these filters leave fewer", "info");
+    if (!statsOn() && !(await ask({ title: "Your answers are kept", message: "The viewing statistics are off, and stay off: nothing is noted of what you look at. What you answer here is kept with the library all the same, since it is what you say rather than what was noticed.", confirm: "Compare" }))) return;
+    setComparing(true);
+  };
+  // On a phone the filters are in the order sheet, and its button lights while some are on.
+  const phone = HOME_DEVICE === "phone";
+  const filtersOn = filters.some((x) => x.chips.length > 0);
 
   return (
     <div className="m-browse">
@@ -184,22 +199,28 @@ export function MobileBrowse() {
         <button className={`m-icon ${searching ? "on" : ""}`} aria-label="Search" onClick={() => (searching && query ? setF({ query: "" }) : undefined, setSearching(!searching))}>
           <MagnifyingGlass />
         </button>
-        <button className="m-icon" aria-label="Order and layout" onClick={() => setSheet("view")}>
+        <button className={`m-icon ${phone && filtersOn ? "on" : ""}`} aria-label={phone ? "Filters, order and layout" : "Order and layout"} onClick={() => setSheet("view")}>
           <SlidersHorizontal />
+        </button>
+        <button className="m-icon" aria-label="Compare these, two at a time" onClick={() => void compare()}>
+          <Scales />
         </button>
         <button className={`m-icon ${selecting ? "on" : ""}`} aria-label="Select" onClick={() => (selecting ? stopSelecting() : setSelecting(true))}>
           <Selection />
         </button>
       </MobileTop>
+      {comparing && <Compare tiles={tiles} ratings={ratings} filter={f} onClose={() => setComparing(false)} />}
       {searching && (
-        <div className="m-search">
+        <BarSearch>
           <input className="input" autoFocus type="search" autoCorrect="off" autoCapitalize="off" spellCheck={false} placeholder="Search name, folder or tag" value={query} onChange={(e) => setF({ query: e.target.value })} />
+        </BarSearch>
+      )}
+      {!phone && (
+        <div className="m-filters-row">
+          <FiltersButton filters={filters} open={filtersOpen} onToggle={() => setFiltersOpen(!filtersOpen)} onClear={() => setF({ ...FILTERS_OFF })} />
+          <span className="mono faint small m-count-all">{s.loading ?? `${items.length} of ${all.length}`}</span>
         </div>
       )}
-      <div className="m-filters-row">
-        <FiltersButton filters={filters} open={filtersOpen} onToggle={() => setFiltersOpen(!filtersOpen)} onClear={() => setF({ ...FILTERS_OFF })} />
-        <span className="mono faint small m-count-all">{s.loading ?? `${items.length} of ${all.length}`}</span>
-      </div>
       {similar && <SimilarBar seed={seedItem} alike={items[0]?.key === seedKey ? items.length - 1 : items.length} looking={similar.looking} />}
       {filtersOpen && <FiltersPanel filters={filters} onClose={() => setFiltersOpen(false)} onClear={() => setF({ ...FILTERS_OFF })} />}
       <ContextMenu at={menu?.at ?? null} items={menu?.items ?? []} onClose={() => setMenu(null)} />
@@ -261,7 +282,18 @@ export function MobileBrowse() {
       )}
 
       {sheet === "view" && (
-        <Modal title="Order and layout" onClose={() => setSheet(null)}>
+        <Modal title={phone ? `Filters, order, layout · ${s.loading ?? `${items.length} of ${all.length}`}` : "Order and layout"} onClose={() => setSheet(null)}>
+          {phone && (
+            <FiltersButton
+              filters={filters}
+              open={filtersOpen}
+              onToggle={() => {
+                setSheet(null);
+                setFiltersOpen(true);
+              }}
+              onClear={() => setF({ ...FILTERS_OFF })}
+            />
+          )}
           <div className="label">Order</div>
           <div className="chips">
             {(["name", "date", "size", "rating"] as SortSel[]).map((k) => (

@@ -1,37 +1,42 @@
-import { useEffect, useRef } from "react";
+import { lazy, Suspense, useEffect, useRef } from "react";
 import { IconContext } from "@phosphor-icons/react";
 import { ActivityScreen } from "../components/Activity";
 import { ConfirmHost } from "../components/Confirm";
 import { FindLogin } from "../components/FindLogin";
 import { FindSourceDialog } from "../components/FindSourceDialog";
 import { FolderBrowserHost } from "../components/FolderBrowser";
-import { ImportDialog } from "../components/ImportDialog";
-import { InfoPanel } from "../components/InfoPanel";
 import { KeepDialog } from "../components/KeepDialog";
 import { PluginHost } from "../components/PluginHost";
 import { ScreenGuard } from "../components/ScreenGuard";
 import { SeriesAddDialog } from "../components/SeriesAdd";
 import { Toasts } from "../components/Toasts";
 import { useFind } from "../findStore";
+import { SCREENS } from "../components/TopNav";
 import { api } from "../lib/api";
+import { dialogOpen, isTypingTarget } from "../lib/hotkeys";
 import { HOME_DEVICE } from "../lib/platform";
-import { Find } from "../screens/Find";
 import { Home } from "../screens/Home";
-import { Settings } from "../screens/Settings";
 import { VaultUnlock } from "../screens/VaultUnlock";
 import { useStore, type Screen } from "../store";
 import { themes } from "../themes";
-import { MobileAlbums } from "./Albums";
-import { MobileArtists } from "./Artists";
-import { MobilePeople } from "./People";
 import { MobileBrowse } from "./Browse";
 import { useLock, watchApp } from "./lifecycle";
 import { MobileLock } from "./Lock";
-import { MobileScrapbook } from "./Scrapbook";
-import { Tabs } from "./Tabs";
-import { MobileTags } from "./Tags";
+import { Sidebar } from "./Sidebar";
+import { ThumbBar } from "./ThumbBar";
 import { MobileViewer } from "./Viewer";
 import { MobileWelcome } from "./Welcome";
+
+// What isn't on the first screen is read when it is first opened, so the app is there sooner.
+const Find = lazy(() => import("../screens/Find").then((m) => ({ default: m.Find })));
+const Settings = lazy(() => import("../screens/Settings").then((m) => ({ default: m.Settings })));
+const ImportDialog = lazy(() => import("../components/ImportDialog").then((m) => ({ default: m.ImportDialog })));
+const InfoPanel = lazy(() => import("../components/InfoPanel").then((m) => ({ default: m.InfoPanel })));
+const MobileAlbums = lazy(() => import("./Albums").then((m) => ({ default: m.MobileAlbums })));
+const MobileTags = lazy(() => import("./Tags").then((m) => ({ default: m.MobileTags })));
+const MobilePeople = lazy(() => import("./People").then((m) => ({ default: m.MobilePeople })));
+const MobileArtists = lazy(() => import("./Artists").then((m) => ({ default: m.MobileArtists })));
+const MobileScrapbook = lazy(() => import("./Scrapbook").then((m) => ({ default: m.MobileScrapbook })));
 
 let startupHandled = false;
 
@@ -74,6 +79,24 @@ export default function MobileApp() {
       useStore.getState().toast("That one is on your computer", "warn");
     }
   }, [screen]);
+  // A keyboard on a tablet: the Mac's keys for its screens (B, A, L, P, W, K; ⇧H the Home; ⌘, Settings).
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.ctrlKey || e.altKey || e.repeat || isTypingTarget(e.target) || dialogOpen() || document.querySelector(".settings-screen, .swipe-deck")) return;
+      const st = useStore.getState();
+      if (st.screen === "welcome") return;
+      const key = e.key.toLowerCase();
+      const to = e.shiftKey || e.metaKey ? undefined : (Object.keys(SCREENS) as Screen[]).find((s) => HERE.has(s) && SCREENS[s]!.key?.toLowerCase() === key);
+      if (e.metaKey && key === ",") st.set({ settingsOpen: true });
+      else if (e.metaKey) return;
+      else if (key === "h" && e.shiftKey) st.openHome();
+      else if (to) SCREENS[to]!.go();
+      else return;
+      e.preventDefault();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, []);
   // Find's side panel is folded away until asked for, and folds away again as a section is picked.
   useEffect(() => {
     if (HOME_DEVICE !== "phone") return;
@@ -88,28 +111,33 @@ export default function MobileApp() {
   // A picture opened from a list lies over it: the list is still there, as it was, behind it as it is pulled away.
   const under = screen === "viewer" && source.kind !== "unsorted" && UNDER.has(viewerBack) ? viewerBack : null;
   const shown = under ?? screen;
-  const showTabs = screen !== "welcome" && (!viewing || !!under);
+  const tablet = HOME_DEVICE === "tablet";
+  // A tablet's sidebar stays beside a picture opened from a list; a phone's bar makes way for the picture's own.
+  const showNav = screen !== "welcome" && (!viewing || (tablet && !!under));
 
   return (
     <IconContext.Provider value={{ weight: iconWeight, size: 20, className: "ico" }}>
       <div className={`m-app ${HOME_DEVICE ?? "phone"}`}>
-        {showTabs && <Tabs current={shown} />}
+        {showNav && tablet && <Sidebar current={shown} />}
         <main className="m-main">
           <ScreenGuard key={shown} screen={shown}>
-            {shown === "welcome" && <MobileWelcome />}
-            {shown === "home" && <Home />}
-            {shown === "viewer" && <MobileViewer />}
-            {shown === "browse" && <MobileBrowse />}
-            {shown === "albums" && <MobileAlbums />}
-            {shown === "tags" && <MobileTags />}
-            {shown === "people" && <MobilePeople />}
-            {shown === "artists" && <MobileArtists />}
-            {shown === "scrapbook" && <MobileScrapbook />}
-            {shown === "find" && <Find />}
-            {shown === "activity" && <ActivityScreen />}
-            {under && <MobileViewer over />}
+            <Suspense fallback={null}>
+              {shown === "welcome" && <MobileWelcome />}
+              {shown === "home" && <Home />}
+              {shown === "viewer" && <MobileViewer />}
+              {shown === "browse" && <MobileBrowse />}
+              {shown === "albums" && <MobileAlbums />}
+              {shown === "tags" && <MobileTags />}
+              {shown === "people" && <MobilePeople />}
+              {shown === "artists" && <MobileArtists />}
+              {shown === "scrapbook" && <MobileScrapbook />}
+              {shown === "find" && <Find />}
+              {shown === "activity" && <ActivityScreen />}
+              {under && <MobileViewer over />}
+            </Suspense>
           </ScreenGuard>
         </main>
+        {showNav && !tablet && <ThumbBar current={shown} />}
       </div>
       <ConfirmHost />
       <FolderBrowserHost />
@@ -117,10 +145,12 @@ export default function MobileApp() {
       <KeepDialog />
       <FindSourceDialog />
       <SeriesAddDialog />
-      <InfoPanel />
+      <Suspense fallback={null}>
+        <InfoPanel />
+        {settings && <Settings />}
+        {importOpen && <ImportDialog />}
+      </Suspense>
       {pendingRoot && <VaultUnlock />}
-      {settings && <Settings />}
-      {importOpen && <ImportDialog />}
       <FindLogin />
       <Toasts />
       {locked && <MobileLock />}

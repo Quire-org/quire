@@ -33,6 +33,12 @@ pub async fn ios_keep_awake(app: AppHandle, on: bool) -> Result<(), String> {
     crate::blocking(move || app.state::<Bridge<Wry>>().keep_awake(on)).await
 }
 
+/// A touch felt under the finger: a tick, a tap of some weight, or the system's own for an error.
+#[tauri::command]
+pub async fn ios_haptic(app: AppHandle, kind: String) -> Result<(), String> {
+    crate::blocking(move || app.state::<Bridge<Wry>>().haptic(&kind)).await
+}
+
 /// Other apps' audio taken for a video with sound, or given back with word that they can go on.
 #[tauri::command]
 pub async fn ios_hold_other_audio(app: AppHandle, hold: bool) -> Result<(), String> {

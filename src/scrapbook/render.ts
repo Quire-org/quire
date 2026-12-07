@@ -1,5 +1,5 @@
 import { PIN_COLOURS, TAPE_COLOURS, type ArrowLayer, type Background, type Bar, type Fix, type Layer, type NoteLayer, type PhotoLayer, type ScrapDoc, type StickerLayer, type TextLayer } from "./model";
-import { CLASSIC_FRAME, ORIGINAL, fontById, fontCss, lookById } from "./looks";
+import { CLASSIC_FRAME, ORIGINAL, fontCss, lookById } from "./looks";
 import { builtin } from "./stickers";
 
 /**
@@ -950,4 +950,3 @@ export async function fontsReady(doc: ScrapDoc): Promise<void> {
   await Promise.all([...wanted].map((f) => document.fonts.load(f).catch(() => [])));
 }
 
-export { fontById };

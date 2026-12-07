@@ -1,10 +1,11 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { ArrowLeft, ArrowSquareOut, Check, Pause, Play, Stop } from "@phosphor-icons/react";
 import { useStore } from "../store";
 import { useActivity, overall, type Job } from "../lib/activity";
 import { can } from "../lib/jobs";
 import { fmtEta, useCountdown } from "../lib/eta";
+import { useFloating } from "./floating";
 import { Thumb } from "./Thumb";
 import { TopNav } from "./TopNav";
 import type { MediaItem } from "../lib/types";
@@ -62,7 +63,6 @@ function Ring({ share, paused, size = 18 }: { share: number | null; paused?: boo
 
 function ActivityPopover({ jobs, anchor, onClose }: { jobs: Job[]; anchor: React.RefObject<HTMLButtonElement | null>; onClose: () => void }) {
   const pop = useRef<HTMLDivElement>(null);
-  const [pos, setPos] = useState<{ top: number; right: number } | null>(null);
   const lookup = useItemLookup();
   // Jobs that end while this is open stay in it, marked as ended, until it closes.
   const [ended, setEnded] = useState<Job[]>([]);
@@ -73,15 +73,8 @@ function ActivityPopover({ jobs, anchor, onClose }: { jobs: Job[]; anchor: React
     if (left.length) setEnded((e) => [...left.map((j) => ({ ...j, state: j.stopping ? "stopped" : "done" })), ...e.filter((x) => !now.has(x.id) && !left.some((l) => l.id === x.id))].slice(0, 8));
     last.current = jobs;
   }, [jobs]);
-  useLayoutEffect(() => {
-    const place = () => {
-      const r = anchor.current?.getBoundingClientRect();
-      if (r) setPos({ top: r.bottom + 6, right: Math.max(8, window.innerWidth - r.right) });
-    };
-    place();
-    window.addEventListener("resize", place);
-    return () => window.removeEventListener("resize", place);
-  }, [anchor]);
+  // Under its button, or over it where the button is at the foot (a phone's bar, a tablet's sidebar).
+  useFloating(anchor, pop, true, { gap: 6 });
   useEffect(() => {
     const away = (e: Event) => {
       const t = e.target as Node;
@@ -95,9 +88,8 @@ function ActivityPopover({ jobs, anchor, onClose }: { jobs: Job[]; anchor: React
       window.removeEventListener("keydown", key);
     };
   }, [anchor, onClose]);
-  if (!pos) return null;
   return createPortal(
-    <div ref={pop} className="activity-pop panel" style={{ top: pos.top, right: pos.right }}>
+    <div ref={pop} className="activity-pop panel">
       <div className="activity-pop-head">
         <span className="label">{jobs.length ? "Running" : "Nothing running now"}</span>
         <span className="mono dim small">{jobs.length || ""}</span>

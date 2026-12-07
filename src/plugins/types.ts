@@ -27,7 +27,7 @@ export interface Manifest {
   icon?: string | null;
 }
 
-export interface PluginStateInfo {
+interface PluginStateInfo {
   enabled: boolean;
   allowVault: boolean;
   granted: string[];

@@ -99,7 +99,7 @@ const sigOf = (c: CachedSig["image"]): ImageSig | null => {
 };
 
 /** At most this many pictures in a suggested series: a series is a few pictures, not a folder. */
-export const SERIES_MAX = 8;
+const SERIES_MAX = 8;
 
 /**
  * The pictures among `others` that look like `key`'s, closest first: a series to suggest. Alike as

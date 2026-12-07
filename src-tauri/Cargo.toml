@@ -106,6 +106,13 @@ opt-level = 3
 [profile.dev.package.miniz_oxide]
 opt-level = 3
 
+# The app's own page, scripts and fonts are kept in the binary brotli-compressed and unpacked on each
+# load: unoptimised, a phone's debug build sat on a blank screen at startup while they unpacked.
+[profile.dev.package.brotli-decompressor]
+opt-level = 3
+[profile.dev.package.alloc-no-stdlib]
+opt-level = 3
+
 [profile.release]
 codegen-units = 1
 lto = true
@@ -124,3 +131,7 @@ missing_safety_doc = "deny"
 
 [lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
+
+# Used as `exif`, a name cargo-machete can't match to the package.
+[package.metadata.cargo-machete]
+ignored = ["kamadak-exif"]

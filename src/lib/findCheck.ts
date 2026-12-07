@@ -7,7 +7,7 @@ import { cacheValid, hamming, hexToH64, quadsAlike, type ImageSig, type SigCache
 import type { ImageHashResult, ItemSource, MediaItem } from "./types";
 import { hasWork } from "./sources";
 
-export interface HaveMatch {
+interface HaveMatch {
   item: MediaItem;
   /** imported: brought in from this work through Find; picture: the same picture; name: its id in the name. */
   why: "imported" | "picture" | "name";

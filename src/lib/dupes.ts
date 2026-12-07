@@ -75,7 +75,7 @@ function cosines(): Float64Array {
   return cosTable;
 }
 
-export function phashOf(src: Drawable): H64 {
+function phashOf(src: Drawable): H64 {
   const N = 32;
   const [el, ctx] = canvas(N, N);
   ctx.drawImage(src, 0, 0, N, N);
@@ -104,7 +104,7 @@ export function phashOf(src: Drawable): H64 {
 }
 
 /** dHash plus a flag telling whether the frame has enough detail to be meaningful. */
-export function dhashOf(src: Drawable): { hash: H64; informative: boolean } {
+function dhashOf(src: Drawable): { hash: H64; informative: boolean } {
   const [, ctx] = canvas(9, 8);
   ctx.drawImage(src, 0, 0, 9, 8);
   const px = luma(ctx, 9, 8);
@@ -128,7 +128,7 @@ export interface ImageSig {
   height: number;
 }
 
-export function loadImage(url: string): Promise<HTMLImageElement> {
+function loadImage(url: string): Promise<HTMLImageElement> {
   return new Promise((resolve, reject) => {
     const img = new Image();
     // Media comes from another origin (asset protocol / dev server); without this the canvas is tainted.
@@ -271,7 +271,7 @@ export interface MatchOptions {
 }
 
 /** A version and the picture it was made from, by fingerprint, called `note` ("edited"). */
-export interface VersionPair {
+interface VersionPair {
   made: string;
   from: string;
   note: string;
@@ -450,7 +450,7 @@ export function fmtTime(s: number): string {
  * bucketing hashes, so it stays fast on a big library; hashes shared by very many frames (a
  * title card, say) are left out.
  */
-export function identicalFrames(entries: DupeEntry[], vids: number[], opts?: MatchOptions, minFrames = 3): Map<string, { count: number; offset: number }> {
+function identicalFrames(entries: DupeEntry[], vids: number[], opts?: MatchOptions, minFrames = 3): Map<string, { count: number; offset: number }> {
   const buckets = new Map<string, [number, number][]>();
   for (const v of vids) {
     const sig = entries[v].video!;

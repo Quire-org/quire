@@ -3,7 +3,7 @@ import { FunnelSimple, MagnifyingGlass, X } from "@phosphor-icons/react";
 import { useArtists } from "../artistsStore";
 import { usePeople } from "../peopleStore";
 import { ArtistIcon } from "./ArtistIcon";
-import { FaceCrop, portraitOf } from "../screens/People";
+import { FaceCrop, portraitOf } from "./faces";
 import type { FaceView } from "../lib/types";
 
 /**

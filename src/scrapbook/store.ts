@@ -226,14 +226,14 @@ function coverName(book: string): string | undefined {
 }
 
 /** The scrapbook an album or a tag has, by id (a board is its own). */
-export function coverOf(target: Target): string | undefined {
+function coverOf(target: Target): string | undefined {
   if (target.kind === "board") return target.id;
   if (target.kind === "album") return useStore.getState().library?.albumCovers?.[target.key];
   return useTags.getState().data?.covers?.[target.id];
 }
 
 /** The banner a person or an artist has, by id. */
-export function bannerOf(target: BannerTarget): string | undefined {
+function bannerOf(target: BannerTarget): string | undefined {
   if (target.kind === "person") return usePeople.getState().doc?.people[target.id]?.banner;
   return useArtists.getState().doc?.artists[target.id]?.banner;
 }

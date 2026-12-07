@@ -14,7 +14,7 @@ import { IS_MOBILE } from "../lib/platform";
 export const LABEL: Record<string, string> = { viewer: "Sort", browse: "Browse", albums: "Albums", dupes: "Duplicates", files: "Files", tags: "Tags", people: "People", artists: "Artists", find: "Find", activity: "Activity", scrapbook: "Scrapbook" };
 
 /** The screens in three groups: the bar shows the open group as a menu, and that group's screens beside it. */
-const GROUPS: { name: string; screens: Screen[] }[] = [
+export const GROUPS: { name: string; screens: Screen[] }[] = [
   { name: "Library", screens: ["viewer", "browse", "files", "dupes"] },
   { name: "Collections", screens: ["albums", "tags", "people", "artists", "scrapbook"] },
   { name: "Find", screens: ["find"] },

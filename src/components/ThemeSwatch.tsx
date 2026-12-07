@@ -11,7 +11,7 @@ import type { ResolvedMode, Theme } from "../themes";
  */
 
 /** Light, dark or the system's: the three to pick from, in this order. */
-export const MODES: { id: Mode; label: string; icon: ReactNode; about: string }[] = [
+const MODES: { id: Mode; label: string; icon: ReactNode; about: string }[] = [
   { id: "light", label: "Light", icon: <Sun />, about: "Light, whatever the system is in." },
   { id: "dark", label: "Dark", icon: <Moon />, about: "Dark, whatever the system is in." },
   { id: "system", label: "System", icon: <Desktop />, about: "Light or dark as the system is, following it as it changes." },

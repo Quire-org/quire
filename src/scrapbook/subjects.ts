@@ -7,7 +7,7 @@
  */
 
 /** A piece of a subject: one the model found (its label), or a shape drawn by hand. */
-export interface Part {
+interface Part {
   label?: number;
   poly?: [number, number][];
   /** A drawn shape shaped by the mask inside it; else the shape is the cut, exactly. */
@@ -25,7 +25,7 @@ export interface Subject {
 }
 
 /** Where the mask is cut unless told otherwise: halfway. */
-export const MIDDLE = 128;
+const MIDDLE = 128;
 
 /** Subjects smaller than this share of the picture are specks, not subjects. */
 const MIN_SHARE = 0.004;
@@ -189,7 +189,7 @@ export function onSubject(s: Subject, labels: Int32Array, W: number, x: number, 
 const opacity = (m: number, cut: number) => Math.max(0, Math.min(255, Math.round(128 + (m - cut) * 6.4)));
 
 /** How much of the picture belongs to a subject at a pixel: its own parts with their soft edges, never another subject's. */
-export function alphaAt(mask: Uint8Array, labels: Int32Array, W: number, s: Subject, x: number, y: number, cut = MIDDLE): number {
+function alphaAt(mask: Uint8Array, labels: Int32Array, W: number, s: Subject, x: number, y: number, cut = MIDDLE): number {
   const i = y * W + x;
   const m = mask[i];
   const l = labels[i];

@@ -131,6 +131,16 @@ How Quire works, screen by screen, and its keys. The [README](../README.md) has 
   album; the Home's statistic block counts from it. It is kept as a log that is only ever added
   to (a file a month, a picture a number in it), and a summary of it that the screens read; the
   log's size is shown in Settings, where it can be cleared.
+- **Comparing** (on a phone or tablet: the scales in Browse): what Browse shows, a picture at a
+  time, each against the one before it (small in a corner; held, it shows whole). Swiped right
+  it is better, left worse, up about the same. Pictures are only set against pictures and videos
+  against videos; a series kept together is one card, its front picture the one compared. They
+  come in Browse's order, or (the button in its head) each the one whose answer tells the most:
+  close calls, and what is known least, with a picture's rating as the first guess of where it
+  stands. Only the answers are kept, in the same log, with the filter each sitting ran over,
+  whether the viewing statistics are on or off and through a clearing of them; where a picture
+  stands is worked out from all of them (the Bradley–Terry model), apart from its rating. Info
+  shows it for a picture or video; nothing else uses it yet.
 - **Vault** (Settings → Encrypt folder…): optional per-folder encryption. Every file becomes
   an opaque blob with a random name under `.vault/objects/`; file names, folders, sizes and
   times exist only in an encrypted index, and the library, history and hash cache are
@@ -262,8 +272,8 @@ How Quire works, screen by screen, and its keys. The [README](../README.md) has 
   dialog: who the typing matches is listed under the box, the closest lit, and `⏎` takes it
   (`↑` `↓` another, `⇧⏎` a new one by exactly what is typed). In the viewer several faces can be
   picked at once and named together. On a phone or tablet People shows everyone named and their
-  pictures, and a person's suggested faces one at a time: swiped right for yes, left for no (a
-  tag's suggestions the same way, from its page). Kept with the
+  pictures, and a person's suggested faces one at a time: swiped right for yes, left for no, up
+  to skip one you aren't sure of (a tag's suggestions the same way, from its page). Kept with the
   library, in its vault when it has one, and following pictures through moves.
 - **Artists** (`W`, in Collections): who made the pictures, one artist a picture. Each artist has a
   page with their pictures, and when linked to their account on a platform Find has, their icon,

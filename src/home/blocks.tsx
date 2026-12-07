@@ -29,7 +29,7 @@ import { PlatformIcon } from "../components/PlatformIcon";
 import { SCREENS } from "../components/TopNav";
 import { IS_MOBILE } from "../lib/platform";
 import { filterPictures, useFilterData } from "../components/PictureFilters";
-import { FaceCrop } from "../screens/People";
+import { FaceCrop } from "../components/faces";
 import { BREAKDOWNS, DEFAULT_SHORTCUTS, KINDS, RANDOM_BOARD, SHORTCUT_SCREENS, boardStrip, canMosaic, justify, nearestDay, onThisDay, pickStable, shownOnHome, today, type Block } from "./board";
 import { themes } from "../themes";
 import { ModePicker, ThemeSwatch } from "../components/ThemeSwatch";
@@ -119,7 +119,7 @@ function Pic({ item, list, label }: { item: MediaItem; list: MediaItem[]; label?
 }
 
 /** The block being drawn, for what its pictures need to know of it (a mosaic, its size). */
-export const BlockCtx = createContext<Block | null>(null);
+const BlockCtx = createContext<Block | null>(null);
 
 /** Pictures' shapes (width over height), learnt from their thumbnails once, for the mosaics. */
 const shapes = new Map<string, number>();

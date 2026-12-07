@@ -16,7 +16,7 @@ export interface FindOption {
   value: string;
   label: string;
 }
-export interface FindSection {
+interface FindSection {
   id: string;
   label: string;
   /** Takes what is typed (search). */
@@ -71,7 +71,7 @@ export interface FindSignIn {
 
 /** What a tag is, where the platform says: who drew it, what it is from, who is in it, what is in it, or about the file. */
 export type TagKind = "artist" | "series" | "character" | "general" | "meta";
-export interface FindTagOf {
+interface FindTagOf {
   name: string;
   translated: string | null;
   kind?: TagKind;

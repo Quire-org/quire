@@ -1,4 +1,5 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { FLOAT_EDGE, usePlaceAt } from "../components/floating";
 import { ConnectGate } from "../components/ConnectGate";
 import { useMayGoOnline } from "../lib/online";
 import { openUrl } from "@tauri-apps/plugin-opener";
@@ -14,7 +15,7 @@ import { MergePicker } from "../components/TagBits";
 import { allTags, nameOf, useTags } from "../tagsStore";
 import { useStore } from "../store";
 import { SURE_MATCH } from "../lib/findCheck";
-import { BASKET, canBrowse, importAsOf, useFind, useFindImage, useHave, type BasketItem, type HaveArtist, type ImportAs } from "../findStore";
+import { BASKET, canBrowse, importAsOf, useFind, useFindImage, useHave, type BasketItem, type HaveArtist, type ImportAs, whereKept } from "../findStore";
 import { finder as askFinder, useFinders, type FindArtist, type FindItem, type FindOption, type FindTag, type FindWorkView, type TagKind } from "../plugins/find";
 import { justify, ratioOf, type JustifiedRow } from "../lib/justify";
 import { newer, sameView, saveable } from "../lib/savedSearches";
@@ -31,7 +32,8 @@ import { countsOf, linkedArtist, useArtists, type LocalArtist } from "../artists
 import { ArtistLinkPicker } from "../components/ArtistLinkPicker";
 import { ArtistIcon } from "../components/ArtistIcon";
 import { HOME_DEVICE, IS_MOBILE } from "../lib/platform";
-import { SWIPE, TURN_ZONE } from "../mobile/gestures";
+import { haptic } from "../lib/haptics";
+import { swipeOf, TURN_ZONE } from "../mobile/gestures";
 
 /** As mobile.css has it: below this a closer look is one column. */
 const STACKED_BELOW = "(max-width: 699px)";
@@ -344,6 +346,13 @@ function FindSide() {
 
   return (
     <aside className="browse-side panel find-side">
+      {HOME_DEVICE === "phone" && (
+        <div className="m-sheet-head">
+          <button className="m-icon" aria-label="Close" onClick={() => useStore.setState({ sideCollapsed: true })}>
+            <X />
+          </button>
+        </div>
+      )}
       {finder.sites && <SitePicker />}
       <Account />
       {signedIn && (
@@ -516,12 +525,6 @@ function Account() {
   );
 }
 
-/** Where a sign-in is kept, said plainly before it is made. */
-export function whereKept(vault: { exists: boolean; unlocked: boolean } | null): { text: string; ok: boolean } {
-  if (vault?.exists && vault.unlocked) return { text: "It is kept with this library, in its vault (encrypted), not on this computer.", ok: true };
-  if (vault?.exists) return { text: "This library's vault is locked: unlock it first, so the sign-in goes into it.", ok: false };
-  return { text: "It is kept with this library on its drive, not on this computer, unencrypted: anyone with the drive could use it until you sign out. Encrypt the library to keep it in its vault.", ok: true };
-}
 
 function SignIn() {
   const f = useFind();
@@ -1548,8 +1551,25 @@ function AlbumPages({ pages, marks, picking, error, children }: { pages: FindWor
   const away = turn && turn.forward !== rtl ? "to-left" : "to-right";
   // A side turns to the page that lies that way. On a touch screen a swipe brings in the page from the
   // side the finger goes away from, and the middle shows only the page, or everything again.
-  const turnFrom = (left: boolean) => go(left === rtl ? at + 1 : at - 1);
-  const finger = useRef<{ x: number; y: number } | null>(null);
+  // Back from the first page there is nothing: said, with which way it reads, as that is why (a
+  // right-to-left book's first page turns from the left). Otherwise the page just sat there.
+  const [atStart, setAtStart] = useState(false);
+  useEffect(() => {
+    if (!atStart) return;
+    const t = setTimeout(() => setAtStart(false), 5000);
+    return () => clearTimeout(t);
+  }, [atStart]);
+  const turnFrom = (left: boolean) => {
+    const to = left === rtl ? at + 1 : at - 1;
+    if (to < 0) {
+      haptic("rigid");
+      return setAtStart(true);
+    }
+    setAtStart(false);
+    haptic("tick");
+    go(to);
+  };
+  const finger = useRef<{ x: number; y: number; at: number } | null>(null);
   const pageOnly = useFind((s) => s.pageOnly);
   const setPageOnly = useFind((s) => s.setPageOnly);
   return (
@@ -1570,14 +1590,14 @@ function AlbumPages({ pages, marks, picking, error, children }: { pages: FindWor
           if (IS_MOBILE && x > TURN_ZONE && x < 1 - TURN_ZONE) return setPageOnly(!pageOnly);
           turnFrom(x < 0.5);
         }}
-        onTouchStart={(e) => (finger.current = e.touches.length === 1 ? { x: e.touches[0].clientX, y: e.touches[0].clientY } : null)}
+        onTouchStart={(e) => (finger.current = e.touches.length === 1 ? { x: e.touches[0].clientX, y: e.touches[0].clientY, at: Date.now() } : null)}
         onTouchEnd={(e) => {
           const f = finger.current;
           const t = e.changedTouches[0];
           finger.current = null;
           if (!f || !t) return;
-          const dx = t.clientX - f.x;
-          if (Math.abs(dx) >= SWIPE && Math.abs(dx) > Math.abs(t.clientY - f.y) * 2) turnFrom(dx > 0);
+          const way = swipeOf(t.clientX - f.x, t.clientY - f.y, Date.now() - f.at);
+          if (way) turnFrom(way > 0);
         }}
       >
         {end ? (
@@ -1598,6 +1618,22 @@ function AlbumPages({ pages, marks, picking, error, children }: { pages: FindWor
           </div>
         )}
         {turn && <Leaf key={turn.id} src={turn.src} motion={bookOf(theme).motion} away={away} ms={turn.ms} fit="fit" onDone={() => setTurn(null)} />}
+        {atStart && !end && (
+          <div className="find-reader-hint panel" role="status" onClick={(e) => e.stopPropagation()}>
+            <span>
+              The first page. It reads {rtl ? "right to left" : "left to right"}: the next page is to the {rtl ? "left" : "right"}.
+            </span>
+            <button
+              className="btn sm"
+              onClick={() => {
+                setRtl(!rtl);
+                setAtStart(false);
+              }}
+            >
+              Read {rtl ? "left to right" : "right to left"}
+            </button>
+          </div>
+        )}
       </div>
       )}
       {error && <div className="find-note find-error">{error}</div>}
@@ -1873,10 +1909,11 @@ function CheckPopover({ at, onClose }: { at: CheckAt; onClose: () => void }) {
     window.addEventListener("pointerdown", onDown, true);
     return () => window.removeEventListener("pointerdown", onDown, true);
   }, [onClose]);
-  const left = Math.min(Math.max(12, at.x - 170), window.innerWidth - 352);
-  const top = Math.min(at.y + 8, window.innerHeight - 260);
+  // At the pointer, moved in from the window's edges by its own size, however much it has found.
+  const where = useMemo(() => ({ x: at.x - 170, y: at.y + 8 }), [at.x, at.y]);
+  const place = usePlaceAt(ref, where);
   return (
-    <div className="find-check-pop panel" ref={ref} style={{ left, top }} role="dialog" aria-label="Do I have this?">
+    <div className="find-check-pop panel" ref={ref} style={{ left: Math.max(FLOAT_EDGE, place?.left ?? where.x), top: place?.top ?? where.y, maxHeight: `calc(100vh - ${FLOAT_EDGE * 2}px)` }} role="dialog" aria-label="Do I have this?">
       <div className="row">
         <span className="label grow ellipsis">{at.item.title || "This work"}</span>
         <button className="btn sm ghost" onClick={onClose} title="Close (Esc)">

@@ -2,11 +2,13 @@ import { useEffect, useMemo, useState } from "react";
 import { ArrowLeft, Cards, MagnifyingGlass, PencilSimple } from "@phosphor-icons/react";
 import { askText } from "../components/Confirm";
 import { picturesOf, usePeople, type Person } from "../peopleStore";
-import { FaceCrop, portraitOf, useDoubts, useFacesOf, useItems, useSuggestions } from "../screens/People";
+import { FaceCrop, portraitOf, useFacesOf, useItems } from "../components/faces";
+import { useDoubts, useSuggestions } from "../screens/People";
 import type { FaceView, MediaItem } from "../lib/types";
 import { useStore } from "../store";
 import { SwipeDeck, type SwipeCard } from "./SwipeDeck";
 import { TileGrid } from "./TileGrid";
+import { BarSearch } from "./ThumbBar";
 import { MobileTop } from "./TopBar";
 
 /**
@@ -51,9 +53,9 @@ function Roster() {
         </button>
       </MobileTop>
       {searching && (
-        <div className="m-search">
+        <BarSearch>
           <input className="input" autoFocus type="search" autoCorrect="off" autoCapitalize="off" spellCheck={false} placeholder="Search people" value={q} onChange={(e) => setQ(e.target.value)} />
-        </div>
+        </BarSearch>
       )}
       <div className="m-collection-body">
         {!doc && <p className="m-empty dim">Loading People…</p>}

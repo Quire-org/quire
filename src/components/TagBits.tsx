@@ -84,9 +84,9 @@ export function whyText(why: Suggestion["why"]): string {
 
 const TAG_DRAG = "application/x-quire-tag";
 /** The tag being dragged: folders light up as places it can go. */
-export const useTagDrag = create<{ id: string | null }>(() => ({ id: null }));
+const useTagDrag = create<{ id: string | null }>(() => ({ id: null }));
 
-export function dragTag(id: string) {
+function dragTag(id: string) {
   return {
     draggable: true,
     onDragStart: (e: DragEvent) => {
@@ -130,7 +130,7 @@ export function useFolderDrop(type: string) {
 }
 
 /** A tag another can be dropped on, to become its subtag: not itself, not one of its own subtags, not its parent already. */
-export function useTagDrop(target: string) {
+function useTagDrop(target: string) {
   const dragging = useTagDrag((s) => s.id);
   const can = useTags((s) => !!dragging && !!s.data && dragging !== target && s.data.parents?.[dragging] !== target && !descendantsOf(s.data, dragging).has(target));
   const [over, setOver] = useState(false);

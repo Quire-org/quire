@@ -210,8 +210,13 @@ function ready() {
   for (const [f] of Object.values(theme.cues)) void buffer(f);
 }
 
+/** What else answers a cue as it happens, whether or not its sound is on (a phone's haptics). */
+const also = new Set<(c: Cue) => void>();
+export const onCue = (f: (c: Cue) => void) => void also.add(f);
+
 /** Plays a cue in the current theme's sound, if sounds of its kind are on. */
 export function cue(c: Cue, force = false) {
+  if (!force) for (const f of also) f(c);
   const prefs = useSounds.getState();
   if (!force && !shouldPlay(c, performance.now(), prefs)) return;
   if (typeof AudioContext === "undefined") return;

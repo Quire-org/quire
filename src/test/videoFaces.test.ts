@@ -22,7 +22,7 @@ for (const name of ["ResizeObserver", "IntersectionObserver"])
 const { useStore } = await import("../store");
 const { usePeople, useFaceMode } = await import("../peopleStore");
 const { VideoFaceLayer, FacesPanel, FacesButton } = await import("../components/FacesInPicture");
-const { atItsMoment } = await import("../screens/People");
+const { atItsMoment } = await import("../components/faces");
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 

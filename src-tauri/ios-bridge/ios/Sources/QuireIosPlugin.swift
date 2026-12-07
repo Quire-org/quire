@@ -16,6 +16,10 @@ struct KeepAwakeArgs: Decodable {
   let on: Bool
 }
 
+struct HapticArgs: Decodable {
+  let kind: String
+}
+
 struct FolderResult: Encodable {
   let path: String?
 }
@@ -27,6 +31,7 @@ class QuireIosPlugin: Plugin, UIDocumentPickerDelegate {
   private var opened: URL?
   private var changed: Channel?
   private var cover: UIView?
+  private var feel: [String: UIFeedbackGenerator] = [:]
   /// The audio taken and given back in the order asked: a video left at once mustn't be given back before it was taken.
   private let audio = DispatchQueue(label: "quire.audio", qos: .userInitiated)
   let sites = SiteSessions()
@@ -67,6 +72,50 @@ class QuireIosPlugin: Plugin, UIDocumentPickerDelegate {
       UIApplication.shared.isIdleTimerDisabled = on
       invoke.resolve()
     }
+  }
+
+  /// A touch felt: a tick for a choice made, a tap of some weight for something done, the system's
+  /// own for what went wrong. (A tablet has nothing to feel it with, and does nothing.)
+  /// (Felt only with System Haptics on in the phone's own Settings, under Sounds & Haptics.)
+  @objc public func haptic(_ invoke: Invoke) throws {
+    let kind = try invoke.parseArgs(HapticArgs.self).kind
+    DispatchQueue.main.async {
+      let made = self.generator(kind)
+      switch made {
+      case let tick as UISelectionFeedbackGenerator: tick.selectionChanged()
+      case let note as UINotificationFeedbackGenerator: note.notificationOccurred(.error)
+      case let tap as UIImpactFeedbackGenerator: tap.impactOccurred()
+      default: break
+      }
+      // Ready for the next one, which then comes without a wait.
+      made.prepare()
+      invoke.resolve()
+    }
+  }
+
+  /// Each kind's generator, kept and tied to the app's view: one made for a single touch and let go
+  /// at once can be gone before it is felt, and newer systems want them to belong to a view.
+  private func generator(_ kind: String) -> UIFeedbackGenerator {
+    if let kept = feel[kind] { return kept }
+    let view = manager.viewController?.view
+    let style: UIImpactFeedbackGenerator.FeedbackStyle = kind == "medium" ? .medium : kind == "rigid" ? .rigid : .light
+    let made: UIFeedbackGenerator
+    if #available(iOS 17.5, *), let view {
+      switch kind {
+      case "tick": made = UISelectionFeedbackGenerator(view: view)
+      case "error": made = UINotificationFeedbackGenerator(view: view)
+      default: made = UIImpactFeedbackGenerator(style: style, view: view)
+      }
+    } else {
+      switch kind {
+      case "tick": made = UISelectionFeedbackGenerator()
+      case "error": made = UINotificationFeedbackGenerator()
+      default: made = UIImpactFeedbackGenerator(style: style)
+      }
+    }
+    // Kept once there is a view to tie it to (there is from the first touch on).
+    if view != nil { feel[kind] = made }
+    return made
   }
 
   /// The webview's audio is a session of its own that never tells other apps it is done. This one, the
@@ -126,6 +175,8 @@ class QuireIosPlugin: Plugin, UIDocumentPickerDelegate {
   @objc public func pickFolder(_ invoke: Invoke) {
     DispatchQueue.main.async {
       let picker = UIDocumentPickerViewController(forOpeningContentTypes: [.folder])
+      // Straight to the library last opened, so Files needn't list every place first.
+      picker.directoryURL = self.lastFolder()
       picker.delegate = self
       picker.allowsMultipleSelection = false
       self.picking = invoke
@@ -185,6 +236,14 @@ class QuireIosPlugin: Plugin, UIDocumentPickerDelegate {
       // Its drive isn't plugged in.
       invoke.resolve(FolderResult(path: nil))
     }
+  }
+
+  /// Where the library last opened is: the folder open now, or the one remembered (nil when its drive isn't plugged in).
+  private func lastFolder() -> URL? {
+    if let opened { return opened.deletingLastPathComponent() }
+    guard let bookmark = UserDefaults.standard.data(forKey: Self.bookmarkKey) else { return nil }
+    var stale = false
+    return (try? URL(resolvingBookmarkData: bookmark, options: [.withoutUI, .withoutMounting], relativeTo: nil, bookmarkDataIsStale: &stale))?.deletingLastPathComponent()
   }
 
   /// One folder is open at a time, for as long as the app needs it.
