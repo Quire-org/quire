@@ -12,7 +12,11 @@ const { build } = await import(pathToFileURL(join(repo, "node_modules/vite/dist/
 
 process.env.VITE_DEMO = "1";
 rmSync(out, { recursive: true, force: true });
-await build({ root: repo, base: process.env.DEMO_BASE ?? "/quire/demo/", logLevel: "warn", build: { outDir: out, emptyOutDir: true, target: "es2022" } });
+// The app's pages by their whole paths: the app's own config names them as seen from the repository, and this runs from here.
+const pages = { main: join(repo, "index.html"), mobile: join(repo, "mobile.html") };
+await build({ root: repo, base: process.env.DEMO_BASE ?? "/quire/demo/", logLevel: "warn", build: { outDir: out, emptyOutDir: true, target: "es2022", rollupOptions: { input: pages } } });
+// The phone's and tablet's page has no demo mode: it isn't left lying in the web demo.
+rmSync(join(out, "mobile.html"), { force: true });
 
 // The pictures (the PDF album left out: the demo has no pages for it), their list and the tags.
 const library = join(repo, "examples", "library");
