@@ -56,13 +56,20 @@ describe("suggestions swiped on a phone", () => {
     expect(count()).toBe("1 of 3");
     await drag(30);
     expect(said).toEqual([]);
+    // A tap on the picture puts away what lies over it, another brings it back; neither is an answer.
+    const bare = () => document.body.querySelector(".swipe-deck")!.classList.contains("bare");
+    await drag(0);
+    expect(bare()).toBe(true);
+    await drag(2);
+    expect(bare()).toBe(false);
+    expect(said).toEqual([]);
     await drag(140);
     expect(said).toEqual([["a", true]]);
     await drag(-140);
     expect(said).toEqual([["a", true], ["b", false]]);
     expect(count()).toBe("3 of 3");
     // The no to b taken back: b is asked again.
-    await act(async () => (Array.from(document.body.querySelectorAll(".swipe-foot button")).find((b) => b.textContent?.includes("Undo")) as HTMLButtonElement).click());
+    await tap("Undo");
     expect(undone).toEqual([["b", false]]);
     expect(count()).toBe("2 of 3");
     await tap("Yes");
@@ -97,7 +104,7 @@ describe("suggestions swiped on a phone", () => {
     const review = Array.from(document.body.querySelectorAll("button")).find((b) => b.textContent?.includes("Review 3 suggestions")) as HTMLButtonElement;
     await act(async () => review.click());
     // The one given her first, then the surest.
-    const caption = () => document.body.querySelector(".swipe-card:not(.next):not(.off) .swipe-caption")?.textContent;
+    const caption = () => document.body.querySelector(".swipe-foot .swipe-caption")?.textContent;
     expect(caption()).toContain("like none of their other faces");
     await tap("Yes");
     expect(usePeople.getState().doc!.faces["2"]).toEqual({ p: "pe1", ok: true });
@@ -107,7 +114,7 @@ describe("suggestions swiped on a phone", () => {
     await tap("Yes");
     expect(usePeople.getState().doc!.faces["3"]).toEqual({ p: "pe1", ok: true });
     // The last yes taken back.
-    await act(async () => (Array.from(document.body.querySelectorAll(".swipe-foot button")).find((b) => b.textContent?.includes("Undo")) as HTMLButtonElement).click());
+    await tap("Undo");
     expect(usePeople.getState().doc!.faces["3"]).toBeUndefined();
     load.mockRestore();
     sort.mockRestore();

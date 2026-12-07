@@ -1378,21 +1378,44 @@ textarea {
   position: fixed;
   inset: 0;
   z-index: 95;
-  display: flex;
-  flex-direction: column;
-  padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left);
   overscroll-behavior: contain;
   background: var(--bg);
-  /* The room the picture has: the screen less the head, the caption and the buttons. */
-  --swipe-pic: calc(100dvh - 300px - env(safe-area-inset-top) - env(safe-area-inset-bottom));
+  /* The room the picture has: the whole screen, less what the device itself covers. */
+  --swipe-pic: calc(100dvh - env(safe-area-inset-top) - env(safe-area-inset-bottom));
+  --swipe-veil: color-mix(in srgb, var(--bg) 86%, transparent);
+}
+
+/* The head and the foot lie over the picture, and let a finger through to it between their buttons. */
+.swipe-head,
+.swipe-foot {
+  position: absolute;
+  right: 0;
+  left: 0;
+  z-index: 1;
+  display: flex;
+  align-items: center;
+  pointer-events: none;
+  transition:
+    opacity 160ms ease-out,
+    visibility 160ms;
+}
+
+.swipe-head button,
+.swipe-foot button {
+  pointer-events: auto;
+}
+
+.swipe-deck.bare .swipe-head,
+.swipe-deck.bare .swipe-foot {
+  visibility: hidden;
+  opacity: 0;
 }
 
 .swipe-head {
-  display: flex;
-  flex: none;
-  gap: 8px;
-  align-items: center;
-  padding: 6px 12px 6px 6px;
+  top: 0;
+  gap: 6px;
+  padding: calc(env(safe-area-inset-top) + 2px) calc(env(safe-area-inset-right) + 4px) 16px calc(env(safe-area-inset-left) + 4px);
+  background: linear-gradient(var(--swipe-veil) 55%, transparent);
 }
 
 .swipe-title {
@@ -1401,27 +1424,30 @@ textarea {
   font-weight: 700;
 }
 
+.swipe-foot {
+  bottom: 0;
+  gap: 10px;
+  padding: 20px calc(env(safe-area-inset-right) + 12px) calc(env(safe-area-inset-bottom) + 8px) calc(env(safe-area-inset-left) + 12px);
+  background: linear-gradient(transparent, var(--swipe-veil) 45%);
+}
+
 .swipe-stage {
-  position: relative;
-  flex: 1;
-  min-height: 0;
-  margin: 4px 14px;
+  position: absolute;
+  inset: 0;
 }
 
 .swipe-card {
   position: absolute;
   inset: 0;
   display: flex;
-  flex-direction: column;
-  gap: 10px;
   align-items: center;
   justify-content: center;
-  padding: 12px;
+  padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left);
   overflow: hidden;
   touch-action: none;
   user-select: none;
   -webkit-user-select: none;
-  background: var(--bg-2);
+  background: var(--bg);
   transition: transform 180ms ease-out;
   will-change: transform;
 }
@@ -1478,22 +1504,23 @@ textarea {
   height: 100%;
   pointer-events: none;
   object-fit: contain;
-  border-radius: calc(var(--radius) / 2);
 }
 
 .swipe-caption {
   display: flex;
+  flex: 1;
   flex-direction: column;
-  gap: 2px;
+  gap: 1px;
   align-items: center;
-  max-width: 100%;
+  min-width: 0;
+  line-height: 1.25;
   text-align: center;
   overflow-wrap: anywhere;
 }
 
 .swipe-stamp {
   position: absolute;
-  top: 18px;
+  top: calc(env(safe-area-inset-top) + 64px);
   padding: 2px 12px;
   font-size: 22px;
   font-weight: 800;
@@ -1529,21 +1556,13 @@ textarea {
   text-align: center;
 }
 
-.swipe-foot {
-  display: flex;
-  flex: none;
-  gap: 28px;
-  align-items: center;
-  justify-content: center;
-  padding: 10px 12px 14px;
-}
-
 .swipe-btn {
   display: grid;
+  flex: none;
   place-items: center;
-  width: 64px;
-  height: 64px;
-  font-size: 26px;
+  width: 52px;
+  height: 52px;
+  font-size: 22px;
   background: var(--bg-2);
   border: 2px solid currentcolor;
   border-radius: 999px;
@@ -1557,12 +1576,10 @@ textarea {
   color: var(--danger);
 }
 
-.swipe-btn:disabled {
-  opacity: 0.35;
-}
-
 @media (prefers-reduced-motion: reduce) {
-  .swipe-card {
+  .swipe-card,
+  .swipe-head,
+  .swipe-foot {
     transition: none;
   }
 
