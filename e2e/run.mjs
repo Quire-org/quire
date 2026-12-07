@@ -22,18 +22,20 @@ const OUT = join(repo, "e2e", "out");
 // Find's scenes need a Find plugin beside this repository that brings a made-up site for the tests
 // (its test/fake-site.js, with the `examples` on it the tests use: a plugin's own test fakes are no
 // such site): the folder E2E_FIND names, else the first such plugin found there.
-const FIND =
-  process.env.E2E_FIND ||
-  readdirSync(join(repo, "..")).find((d) => {
-    const dir = join(repo, "..", d);
-    try {
-      const site = join(dir, "test", "fake-site.js");
-      return existsSync(site) && /export const examples\b/.test(readFileSync(site, "utf8")) && JSON.parse(readFileSync(join(dir, "plugin.json"), "utf8")).permissions?.includes("find");
-    } catch {
-      return false;
-    }
-  });
+const FOUND = readdirSync(join(repo, "..")).filter((d) => {
+  const dir = join(repo, "..", d);
+  try {
+    const site = join(dir, "test", "fake-site.js");
+    return existsSync(site) && /export const examples\b/.test(readFileSync(site, "utf8")) && JSON.parse(readFileSync(join(dir, "plugin.json"), "utf8")).permissions?.includes("find");
+  } catch {
+    return false;
+  }
+});
+const FIND = process.env.E2E_FIND || FOUND[0];
 if (!FIND) console.log("No Find plugin with a made-up site (test/fake-site.js) beside this repository: Find's scenes will fail.");
+// Find's scenes sign in and then expect a page of works: with several such plugins, say which one was taken
+// (one that shows nothing until something is searched for fails them, and so what follows from them).
+else if (!process.env.E2E_FIND && FOUND.length > 1) console.log(`Find's scenes use ../${FIND}, the first of ${FOUND.length} such plugins found: E2E_FIND=<folder> names another.`);
 const CHROME = process.env.CHROME ?? "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
 const args = process.argv.slice(2);
 const smoke = args.includes("--smoke") || process.env.E2E_SMOKE === "1";
@@ -251,7 +253,10 @@ const scenes = [
     async (page, t) => {
       // The menu of the scene before is still open where it was only looked at (Esc closes it alone).
       if (await page.locator(".context-menu").isVisible().catch(() => false)) await press(page, "Escape");
-      const was = await page.locator(".person-page").evaluate((el) => ((el.scrollTop = 400), el.scrollTop));
+      // Their few pictures fit the window whole: in a short one the page has somewhere to scroll to.
+      const view = page.viewportSize();
+      await page.setViewportSize({ width: view.width, height: 380 });
+      const was = await page.locator(".person-page").evaluate((el) => ((el.scrollTop = 150), el.scrollTop));
       // The scroll is remembered as it happens: a moment for that before leaving the page.
       await wait(SETTLE);
       await page.locator(".person-pic").nth(2).dblclick();
@@ -259,9 +264,10 @@ const scenes = [
       if (t.full) t.check((await page.locator(".hud-left button.accent2").getAttribute("title"))?.includes("Back to People"), "Viewer: opened from a person, back says People");
       await press(page, "Escape");
       const back = await shows(page, ".person-page");
-      if (!t.full) return;
+      if (!t.full) return void (await page.setViewportSize(view));
       t.check(back, "Viewer: back goes to the person's page");
-      t.check(was > 0 && Math.abs((await page.locator(".person-page").evaluate((el) => el.scrollTop)) - was) < 3, "Viewer: back to the person's page where it was scrolled");
+      t.check(was > 0 && (await until(page, (was) => Math.abs(document.querySelector(".person-page").scrollTop - was) < 3, was, 2000)), "Viewer: back to the person's page where it was scrolled");
+      await page.setViewportSize(view);
     },
   ],
   ["artists", async (page) => (await press(page, "Escape", "w"), await shows(page, ".artist-card, .artist-tabs"))],
@@ -422,6 +428,8 @@ const scenes = [
         await gone(page, ".find-preview");
       }
       await press(page, "Escape");
+      // From an artist's own page (where the passes that only walk the screens still are), Esc goes to the list first.
+      if (!(await shows(page, ".viewer-artist", 1500))) await press(page, "Escape");
       await shows(page, ".viewer-artist");
       if (!t.full) return;
       await press(page, "Shift+W");
@@ -492,7 +500,8 @@ const scenes = [
     async (page, t) => {
       // The artist picker is still open where it was only looked at.
       if (await page.locator(".modal").isVisible().catch(() => false)) (await press(page, "Escape"), await gone(page, ".modal"));
-      await press(page, "a");
+      // Albums is where it was only looked at: A from there would leave it for Sort.
+      if (!(await page.locator(".album-card").first().isVisible().catch(() => false))) await press(page, "a");
       await shows(page, ".album-card");
       await page.locator(".album-card").first().click({ button: "right" });
       await page.locator(".context-menu button", { hasText: "Info" }).first().click();
@@ -545,14 +554,16 @@ const scenes = [
       t.check((await countOf(page, ".home-sticker", 1)) === 1, "Home: a random sticker goes on the board");
       t.check(await shows(page, ".home-panel:has-text('Random sticker')"), "Home: a new sticker's panel opens");
       await press(page, "Escape");
-      await page.locator(".kind-random").click({ position: { x: 40, y: 60 } });
+      await page.locator(".kind-source").first().click({ position: { x: 40, y: 60 } });
       t.check(await shows(page, ".home-panel"), "Home: a block clicked opens its panel, with its filters");
     },
   ],
   [
     "home-done",
     async (page, t) => {
-      await press(page, "Escape", "Escape");
+      // One Esc for the panel where one is open, one for Arrange: a third would leave the Home.
+      await press(page, "Escape");
+      if (await page.locator(".topnav .home-arrange").isVisible().catch(() => false)) await press(page, "Escape");
       t.check(await gone(page, ".topnav .home-arrange"), "Home: Esc closes the panel, then ends Arrange");
     },
   ],

@@ -55,7 +55,11 @@ installed Chrome (`CHROME=` for another), through every screen at 1440×900 and 
 dark and a light theme. It uses the features that need it (saying yes to tag suggestions,
 checking and naming a group of faces, the Find basket), checks each screen for anything
 spilling out of its box, cut off, laid over something else or past the window
-(`e2e/overflow.js`), and leaves a screenshot of each in `e2e/out` to look over.
+(`e2e/overflow.js`), and leaves a screenshot of each in `e2e/out` to look over. A scene starts
+where the one before it left the app, so scenes named alone only pass when they need nothing from
+those before them; `--smoke` runs the first pass only. Find's scenes use a Find plugin beside the
+repository that brings a made-up site (`test/fake-site.js`) and shows a page of works once signed
+in: with several there, `E2E_FIND=<folder>` names the one.
 
 ## iPhone and iPad
 

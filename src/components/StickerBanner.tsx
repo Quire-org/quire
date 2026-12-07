@@ -69,6 +69,7 @@ export function StickerBanner({ target, banner, tape, photo, name, line }: { tar
   const page = useRef<HTMLDivElement>(null);
   const canvas = useRef<HTMLCanvasElement>(null);
   const words = useRef<HTMLDivElement>(null);
+  const letters = typeof name === "string" ? name.length : 0;
   const drag = useRef<Drag | null>(null);
   const stickers = live ?? kept;
   const { w: W, h: H } = box;
@@ -243,7 +244,8 @@ export function StickerBanner({ target, banner, tape, photo, name, line }: { tar
             {tape}
           </span>
           <div className="banner-words" ref={words}>
-            <span className="banner-hand">{name}</span>
+            {/* A long name is lettered smaller, so it stays on the banner. */}
+            <span className={`banner-hand ${letters > 30 ? "longer" : letters > 18 ? "long" : ""}`}>{name}</span>
             <span className="banner-line mono">{line}</span>
           </div>
           <canvas ref={canvas} className="banner-stickers" style={{ width: W, height: H }} />

@@ -1,6 +1,6 @@
 [package]
 name = "quire"
-version = "0.1.4"
+version = "1.0.0"
 description = "Sort, rate and browse photos and videos on an external volume"
 authors = ["Kile"]
 edition = "2024"

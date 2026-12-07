@@ -8639,9 +8639,14 @@ button.source-pic:focus-visible {
 }
 .artist-suggestion {
   display: flex;
+  /* In a narrow window its buttons go under its words. */
+  flex-wrap: wrap;
   align-items: center;
-  gap: 14px;
+  gap: 8px 14px;
   padding: 8px 12px 8px 8px;
+}
+.artist-suggestion > .btn {
+  flex: none;
 }
 .artist-suggestion-pics {
   display: grid;
@@ -8651,10 +8656,16 @@ button.source-pic:focus-visible {
 .artist-suggestion-pics .thumb-meta {
   display: none;
 }
-.artist-suggestion-text {
+.artist-suggestion .artist-suggestion-text {
   display: flex;
+  flex: 1 1 180px;
   flex-direction: column;
   min-width: 0;
+}
+.artist-suggestion-text > * {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
 }
 .artist-icon {
   flex: none;
@@ -9751,15 +9762,30 @@ html.show-keys .people-parts .kbd {
   transform: translateY(-50%);
   display: flex;
   flex-direction: column;
+  /* Each line as wide as its words, so nothing else on the banner lies over empty room beside them. */
+  align-items: flex-start;
   gap: 10px;
   max-width: calc(100% - 260px);
 }
 .banner-hand {
+  /* Two lines at the most: a third would leave the banner. */
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+  /* Room for what hangs under the last line's letters, inside what is clipped. */
+  padding-bottom: 0.12em;
   font-weight: 700;
   font-size: 68px;
   line-height: 0.95;
   letter-spacing: 0;
   overflow-wrap: anywhere;
+}
+.banner-hand.long {
+  font-size: 48px;
+}
+.banner-hand.longer {
+  font-size: 36px;
 }
 .banner-line {
   font-size: 13px;
