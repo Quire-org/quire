@@ -22,9 +22,6 @@ jobs:
   demo:
     runs-on: ubuntu-24.04
     timeout-minutes: 45
-    environment:
-      name: github-pages
-      url: ${{ steps.deploy.outputs.page_url }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -54,5 +51,18 @@ jobs:
       - uses: actions/upload-pages-artifact@v3
         with:
           path: demo/out/site
+
+  # Published by a job of its own, after the one that made it: asked for in the same moment it was
+  # uploaded, what was uploaded has not always been there to find. And a publishing that fails can be
+  # run again by itself, without making everything again.
+  publish:
+    name: Publish
+    needs: demo
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
       - id: deploy
         uses: actions/deploy-pages@v4
