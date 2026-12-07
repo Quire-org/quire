@@ -30,8 +30,8 @@ await capture({
     }
 
     console.log("series");
-    await shot("series-1", { click: await middleOf(button(/Keep as a series/)) });
-    await button(/Keep as a series/).click();
+    await shot("series-1", { click: await middleOf(button(/Keep \d+ as a series/)) });
+    await button(/Keep \d+ as a series/).click();
     await settle(900);
     await shot("series-2");
 

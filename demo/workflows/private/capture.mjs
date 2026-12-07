@@ -16,6 +16,9 @@ await capture({
     console.log("people");
     await act("openPeople");
     await settle(2500);
+    // The faces waiting for a name are People's second part.
+    await page.keyboard.press("2");
+    await settle(800);
     const name = button(/^Name/);
     await shot("people", { click: await middleOf(name) });
     await name.click();
@@ -25,6 +28,9 @@ await capture({
     await shot("people-naming");
     await page.keyboard.press("Enter");
     await settle(1500);
+    // Named, they are among everyone named: its first part.
+    await page.keyboard.press("1");
+    await settle(800);
     const victor = page.locator(".roster").getByText("Victor Glover").first();
     await shot("people-named", { click: await middleOf(victor) });
     await victor.click();
