@@ -345,14 +345,21 @@ mod tests {
         assert_eq!(deletable(root, Path::new("/Volumes/Card/_deleted")).unwrap(), root.join("_deleted"));
     }
 
+    /// An absolute path as each system writes one: as given, and on Windows on a drive (`/` there is
+    /// only the top of whichever drive is current, and no absolute path).
+    fn abs(p: &str) -> String {
+        if cfg!(windows) { format!("C:{p}") } else { p.to_string() }
+    }
+
     #[test]
     fn a_library_reaches_its_own_folder_and_the_places_it_keeps_outside_it() {
-        let root = Path::new("/Volumes/Places Card");
+        let root = PathBuf::from(abs("/Volumes/Places Card"));
+        let root = root.as_path();
         let mut lib = Library::default();
-        lib.targets.push(Target { id: "t".into(), name: "Out".into(), path: "/Volumes/Other/Sorted".into(), hotkey: "1".into(), bucket: false });
+        lib.targets.push(Target { id: "t".into(), name: "Out".into(), path: abs("/Volumes/Other/Sorted"), hotkey: "1".into(), bucket: false });
         lib.targets.push(Target { id: "u".into(), name: "In".into(), path: "Kept".into(), hotkey: "2".into(), bucket: false });
-        lib.targets.push(Target { id: "v".into(), name: "Everything".into(), path: "/".into(), hotkey: "3".into(), bucket: false });
-        lib.album_roots.push("/Users/someone/Comics".into());
+        lib.targets.push(Target { id: "v".into(), name: "Everything".into(), path: abs("/"), hotkey: "3".into(), bucket: false });
+        lib.album_roots.push(abs("/Users/someone/Comics"));
         remember_places(root, &lib.places());
         for (p, ok) in [
             ("/Volumes/Places Card/a.jpg", true),
@@ -365,38 +372,39 @@ mod tests {
             ("/Users/someone/Comics2/g.png", false),
             ("/etc/passwd", false),
         ] {
-            assert_eq!(in_library(root, Path::new(p)).is_ok(), ok, "{p}");
+            assert_eq!(in_library(root, Path::new(&abs(p))).is_ok(), ok, "{p}");
         }
         // Given back as judged, `..` taken out.
-        assert_eq!(in_library(root, Path::new("/Volumes/Places Card/x/../Kept/b.jpg")).unwrap(), root.join("Kept/b.jpg"));
-        assert_eq!(confined(root, Path::new("/Volumes/Places Card/./a/../b.jpg")).unwrap(), root.join("b.jpg"));
+        assert_eq!(in_library(root, Path::new(&abs("/Volumes/Places Card/x/../Kept/b.jpg"))).unwrap(), root.join("Kept/b.jpg"));
+        assert_eq!(confined(root, Path::new(&abs("/Volumes/Places Card/./a/../b.jpg"))).unwrap(), root.join("b.jpg"));
         // What is moved: in the library, not one of its places itself, nothing hidden.
-        assert!(movable(root, Path::new("/Volumes/Other/Sorted/2026/c.jpg")).is_ok());
-        assert!(movable(root, Path::new("/Volumes/Places Card/Kept")).is_ok());
+        assert!(movable(root, Path::new(&abs("/Volumes/Other/Sorted/2026/c.jpg"))).is_ok());
+        assert!(movable(root, Path::new(&abs("/Volumes/Places Card/Kept"))).is_ok());
         for p in ["/Volumes/Places Card", "/Volumes/Places Card/x/..", "/Volumes/Other/Sorted", "/Volumes/Places Card/.vault", "/Volumes/Places Card/a/.quire.originals/b.jpg", "/Volumes/Other/Sorted/.hidden.jpg", "/etc/passwd"] {
-            assert!(movable(root, Path::new(p)).is_err(), "{p}");
+            assert!(movable(root, Path::new(&abs(p))).is_err(), "{p}");
         }
         // Another library's places are not this one's.
-        assert!(in_library(Path::new("/Volumes/Another"), Path::new("/Volumes/Other/Sorted/c.jpg")).is_err());
+        assert!(in_library(Path::new(&abs("/Volumes/Another")), Path::new(&abs("/Volumes/Other/Sorted/c.jpg"))).is_err());
     }
 
     #[test]
     fn a_place_handed_to_a_command_is_reachable_before_the_library_is_saved() {
-        let root = Path::new("/Volumes/Learning Card");
+        let root = PathBuf::from(abs("/Volumes/Learning Card"));
+        let root = root.as_path();
         let mut lib = Library::default();
-        lib.targets.push(Target { id: "t".into(), name: "Out".into(), path: "/Volumes/Learning Other/Sorted".into(), hotkey: "1".into(), bucket: false });
+        lib.targets.push(Target { id: "t".into(), name: "Out".into(), path: abs("/Volumes/Learning Other/Sorted"), hotkey: "1".into(), bucket: false });
         remember_places(root, &lib.places());
         // A target just added outside the library, sent with a scan: only its places, as JSON.
-        let sent: LibraryPlaces = serde_json::from_str(r#"{"targets":[{"id":"n","name":"New","path":"/Volumes/Third/New","hotkey":"2"}]}"#).unwrap();
+        let sent: LibraryPlaces = serde_json::from_value(serde_json::json!({ "targets": [{ "id": "n", "name": "New", "path": abs("/Volumes/Third/New"), "hotkey": "2" }] })).unwrap();
         assert_eq!(sent.trash_dir, DEFAULT_TRASH_DIR, "the library file's default");
-        assert!(in_library(root, Path::new("/Volumes/Third/New/a.jpg")).is_err());
+        assert!(in_library(root, Path::new(&abs("/Volumes/Third/New/a.jpg"))).is_err());
         learn_places(root, &sent);
-        assert!(in_library(root, Path::new("/Volumes/Third/New/a.jpg")).is_ok(), "listed at once");
-        assert!(in_library(root, Path::new("/Volumes/Learning Other/Sorted/b.jpg")).is_ok(), "the others are kept");
+        assert!(in_library(root, Path::new(&abs("/Volumes/Third/New/a.jpg"))).is_ok(), "listed at once");
+        assert!(in_library(root, Path::new(&abs("/Volumes/Learning Other/Sorted/b.jpg"))).is_ok(), "the others are kept");
         // The whole library is read as its places too; saving or loading it again says which there are.
         let whole: LibraryPlaces = serde_json::from_str(&serde_json::to_string(&lib).unwrap()).unwrap();
         assert_eq!(whole.targets.len(), 1);
         remember_places(root, &whole);
-        assert!(in_library(root, Path::new("/Volumes/Third/New/a.jpg")).is_err());
+        assert!(in_library(root, Path::new(&abs("/Volumes/Third/New/a.jpg"))).is_err());
     }
 }

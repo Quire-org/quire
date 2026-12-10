@@ -165,7 +165,7 @@ mod path_tests {
         jobctl::stop("move-paths-test");
         assert!(move_paths(&vs, &root, &[format!("{r}/a.jpg")], "Dest", &stopped.ctl).unwrap().is_empty());
         assert!(root.join("a.jpg").is_file());
-        assert_eq!(move_paths(&vs, &root, &[format!("{r}/x/../a.jpg")], "Dest", &jobctl::none()).unwrap(), [s(&root.join("Dest/a.jpg"))]);
+        assert_eq!(move_paths(&vs, &root, &[format!("{r}/x/../a.jpg")], "Dest", &jobctl::none()).unwrap(), [s(&root.join("Dest").join("a.jpg"))]);
         // A sort target the library keeps outside it: once the library names it, moved there.
         let mut lib = Library::default();
         lib.targets.push(library::Target { id: "s".into(), name: "Sorted".into(), path: s(&sorted), hotkey: "1".into(), bucket: false });
@@ -280,7 +280,7 @@ mod unread_tests {
         let places: LibraryPlaces = serde_json::from_value(serde_json::json!({ "albumRoots": [base.join("Out")] })).unwrap();
         let mut found: Vec<(String, u64)> = pdfs_in_library(&RwLock::new(None), &root, &places).into_iter().map(|p| (p.key, p.size)).collect();
         found.sort();
-        assert_eq!(found, [(base.join("Out/b.PDF").to_string_lossy().into_owned(), 4), ("Comics/a.pdf".to_string(), 4)]);
+        assert_eq!(found, [(base.join("Out").join("b.PDF").to_string_lossy().into_owned(), 4), ("Comics/a.pdf".to_string(), 4)]);
         let _ = fs::remove_dir_all(&base);
     }
 
