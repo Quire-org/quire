@@ -84,13 +84,25 @@ struct State {
     progress: Progress,
     /// The picture as the text tools see it, made on their first call.
     page: Option<text::Page>,
-    /// How much memory the module may take (`MAX_MEMORY`).
+    /// How much the module may take (`limits`).
     limits: StoreLimits,
 }
 
 /// The most memory a plugin's pipeline may grow to: as much as a 32-bit module can address, so a
 /// 64-bit one can't take the whole machine's.
 const MAX_MEMORY: usize = 4 << 30;
+
+/// The most functions a pipeline's table may hold: those it calls through a pointer (trait objects,
+/// callbacks), a few thousand in a large one.
+const MAX_TABLE: usize = 100_000;
+
+/// What one run may take, in all: a pipeline built with the SDK (a `cdylib` for
+/// `wasm32-unknown-unknown`) is one instance with one memory and one table, and imports neither, so
+/// the bounds on each are the bounds on the whole. One built with other tools may define a few tables
+/// (up to 8, each bounded). A module that defines more is refused when it starts.
+fn limits() -> StoreLimits {
+    StoreLimitsBuilder::new().instances(1).memories(1).memory_size(MAX_MEMORY).tables(8).table_elements(MAX_TABLE).build()
+}
 
 /// The longest a pipeline may run on a picture, in seconds (`Host::run`'s ticker counts them): less
 /// than the app waits for a page (30 minutes), so a pipeline that never ends is stopped and the engine,
@@ -138,8 +150,7 @@ impl Host {
             }
         };
         let device = device_for(request.cpu);
-        let limits = StoreLimitsBuilder::new().memory_size(MAX_MEMORY).build();
-        let state = State { request, device, kept: std::mem::take(&mut self.kept), last: Vec::new(), output: None, failed: None, started: std::time::Instant::now(), progress, page: None, limits };
+        let state = State { request, device, kept: std::mem::take(&mut self.kept), last: Vec::new(), output: None, failed: None, started: std::time::Instant::now(), progress, page: None, limits: limits() };
         let mut store = Store::new(&engine, state);
         store.limiter(|s| &mut s.limits);
         store.set_epoch_deadline(MAX_RUN);
@@ -433,7 +444,31 @@ fn inpaint(state: &mut State, rgb: Vec<u8>, mask: Vec<u8>, width: u32, height: u
 
 #[cfg(test)]
 mod tests {
-    use super::{pack, unpack};
+    use super::{limits, pack, unpack};
+    use wasmtime::{Engine, Instance, Module, Store};
+
+    /// Starts a module made of these sections under a run's limits.
+    fn start(sections: &[u8]) -> bool {
+        let engine = Engine::default();
+        let Ok(module) = Module::new(&engine, [&b"\0asm\x01\0\0\0"[..], sections].concat()) else { return false };
+        let mut store = Store::new(&engine, limits());
+        store.limiter(|l| l);
+        Instance::new(&mut store, &module, &[]).is_ok()
+    }
+
+    #[test]
+    fn a_run_takes_one_memory_and_a_few_bounded_tables() {
+        // A table of 10 functions and a memory of one page: what a pipeline has.
+        assert!(start(&[4, 4, 1, 0x70, 0, 10, 5, 3, 1, 0, 1]));
+        // Two tables (other tools make them), and eight; not nine.
+        assert!(start(&[4, 7, 2, 0x70, 0, 1, 0x70, 0, 1]));
+        let tables = |n: u8| [vec![4, 1 + 3 * n, n], [0x70, 0, 1].repeat(n as usize)].concat();
+        assert!(start(&tables(8)));
+        assert!(!start(&tables(9)));
+        // Two memories, a table of 200,000.
+        assert!(!start(&[5, 5, 2, 0, 1, 0, 1]));
+        assert!(!start(&[4, 6, 1, 0x70, 0, 0xC0, 0x9A, 0x0C]));
+    }
 
     /// Tensors as a pipeline gives them: a count, then each one's rank, sizes and values.
     fn given(shape: &[i64], values: usize) -> Vec<u8> {

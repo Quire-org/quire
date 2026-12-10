@@ -685,6 +685,22 @@ input[type="range"] {
   background: var(--bg);
 }
 
+.m-welcome {
+  position: relative;
+}
+
+.m-welcome-settings {
+  position: absolute;
+  top: calc(8px + env(safe-area-inset-top));
+  right: calc(8px + env(safe-area-inset-right));
+}
+
+.m-welcome-activity {
+  position: absolute;
+  top: calc(8px + env(safe-area-inset-top));
+  left: calc(8px + env(safe-area-inset-left));
+}
+
 .m-welcome .brand {
   margin: 0;
 }
@@ -1799,7 +1815,11 @@ input[type="range"] {
   gap: 2px;
   align-items: center;
   min-width: 0;
+
+  /* A fixed height, so that only the rows near the view need making (People.tsx). */
+  height: 196px;
   padding: 4px 0;
+  overflow: hidden;
   color: var(--fg);
   font: inherit;
   text-align: center;

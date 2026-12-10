@@ -17,7 +17,7 @@ vi.mock("../lib/api", () => ({
       appUpdateDownload: async () => void be.calls.push("download"),
       appUpdateInstall: async () => void be.calls.push("install"),
       pluginCheckUpdates: async () => be.plugins,
-      pluginUpdate: async (id: string, accept: boolean) => void be.calls.push(`plugin ${id} ${accept}`),
+      pluginUpdate: async (id: string, commit: string, accept: string[]) => void be.calls.push(`plugin ${id} ${commit} ${accept.length}`),
       pluginList: async () => [],
       libraryClaim: async (root: string) => {
         be.calls.push(`claim ${root}`);
@@ -97,7 +97,7 @@ describe("updates", () => {
   it("update the plugins asked for, and forget them as waiting", async () => {
     usePlugins.setState({ updates: { a: pluginUpdate("a"), c: pluginUpdate("c", ["network"]) } as never });
     await useUpdates.getState().updatePlugins(["a"]);
-    expect(be.calls).toEqual(["plugin a false"]);
+    expect(be.calls).toEqual(["plugin a c 0"]);
     expect(Object.keys(usePlugins.getState().updates)).toEqual(["c"]);
     expect(toasts()[0]).toBe("Updated A");
   });

@@ -477,7 +477,8 @@ describe("Home blocks for Find", () => {
   const saved = (id: string, pluginId: string, openedAt: number, fresh = 0) => ({ id, pluginId, platform: pluginId, site: null, name: `search ${id}`, view: { section: "search", query: id, option: "", author: null, tag: null }, mark: null, openedAt, fresh, more: false, checkedAt: null });
 
   it("Jump in starts with the two latest saved searches of each platform, and runs one on its own platform", async () => {
-    const { defaultSearches, runSaved } = await import("../home/blocks");
+    const { defaultSearches } = await import("../home/blocks");
+    const { runSaved } = await import("../home/findBlocks");
     const list = [saved("a", "p1", 1), saved("b", "p1", 3), saved("c", "p1", 2), saved("d", "p2", 1)];
     expect(defaultSearches(list)).toEqual(["b", "c", "d"]);
     const { useFind } = await import("../findStore");

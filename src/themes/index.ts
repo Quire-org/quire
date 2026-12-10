@@ -117,23 +117,34 @@ export function watchSystemMode(cb: () => void): () => void {
 
 /**
  * The look: a theme in a mode. Both go on the root (`data-theme`, `data-mode`), where every theme's
- * stylesheet reads them, and are remembered on this computer. The window's own chrome (the title
- * bar's traffic lights) follows the mode.
+ * stylesheet reads them. The window's own chrome (the title bar's traffic lights) follows the mode.
+ * Shown only: `keepLook` remembers one as the app's own.
  */
 export function applyLook(id: string, mode: Mode): ResolvedMode {
   const resolved = resolveMode(mode);
   document.documentElement.dataset.theme = id;
   document.documentElement.dataset.mode = resolved;
+  void import("@tauri-apps/api/window")
+    .then(({ getCurrentWindow }) => getCurrentWindow().setTheme?.(resolved))
+    .catch(() => {});
+  return resolved;
+}
+
+/** The app's own look, remembered on this computer: what shows before a library opens. */
+export function keepLook(id: string, mode: Mode) {
   try {
     localStorage.setItem(KEY, id);
     localStorage.setItem(MODE_KEY, mode);
   } catch {
     /* storage unavailable */
   }
-  void import("@tauri-apps/api/window")
-    .then(({ getCurrentWindow }) => getCurrentWindow().setTheme?.(resolved))
-    .catch(() => {});
-  return resolved;
+}
+
+/** The look a window starts in: the one its opener hands it (a board's window, its library's), or the app's own. */
+export function startLook(given: URLSearchParams): [string, Mode] {
+  const id = given.get("theme");
+  const mode = given.get("mode");
+  return [id && themes.some((t) => t.id === id) ? id : loadThemeId(), mode === "light" || mode === "dark" || mode === "system" ? mode : loadModeId()];
 }
 
 export function loadThemeId(): string {

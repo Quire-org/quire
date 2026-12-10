@@ -2,6 +2,7 @@ import { createContext, useContext, useEffect, useRef, type ReactNode } from "re
 import { createPortal } from "react-dom";
 import { X } from "@phosphor-icons/react";
 import { cue } from "../lib/sounds";
+import { giveFocusBack, trapTab, useLayer } from "./layers";
 
 /** Inside a Settings page, a dialog shows as the page's body: no backdrop, title or Esc of its own. */
 export const AsPage = createContext(false);
@@ -25,20 +26,29 @@ export function Modal({
     return () => cue("close");
   }, [asPage]);
   const backdrop = useRef<HTMLDivElement>(null);
-  // Modals close on Escape regardless of which screen is behind them; one opened over another, only the one on top.
+  // What had focus before the dialog opened (read while rendering, before an autofocused field takes it).
+  const before = useRef<Element | null>(asPage ? null : document.activeElement);
+  const isTop = useLayer(!asPage);
+  useEffect(() => {
+    if (asPage) return;
+    const back = before.current;
+    return () => giveFocusBack(back);
+  }, [asPage]);
+  // Modals close on Escape regardless of which screen is behind them; with a menu or another dialog
+  // opened over one, only the one on top reacts, whichever listener runs first.
   useEffect(() => {
     if (asPage) return;
     const onKey = (e: KeyboardEvent) => {
-      const all = document.querySelectorAll(".modal-backdrop");
-      if (e.key === "Escape" && all[all.length - 1] === backdrop.current) {
+      if (!isTop()) return;
+      if (e.key === "Escape") {
         // Only the modal reacts; screen-level Escape handlers on window must not fire too.
         e.stopImmediatePropagation();
         onClose();
-      }
+      } else trapTab(e, backdrop.current);
     };
     window.addEventListener("keydown", onKey, true);
     return () => window.removeEventListener("keydown", onKey, true);
-  }, [onClose, asPage]);
+  }, [onClose, asPage, isTop]);
 
   // A dialog it opens is a dialog again.
   if (asPage) return <AsPage.Provider value={false}><div className="modal-body settings-embed">{children}</div></AsPage.Provider>;

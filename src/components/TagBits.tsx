@@ -5,6 +5,9 @@ import { Thumb } from "./Thumb";
 import { Select } from "./Select";
 import { useCoverUrl } from "../scrapbook/pictures";
 import { ask } from "./Confirm";
+import { isEnter } from "../lib/hotkeys";
+import { exactTag } from "../lib/tagPick";
+import { fold } from "../lib/names";
 import { useStore } from "../store";
 import { allTags, conflictsOf, descendantsOf, nameOf, treeOfType, typeOf, useTags, type Suggestion } from "../tagsStore";
 import type { MediaItem } from "../lib/types";
@@ -41,9 +44,10 @@ export function TagCard({ id, name, count, covers, onOpen, onMenu }: { id: strin
 /** Pick one of the known tags, with a filter; for merging, bundling and rules. */
 export function MergePicker({ label, tags, onPick, onNew }: { label: string; tags: string[]; onPick: (id: string) => void; onNew?: (name: string) => void }) {
   const [q, setQ] = useState("");
-  const matches = tags.filter((id) => id.toLowerCase().includes(q.toLowerCase())).slice(0, 8);
+  const matches = tags.filter((id) => fold(id).includes(fold(q))).slice(0, 8);
   const typed = q.trim().replace(/\//g, " ");
-  const exact = matches.some((id) => id.toLowerCase() === q.trim().toLowerCase() || id.toLowerCase().endsWith(`/${q.trim().toLowerCase()}`));
+  // Looked for in the whole list: what was typed may sort past the eight shown.
+  const exact = exactTag(tags, q);
   const canNew = !!onNew && !!typed && !exact;
   return (
     <>
@@ -54,9 +58,11 @@ export function MergePicker({ label, tags, onPick, onNew }: { label: string; tag
         value={q}
         onChange={(e) => setQ(e.target.value)}
         onKeyDown={(e) => {
-          if (e.key !== "Enter") return;
-          if (matches[0] && (!canNew || exact)) onPick(matches[0]);
+          if (!isEnter(e)) return;
+          // The tag named what was typed, else (when a new one can't be made) the top entry.
+          if (exact) onPick(exact);
           else if (canNew) onNew!(typed);
+          else if (matches[0]) onPick(matches[0]);
         }}
       />
       <div className="chips">
@@ -187,15 +193,31 @@ export async function moveTagInto(id: string, type: string): Promise<void> {
   warnConflicts(type);
 }
 
-/** Renames a tag; a name taken in its folder is a merge, once that is confirmed. */
-export async function renameTagTo(id: string, name: string): Promise<void> {
+/** Renames a tag; a name taken in its folder is a merge, once that is confirmed. The new id, or null when nothing was renamed. */
+export async function renameTagTo(id: string, name: string): Promise<string | null> {
   const t = useTags.getState();
   const d = t.data;
   const clean = name.trim().replace(/\//g, " ");
-  if (!d || !clean || clean === nameOf(id)) return;
+  if (!d || !clean || clean === nameOf(id)) return null;
   const to = `${typeOf(id)}/${clean}`;
-  if (allTags(d).includes(to) && !(await ask({ title: "Merge tags", message: <><b>{typeOf(id)}</b> has a <b>{clean}</b> already. Merge <b>{nameOf(id)}</b> into it?</>, confirm: "Merge" }))) return;
+  if (allTags(d).includes(to) && !(await ask({ title: "Merge tags", message: <><b>{typeOf(id)}</b> has a <b>{clean}</b> already. Merge <b>{nameOf(id)}</b> into it?</>, confirm: "Merge" }))) return null;
   t.renameTag(id, to);
+  return to;
+}
+
+/** A tagger's word taken as one of your tags (the same thing), once that is confirmed: from then on it counts as that tag. */
+export async function adoptInto(word: string, into: string): Promise<boolean> {
+  if (!(await ask({ title: "Add as the same thing", message: <>Take <b>{word.replace(/_/g, " ")}</b> as <b>{into}</b>? What the tagger finds as {word.replace(/_/g, " ")} is then offered for {nameOf(into)}.</>, confirm: "Add" }))) return false;
+  useTags.getState().adoptAuto(word, into);
+  return true;
+}
+
+/** Merges a tag into another, once that is confirmed: it can't be undone, and the first tag goes. */
+export async function mergeTagInto(id: string, into: string): Promise<boolean> {
+  if (id === into) return false;
+  if (!(await ask({ title: "Merge tags", message: <>Merge <b>{id}</b> into <b>{into}</b>? Everything carrying it carries <b>{nameOf(into)}</b> instead, and <b>{nameOf(id)}</b> goes. This can't be undone.</>, confirm: "Merge", safeDefault: true }))) return false;
+  useTags.getState().mergeTags(id, into);
+  return true;
 }
 
 /** Two tags as one in filters: into a bundle either is in already, else a new one under the first's name. */

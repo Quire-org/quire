@@ -271,11 +271,25 @@ pub fn forget(ctx: &mut Ctx, gone: Vec<String>) -> Result<(), String> {
     }
     let _one = changing();
     let mut v = load(ctx)?;
+    // An exact copy still in the library (one in another album, say) still reverts: its link and the
+    // original kept for it stay. Only files of a fingerprint's size are read.
+    let files = ctx.list_files(&ctx.root, &[]);
+    let still_here = |ctx: &Ctx, fp: &str| {
+        let size = fp.split_once('-').and_then(|(size, _)| u64::from_str_radix(size, 16).ok());
+        files.iter().filter(|f| Some(f.size) == size).any(|f| ctx.fingerprint(&f.path).is_ok_and(|x| x == fp))
+    };
     let mut todo = gone;
     let mut changed = false;
     while let Some(fp) = todo.pop() {
+        if still_here(ctx, &fp) {
+            continue;
+        }
         let Some(link) = v.links.remove(&fp) else { continue };
         changed = true;
+        // The original is still wanted by another version made from it, or a copy of it is here.
+        if v.links.values().any(|l| l.from == link.from) || still_here(ctx, &link.from) {
+            continue;
+        }
         let kept = kept_files(ctx, &link.from);
         if kept.is_empty() {
             continue;
@@ -444,6 +458,15 @@ mod tests {
         let mid = replace(&mut ctx, std::slice::from_ref(&first), &second, b"cropped clean page", &trash);
         assert_eq!(kept(&ctx).originals, 2);
         let gone = ctx.fingerprint(&second).unwrap();
+        // An exact copy of it elsewhere in the library: nothing goes while that is there.
+        fs::create_dir_all(r.join("Other")).unwrap();
+        fs::copy(&second, r.join("Other/copy.png")).unwrap();
+        fs::remove_file(&second).unwrap();
+        forget(&mut ctx, vec![gone.clone()]).unwrap();
+        assert!(kept_dir(&r, &orig).exists() && kept_dir(&r, &mid).exists());
+        assert_eq!(load(&ctx).unwrap().links.len(), 2);
+        // The copy deleted too: all of it goes.
+        fs::remove_file(r.join("Other/copy.png")).unwrap();
         forget(&mut ctx, vec![gone]).unwrap();
         assert!(!kept_dir(&r, &orig).exists() && !kept_dir(&r, &mid).exists());
         assert!(load(&ctx).unwrap().links.is_empty());

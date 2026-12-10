@@ -71,7 +71,6 @@
 }
 [data-theme="cozy"] .thumb:hover {
   outline-color: var(--accent);
-  box-shadow: var(--glow);
 }
 [data-theme="cozy"] .rating-seg {
   border-radius: 6px;
@@ -135,7 +134,7 @@
 
 /*
  * Cozy's page: a dotted journal page under lamplight, a sprig of sage drawn in one corner and one of
- * rose in the other. Quiet enough that the pictures, and the little plant and mug, stay first.
+ * rose in the other. Quiet enough that the pictures, and the little mug and cat, stay first.
  */
 [data-theme="cozy"] body {
   background:

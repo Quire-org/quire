@@ -9,6 +9,8 @@ import { PART, albumsWhole, dayOf, exactCopies, filedFolder, folderName, folderU
 import { folderLabel, useOwnFolders } from "./OwnFolderPicker";
 import { useVersions } from "../versionsStore";
 import { naturalCompare } from "../lib/format";
+import { isEnter } from "../lib/hotkeys";
+import { wasStopped } from "../lib/jobs";
 
 type Into = "bucket" | "album";
 type Step = { at: "choose" } | { at: "looking" } | { at: "review"; incoming: Incoming[]; dupes: Duplicate[] } | { at: "importing" } | { at: "done"; folders: string[]; count: number };
@@ -31,6 +33,14 @@ const day = (s: string) => {
  */
 /** A PDF: it comes in as an album, never as a picture. */
 const isPdf = (path: string) => /\.pdf$/i.test(path);
+
+/** What an import says when it ends: how many came in, how many couldn't be brought in, how many were left out as duplicates. */
+export function importedLine(count: number, failed: number, duplicates: number): { text: string; tone: "ok" | "warn" } {
+  const files = (n: number) => `${n} file${n === 1 ? "" : "s"}`;
+  const left = duplicates ? `${duplicates} duplicate${duplicates === 1 ? "" : "s"} left out` : "";
+  if (!failed) return { text: `Imported ${files(count)}${left ? `, ${left}` : ""}`, tone: "ok" };
+  return { text: `Imported ${files(count)}; ${failed} couldn't be brought in${left ? `, ${left}` : ""}`, tone: "warn" };
+}
 
 export function ImportDialog() {
   const req = useStore((x) => x.importOpen);
@@ -205,17 +215,18 @@ export function ImportDialog() {
       const extra = dupes.filter((d) => !keep.has(d.path) && inside.has(d.path)).map((d) => d.path);
       if (trashDupes && extra.length) {
         const trash = `${root}/${s.library.trashDir}`;
-        const went = await api.fsMove(root, extra, trash);
+        const went = await api.fsMove(root, extra, trash, "Import");
         s.relocatePaths(extra.map((p, i) => [p, went[i]] as [string, string]).filter(([, to]) => !!to));
       }
       useStore.setState({ allStale: true, albumsLoaded: false });
       await s.rescan(true);
       const count = placed.filter(Boolean).length;
-      s.toast(`Imported ${count} file${count === 1 ? "" : "s"}${skipped.size ? `, ${skipped.size} duplicate${skipped.size === 1 ? "" : "s"} left out` : ""}`, "ok");
+      const said = importedLine(count, plan.length - count, skipped.size);
+      s.toast(said.text, said.tone);
       ran.current = true;
       if (!settle()) setStep({ at: "done", folders: [...new Set(plan.map((p) => p.dest))], count });
     } catch (e) {
-      s.toast(`Import stopped: ${String(e)}`, "error");
+      s.toast(`Import stopped: ${String(e).replace(/^Error: /, "")}`, wasStopped(e) ? "warn" : "error");
       if (!settle()) setStep({ at: "choose" });
     }
   };
@@ -301,7 +312,7 @@ export function ImportDialog() {
                         title="Professional, Private…"
                       />
                     )}
-                    <input className="input" placeholder={buckets.length ? "or a new one" : "Name the first bucket: Private, Professional…"} value={newBucket} onChange={(e) => setNewBucket(e.target.value)} onKeyDown={(e) => e.key === "Enter" && void makeBucket()} />
+                    <input className="input" placeholder={buckets.length ? "or a new one" : "Name the first bucket: Private, Professional…"} value={newBucket} onChange={(e) => setNewBucket(e.target.value)} onKeyDown={(e) => isEnter(e) && void makeBucket()} />
                     <button className="btn sm" disabled={!folderName(newBucket)} onClick={() => void makeBucket()}>
                       <Plus /> Add
                     </button>

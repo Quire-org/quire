@@ -31,3 +31,35 @@ export function justify(ratios: number[], width: number, target: number, gap: nu
 export function ratioOf(width: number, height: number): number {
   return width > 0 && height > 0 ? Math.min(3, Math.max(0.33, width / height)) : 0.75;
 }
+
+/**
+ * The rows of equal height in view (and `overscan` rows past it each way), so a long list makes only
+ * those. `top` is how far the list has scrolled, measured from where the rows begin.
+ */
+export function visibleRows(top: number, height: number, stride: number, rows: number, overscan: number): { first: number; last: number } {
+  const s = Math.max(1, stride);
+  const first = Math.max(0, Math.floor(top / s) - overscan);
+  const last = Math.min(rows, Math.ceil((top + height) / s) + overscan);
+  const from = Math.min(first, rows);
+  return { first: from, last: Math.max(from, last) };
+}
+
+/**
+ * The tiles of a masonry in view, found by bisection instead of looking at every one. Tiles are in the
+ * order they were placed, each in the shortest column, so their tops only ever go down (give or take the
+ * half pixel the placing forgives); `tallest` bounds how far above `from` a tile can start and still reach it.
+ * Returns the range `[start, end)`; a few at its edges may be just outside, which costs nothing.
+ */
+export function visibleSpan(tops: ArrayLike<number>, tallest: number, from: number, to: number): { start: number; end: number } {
+  const firstAtLeast = (y: number) => {
+    let lo = 0;
+    let hi = tops.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (tops[mid] < y) lo = mid + 1;
+      else hi = mid;
+    }
+    return lo;
+  };
+  return { start: firstAtLeast(from - tallest - 1), end: firstAtLeast(to + 1) };
+}

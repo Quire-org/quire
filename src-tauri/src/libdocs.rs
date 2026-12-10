@@ -122,10 +122,38 @@ fn plain_file(name: &str, kind: Kind) -> String {
 /// the one in the clear is from before the vault (an earlier version's move left it behind, and the
 /// vault's own was made since, empty or remade), so it comes back and the vault's is kept aside.
 /// Nothing is written in the clear beside a vault any more (see `fsx::LOCKED`). The library file,
-/// what was seen, the cache and the snapshot stay the vault's (those it always took in, or ones
-/// remade as the library is used), the one in the clear kept aside.
+/// what was seen, the cache, the snapshot and the session token stay the vault's (those it always
+/// took in, or ones remade as the library is used), the one in the clear kept aside.
 fn theirs_win(name: &str) -> bool {
-    !matches!(name, "library" | "history" | "cache" | "snapshot" | "views") && !name.ends_with(".broken")
+    !matches!(name, "library" | "history" | "cache" | "snapshot" | "views" | "session") && !name.ends_with(".broken")
+}
+
+/// How old a half-written save (`fsx::write_atomic`'s `….tmp`) must be to be swept: one being
+/// written now is never touched.
+const STALE_SAVE: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Half-written saves an app that stopped mid-write left beside the library and its scrapbook
+/// pictures: never read, they would only pile up (and one beside a vault may hold a document in
+/// the clear).
+pub fn sweep_stale_saves(root: &Path) {
+    for dir in [root.to_path_buf(), root.join(BLOBS_DIR)] {
+        for e in fs::read_dir(&dir).into_iter().flatten().flatten() {
+            let name = e.file_name().to_string_lossy().into_owned();
+            let ours = dir != root || name.starts_with(PREFIX);
+            let old = e.metadata().ok().filter(|m| m.is_file()).and_then(|m| m.modified().ok()).and_then(|t| t.elapsed().ok()).is_some_and(|age| age > STALE_SAVE);
+            if ours && old && is_save_in_progress(&name) {
+                let _ = fs::remove_file(e.path());
+            }
+        }
+    }
+}
+
+/// `<name>.<pid>.<n>.tmp`, as `fsx::write_atomic` names them.
+fn is_save_in_progress(name: &str) -> bool {
+    let Some(rest) = name.strip_suffix(".tmp") else { return false };
+    let mut parts = rest.rsplitn(3, '.');
+    let (Some(n), Some(pid), Some(_)) = (parts.next(), parts.next(), parts.next()) else { return false };
+    [n, pid].iter().all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
 }
 
 /// A free name to keep a document aside under: `<name>.<why>`, numbered when taken.
@@ -155,6 +183,7 @@ fn aside_blob(v: &Vault, name: &str) -> String {
 /// the clear once it is in. Into a vault that already has its own of some (one opening with what an
 /// earlier version left out), see `theirs_win`: nothing is dropped, whichever stays in use.
 pub fn move_in(v: &Vault, root: &Path) -> Result<Moved, String> {
+    sweep_stale_saves(root);
     let mut m = Moved::default();
     for d in plain_docs(root) {
         let bytes = fs::read(&d.path).map_err(|e| format!("read {}: {e}", d.path.display()))?;
@@ -202,7 +231,23 @@ pub fn move_in(v: &Vault, root: &Path) -> Result<Moved, String> {
 
 /// Every document and scrapbook picture in the vault, back in the clear beside the library (as the
 /// vault is taken apart). One already there in the clear is kept, renamed `….leftover`. How many.
+/// One that fails (the drive full) takes back what came out before it: nothing of the vault is left
+/// in the clear beside it, and the files kept aside get their names again.
 pub fn move_out(v: &Vault, root: &Path) -> Result<usize, String> {
+    let mut written: Vec<(PathBuf, Option<PathBuf>)> = vec![];
+    let out = write_out(v, root, &mut written);
+    if out.is_err() {
+        for (p, aside) in written.iter().rev() {
+            let _ = fs::remove_file(p);
+            if let Some(a) = aside {
+                let _ = fs::rename(a, p);
+            }
+        }
+    }
+    out
+}
+
+fn write_out(v: &Vault, root: &Path, written: &mut Vec<(PathBuf, Option<PathBuf>)>) -> Result<usize, String> {
     let mut n = 0;
     for (name, log) in v.meta_docs() {
         let (bytes, kind) = if log {
@@ -224,10 +269,14 @@ pub fn move_out(v: &Vault, root: &Path) -> Result<usize, String> {
             (bytes, kind)
         };
         let p = root.join(plain_file(&name, kind));
+        let mut aside = None;
         if p.exists() {
             let file = p.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default();
-            fs::rename(&p, p.with_file_name(format!("{file}.leftover"))).map_err(|e| e.to_string())?;
+            let a = p.with_file_name(format!("{file}.leftover"));
+            fs::rename(&p, &a).map_err(|e| e.to_string())?;
+            aside = Some(a);
         }
+        written.push((p.clone(), aside));
         crate::fsx::write_atomic(&p, &bytes)?;
         n += 1;
     }
@@ -237,7 +286,9 @@ pub fn move_out(v: &Vault, root: &Path) -> Result<usize, String> {
     }
     for name in names {
         if let Some(bytes) = v.read_blob(&name)? {
-            crate::fsx::write_atomic(&root.join(BLOBS_DIR).join(&name), &bytes)?;
+            let p = root.join(BLOBS_DIR).join(&name);
+            written.push((p.clone(), None));
+            crate::fsx::write_atomic(&p, &bytes)?;
             n += 1;
         }
     }
@@ -310,6 +361,8 @@ mod tests {
         // Taken apart: all of it back in the clear, read as before.
         let n = move_out(&v, &root).unwrap();
         assert!(n >= 13, "{n}");
+        // Nothing is read in the clear beside a vault: as Remove vault does, its folder goes first.
+        fs::remove_dir_all(root.join(".vault")).unwrap();
         assert_eq!(read_all(&root, None), before);
         assert_eq!(fs::read(root.join(LIBRARY_FILE)).unwrap(), br#"{"version":1,"ratings":{"a.jpg":5}}"#);
         assert_eq!(fs::read(root.join(".quire.home.broken")).unwrap(), b"{ not json");
@@ -357,6 +410,40 @@ mod tests {
         // Opening again finds nothing more to do.
         let again = move_in(&v, &root).unwrap();
         assert!(again.documents.is_empty() && again.restored.is_empty() && again.aside.is_empty() && again.pictures == 0);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn half_written_saves_left_behind_are_swept_and_fresh_ones_kept() {
+        let root = tmp("stale");
+        fs::create_dir_all(root.join(BLOBS_DIR)).unwrap();
+        let long_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+        let files = [".quire.tags.json.12.0.tmp", ".quire.json.99.3.tmp", ".quire.scrapbook/sticker-b2.png.7.1.tmp", "photo.jpg.12.0.tmp", ".quire.notes.tmp", ".quire.tags.json"];
+        for f in files {
+            let file = fs::File::create(root.join(f)).unwrap();
+            file.set_modified(long_ago).unwrap();
+        }
+        fs::write(root.join(".quire.home.json.12.4.tmp"), b"being written").unwrap();
+        sweep_stale_saves(&root);
+        let gone = |f: &str| !root.join(f).exists();
+        assert!(gone(".quire.tags.json.12.0.tmp") && gone(".quire.json.99.3.tmp") && gone(".quire.scrapbook/sticker-b2.png.7.1.tmp"));
+        // Not the app's, not named as a save is, a document, and one being written now: kept.
+        assert!(!gone("photo.jpg.12.0.tmp") && !gone(".quire.notes.tmp") && !gone(".quire.tags.json") && !gone(".quire.home.json.12.4.tmp"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn documents_that_cant_all_come_out_take_back_what_did() {
+        let root = tmp("out-fails");
+        let v = Vault::create(&root, "a long enough passphrase").unwrap();
+        v.write_meta("tags", br#"{"tags":["sky"]}"#).unwrap();
+        v.write_blob("sticker-b2.png", b"PNG sticker").unwrap();
+        fs::write(root.join(".quire.tags.json"), b"an earlier one").unwrap();
+        // The pictures' folder can't be made: a file has its name.
+        fs::write(root.join(BLOBS_DIR), b"in the way").unwrap();
+        assert!(move_out(&v, &root).is_err());
+        assert_eq!(fs::read(root.join(".quire.tags.json")).unwrap(), b"an earlier one");
+        assert!(!root.join(".quire.tags.json.leftover").exists());
         let _ = fs::remove_dir_all(&root);
     }
 }

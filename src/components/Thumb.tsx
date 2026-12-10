@@ -118,13 +118,14 @@ export function Thumb({
  */
 function useThumbSrc(item: MediaItem, width: () => number, visible = true): [string | null, () => void] {
   const root = useStore((s) => s.root);
-  const [url, setUrl] = useState<string | null>(null);
+  // What it was made for goes with the address, so a tile given another item shows nothing until its own comes (and renders once, not twice).
+  const [got, setGot] = useState<{ of: string; url: string } | null>(null);
   // A thumbnail the backend couldn't make: the original instead.
   const [full, setFull] = useState(false);
+  const of = `${item.kind}|${item.primary}|${item.vaultId ?? ""}|${item.modified}|${root}|${full}`;
   useEffect(() => {
     if (!visible) return;
     let alive = true;
-    setUrl(null);
     const small = !full && root && canThumb(item);
     const p = small
       ? Promise.resolve(thumbUrl(root, item, width()))
@@ -133,11 +134,13 @@ function useThumbSrc(item: MediaItem, width: () => number, visible = true): [str
         : item.kind === "raw"
           ? rawPreviewUrl(item.primary)
           : videoPoster(mediaUrl(item));
-    p.then((u) => alive && setUrl(u)).catch(() => {});
+    p.then((url) => alive && setGot({ of, url })).catch(() => {});
     return () => {
       alive = false;
     };
-  }, [visible, item.kind, item.primary, item.modified, root, full]); // eslint-disable-line react-hooks/exhaustive-deps
+    // `of` is what of the item and root the address is made from; width() is the tile's as it is asked.
+  }, [visible, of]); // eslint-disable-line react-hooks/exhaustive-deps
+  const url = visible && got?.of === of ? got.url : null;
   return [url, () => void (url && (url.startsWith("thumb:") || url.includes("thumb.localhost")) && setFull(true))];
 }
 

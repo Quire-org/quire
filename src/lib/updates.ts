@@ -3,9 +3,10 @@
  * library opens if that is turned on (off at first, as checking goes online). What is found waits there:
  * the app's new version is downloaded when asked, as a job in Activity, and put in place with a
  * restart once nothing is running; plugins whose update asks for nothing new update together.
- * The setting is kept with the library (see librarySettings).
+ * The setting is the open library's, or the app's own on this computer (see settingsHome).
  */
 import { create } from "zustand";
+import { keptByApp, settingChanged } from "./settingsHome";
 import { api } from "./api";
 import { steppedJob, useJobs } from "./jobs";
 import { flushAll } from "./pending";
@@ -68,12 +69,14 @@ export const useUpdates = create<UpdatesState>((set, get) => ({
 
   setAuto(on) {
     set({ auto: on });
-    try {
-      localStorage.setItem(KEY, JSON.stringify({ auto: on }));
-    } catch {
-      /* kept for this run only */
+    if (keptByApp()) {
+      try {
+        localStorage.setItem(KEY, JSON.stringify({ auto: on }));
+      } catch {
+        /* kept for this run only */
+      }
     }
-    useStore.getState().keepSettings({ updates: { auto: on } });
+    settingChanged({ updates: { auto: on } });
   },
 
   async loadBuild() {
@@ -136,7 +139,10 @@ export const useUpdates = create<UpdatesState>((set, get) => ({
         if (!(await gate.pass())) break;
         job.update({ detail: names(id) });
         try {
-          await api.pluginUpdate(id, false);
+          // The update as it was found, with nothing new allowed: one that changed since is refused.
+          const found = usePlugins.getState().updates[id]?.update;
+          if (!found) throw new Error("no update was found for it");
+          await api.pluginUpdate(id, found.commit, []);
           done.push(names(id));
           const rest = { ...usePlugins.getState().updates };
           delete rest[id];

@@ -3,6 +3,7 @@ import { createPortal } from "react-dom";
 import { CaretDown, Minus, Plus, X } from "@phosphor-icons/react";
 import { useTags } from "../tagsStore";
 import { useFloating } from "./floating";
+import { useLayer } from "./layers";
 
 /** Tags an item must carry (any or all of them) and tags it must not (any or all of them). */
 export interface TagQuery {
@@ -41,6 +42,7 @@ export function TagFilter({ value, onChange }: { value: TagQuery; onChange: (pat
   const btn = useRef<HTMLButtonElement>(null);
   const pop = useRef<HTMLDivElement>(null);
   useFloating(btn, pop, open);
+  const isTop = useLayer(open);
   useEffect(() => {
     void useTags.getState().load();
   }, []);
@@ -51,14 +53,19 @@ export function TagFilter({ value, onChange }: { value: TagQuery; onChange: (pat
       if (pop.current?.contains(t) || btn.current?.contains(t)) return;
       setOpen(false);
     };
-    const onKey = (e: KeyboardEvent) => e.key === "Escape" && setOpen(false);
+    // Esc closes the list and goes no further: the screen behind must not leave too.
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== "Escape" || !isTop()) return;
+      e.stopImmediatePropagation();
+      setOpen(false);
+    };
     window.addEventListener("pointerdown", onDown, true);
     window.addEventListener("keydown", onKey, true);
     return () => {
       window.removeEventListener("pointerdown", onDown, true);
       window.removeEventListener("keydown", onKey, true);
     };
-  }, [open]);
+  }, [open, isTop]);
   const all = useMemo(() => {
     if (!d) return [] as string[];
     const bundles = Object.keys(d.bundles ?? {}).map((n) => `bundle:${n}`);
@@ -101,7 +108,7 @@ export function TagFilter({ value, onChange }: { value: TagQuery; onChange: (pat
       )}
       {open &&
         createPortal(
-          <div ref={pop} className="tag-filter-pop panel">
+          <div ref={pop} className="tag-filter-pop panel" data-layer>
             <input className="input" autoFocus placeholder="Find a tag…" value={q} onChange={(e) => setQ(e.target.value)} />
             <div className="side-row small">
               <span className="dim grow">Needs</span>

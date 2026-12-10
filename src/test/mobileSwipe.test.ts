@@ -81,6 +81,33 @@ describe("suggestions swiped on a phone", () => {
     root.unmount();
   });
 
+  it("a held key, or a second finger, is not a second answer", async () => {
+    useStore.setState({ root: "/vol" } as never);
+    const said: [string, boolean][] = [];
+    const cards = ["a", "b", "c"].map((id) => ({ id, item: pic(`${id}.jpg`), caption: `Is this ${id}?` }));
+    const root = await mount(createElement(SwipeDeck, { title: "Rin", cards, onAnswer: (id, yes) => void said.push([id, yes]), onUndo: () => {}, onClose: () => {} }));
+    const key = (repeat: boolean) => act(async () => void window.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight", repeat, bubbles: true })));
+    await key(false);
+    await key(true);
+    await key(true);
+    expect(said).toEqual([["a", true]]);
+    // The next key is for the next card, which the listener bound once still finds.
+    await key(false);
+    expect(said).toEqual([["a", true], ["b", true]]);
+    // A second finger down while the first drags is ignored: lifting it does not answer.
+    const card = document.body.querySelector(".swipe-card:not(.next):not(.off)") as HTMLElement;
+    const fire = (type: string, x: number, id: number) => act(async () => void card.dispatchEvent(Object.assign(new MouseEvent(type, { bubbles: true, clientX: x, clientY: 10 }), { pointerId: id })));
+    await fire("pointerdown", 100, 1);
+    await fire("pointerdown", 100, 2);
+    await fire("pointermove", 260, 2);
+    await fire("pointerup", 260, 2);
+    expect(said).toHaveLength(2);
+    await fire("pointermove", 260, 1);
+    await fire("pointerup", 260, 1);
+    expect(said).toEqual([["a", true], ["b", true], ["c", true]]);
+    root.unmount();
+  });
+
   it("a person's page offers their suggested faces: a yes makes one theirs, a no keeps it from them", async () => {
     const face = (id: number) => ({ id, key: `in/${id}.jpg`, kind: "photo" as const, bbox: [0.1, 0.1, 0.3, 0.3] as [number, number, number, number], score: 0.9, size: 200 });
     const faces = [face(1), face(2), face(3), face(4)];

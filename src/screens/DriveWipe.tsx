@@ -91,8 +91,9 @@ function WipeConfirm({ kind, plan, root, onClose }: { kind: Kind; plan: WipePlan
     if (useJobs.getState().jobs.length) return void useStore.getState().toast("Something is still running in Activity: let it finish, or stop it, before wiping the drive.", "warn");
     onClose();
     const s = useStore.getState();
-    // Closed and locked first: nothing of the library is written while its drive is wiped.
-    await s.closeRoot();
+    // Closed and locked first: nothing of the library is written while its drive is wiped. Not
+    // closed (something couldn't be saved, said): no wipe.
+    if (!(await s.closeRoot())) return;
     await api.vaultLock().catch(() => {});
     try {
       const r = await api.wipeDrive(root, whole, name);

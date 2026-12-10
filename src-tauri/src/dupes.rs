@@ -31,9 +31,18 @@ pub struct ImageHash {
 const CHUNK: usize = 1024 * 1024;
 
 pub fn file_fingerprint(path: &Path) -> Result<String, String> {
-    let mut f = File::open(path).map_err(|e| e.to_string())?;
+    let (size, read_at) = file_reader(path)?;
+    fingerprint_with(size, read_at)
+}
+
+/// A way to read a file at any offset: as much as fits the buffer, less only at its end.
+pub type ReadAt<'a> = Box<dyn FnMut(u64, &mut [u8]) -> Result<usize, String> + 'a>;
+
+/// A file's size, and a way to read it at any offset.
+pub fn file_reader(path: &Path) -> Result<(u64, ReadAt<'static>), String> {
+    let mut f = File::open(path).map_err(|e| format!("read {}: {e}", path.display()))?;
     let size = f.metadata().map_err(|e| e.to_string())?.len();
-    fingerprint_with(size, |off, buf| {
+    Ok((size, Box::new(move |off, buf: &mut [u8]| {
         f.seek(SeekFrom::Start(off)).map_err(|e| e.to_string())?;
         let mut read = 0;
         while read < buf.len() {
@@ -44,12 +53,44 @@ pub fn file_fingerprint(path: &Path) -> Result<String, String> {
             read += n;
         }
         Ok(read)
-    })
+    })))
+}
+
+/// Whether two files hold the same bytes, every one of them compared (not a fingerprint's samples).
+pub fn same_files(a: &Path, b: &Path) -> Result<bool, String> {
+    let (size_a, read_a) = file_reader(a)?;
+    let (size_b, read_b) = file_reader(b)?;
+    same_bytes_with((size_a, read_a), (size_b, read_b))
+}
+
+/// Whether two random-access sources (size, read at an offset) hold the same bytes, read through side
+/// by side a piece at a time.
+pub fn same_bytes_with(a: (u64, impl FnMut(u64, &mut [u8]) -> Result<usize, String>), b: (u64, impl FnMut(u64, &mut [u8]) -> Result<usize, String>)) -> Result<bool, String> {
+    let ((size, mut read_a), (size_b, mut read_b)) = (a, b);
+    if size != size_b {
+        return Ok(false);
+    }
+    let (mut x, mut y) = (vec![0u8; CHUNK], vec![0u8; CHUNK]);
+    let mut off = 0;
+    while off < size {
+        let want = CHUNK.min((size - off) as usize);
+        let (n, m) = (read_a(off, &mut x[..want])?, read_b(off, &mut y[..want])?);
+        if n != want || m != want {
+            return Err("the file changed size while it was read".into());
+        }
+        if x[..n] != y[..n] {
+            return Ok(false);
+        }
+        off += n as u64;
+    }
+    Ok(true)
 }
 
 /// Fingerprint over any random-access source: size + hashed head, middle and tail chunks.
 pub fn fingerprint_with(size: u64, mut read_at: impl FnMut(u64, &mut [u8]) -> Result<usize, String>) -> Result<String, String> {
-    let mut h = std::collections::hash_map::DefaultHasher::new();
+    // SipHash-1-3 with zero keys: what the standard library's `DefaultHasher` was when these were first
+    // stored on drives. Its algorithm may change between Rust releases; these values must not.
+    let mut h = siphasher::sip::SipHasher13::new_with_keys(0, 0);
     size.hash(&mut h);
     let mut buf = vec![0u8; CHUNK];
     let offsets: Vec<u64> = if size <= 3 * CHUNK as u64 { vec![0] } else { vec![0, size / 2 - CHUNK as u64 / 2, size - CHUNK as u64] };
@@ -202,9 +243,39 @@ mod tests {
         std::fs::write(&p3, v).unwrap();
         assert_eq!(file_fingerprint(&p1).unwrap(), file_fingerprint(&p2).unwrap());
         assert_ne!(file_fingerprint(&p1).unwrap(), file_fingerprint(&p3).unwrap());
-        for p in [p1, p2, p3] {
+        assert!(same_files(&p1, &p2).unwrap());
+        assert!(!same_files(&p1, &p3).unwrap());
+        // A difference the fingerprint's samples miss (outside its three pieces) is still found.
+        let p4 = d.join(format!("ms-fp4-{}", std::process::id()));
+        let mut v = vec![7u8; 5_000_000];
+        v[1_200_000] = 9;
+        std::fs::write(&p4, v).unwrap();
+        assert_eq!(file_fingerprint(&p1).unwrap(), file_fingerprint(&p4).unwrap(), "sampled: alike");
+        assert!(!same_files(&p1, &p4).unwrap(), "every byte: not");
+        assert!(same_files(&p1, &d.join("ms-fp-not-there")).is_err());
+        for p in [p1, p2, p3, p4] {
             let _ = std::fs::remove_file(p);
         }
+    }
+
+    #[test]
+    fn fingerprints_stay_what_is_stored_on_the_drive() {
+        // Version links, kept originals' folder names and identities hold these: a hasher that changed
+        // its algorithm would break every one of them. Small (one sample) and large (three).
+        let small: Vec<u8> = (0..1000u32).map(|i| (i * 7 % 251) as u8).collect();
+        let large: Vec<u8> = (0..4 * CHUNK as u32).map(|i| (i * 13 % 253) as u8).collect();
+        let of = |bytes: &[u8]| {
+            fingerprint_with(bytes.len() as u64, |off, buf| {
+                let rest = &bytes[off as usize..];
+                let n = rest.len().min(buf.len());
+                buf[..n].copy_from_slice(&rest[..n]);
+                Ok(n)
+            })
+            .unwrap()
+        };
+        assert_eq!(of(&small), "3e8-5ce399a9a0954e3a");
+        assert_eq!(of(&large), "400000-708cd6285120b344");
+        assert_eq!(of(&[]), "0-76be999e3e25b2a0");
     }
 
     /// A look at real pairs: `MS_PROBE_PAIRS="a.png=b.png;c.jpg=d.jpg" cargo test probe_pairs -- --ignored --nocapture`

@@ -12,7 +12,7 @@
 
 use std::{
     collections::HashMap,
-    path::PathBuf,
+    path::{Component, Path, PathBuf},
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -120,8 +120,11 @@ pub fn local_dir(id: &str) -> PathBuf {
 }
 
 /// A plugin's own model as its manifest declares it (`ownModels` in plugin.json).
-#[derive(serde::Deserialize)]
+#[derive(serde::Deserialize, PartialEq)]
 struct Declared {
+    /// The plugin whose manifest it is, as the app names it.
+    #[serde(default)]
+    plugin: String,
     id: String,
     name: String,
     #[serde(default)]
@@ -131,7 +134,7 @@ struct Declared {
     files: Vec<DeclaredFile>,
 }
 
-#[derive(serde::Deserialize)]
+#[derive(serde::Deserialize, PartialEq)]
 struct DeclaredFile {
     #[serde(default)]
     repository: String,
@@ -144,40 +147,70 @@ struct DeclaredFile {
     size: u64,
 }
 
-/// Plugins' own models, declared while the engine runs: they live as long as it does.
-static DECLARED: Mutex<Vec<&'static Model>> = Mutex::new(Vec::new());
+/// Plugins' own models, declared while the engine runs: they live as long as it does. Each with the
+/// declaration it was made from, to tell a plugin's update from the same declaration sent again.
+static DECLARED: Mutex<Vec<(Declared, &'static Model)>> = Mutex::new(Vec::new());
 
-/// Plugins' own models (a JSON list of `ownModels` entries), added to the catalogue. One declared
-/// already keeps its first declaration; an id of the engine's own models is refused.
+/// Plugins' own models (a JSON list of `ownModels` entries), added to the catalogue. A plugin that
+/// declares one of its models again with something changed (it was updated) replaces it; an id of the
+/// engine's own models or of another plugin's is refused, so no plugin can stand in for another's.
+/// The files' paths in the store are made from their repository, revision and name, so those must be
+/// a Hugging Face `owner/name` at a commit (or no repository: put in by hand) and a relative name.
 pub fn declare(json: &str) -> Result<()> {
     let list: Vec<Declared> = serde_json::from_str(json).context("a plugin's models couldn't be read")?;
-    let leak = |s: String| -> &'static str { Box::leak(s.into_boxed_str()) };
+    let leak = |s: &str| -> &'static str { Box::leak(s.to_owned().into_boxed_str()) };
     let mut declared = DECLARED.lock().unwrap_or_else(|p| p.into_inner());
     for m in list {
         if MODELS.iter().any(|b| b.id == m.id) {
             bail!("{} is one of the engine's own models, not a plugin's", m.id);
         }
-        if m.id.is_empty() || m.id.len() > 64 || !m.id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '.') {
-            bail!("a plugin's model id must be 1-64 of a-z, 0-9, - and .");
+        if m.id.is_empty() || m.id.len() > 64 || m.id.starts_with('.') || !m.id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '.') {
+            bail!("a plugin's model id must be 1-64 of a-z, 0-9, - and . (not first)");
         }
-        if declared.iter().any(|d| d.id == m.id) {
-            continue;
+        for f in &m.files {
+            if !f.repository.is_empty() && !(repository_ok(&f.repository) && revision_ok(&f.revision)) {
+                bail!("{}: {} must come from a Hugging Face repository named owner/name, at a commit (40 hex digits)", m.id, f.name);
+            }
+            if !name_ok(&f.name) {
+                bail!("{}: a file's name must be a relative path (\"{}\")", m.id, f.name);
+            }
         }
-        let owner = leak(m.id.clone());
-        let files: Vec<File> = m
-            .files
-            .into_iter()
-            .filter(|f| !f.name.is_empty() && !f.name.contains("..") && !f.name.starts_with('/'))
-            .map(|f| File { repository: leak(f.repository), revision: leak(f.revision), name: leak(f.name), dataset: f.dataset, size: f.size, owner })
-            .collect();
-        declared.push(Box::leak(Box::new(Model { id: owner, kind: Kind::Plugin, name: leak(m.name), note: leak(m.note), files: Box::leak(files.into_boxed_slice()), runtimes: m.runtimes })));
+        let at = declared.iter().position(|(d, _)| d.id == m.id);
+        match at {
+            Some(i) if declared[i].0 == m => continue,
+            Some(i) if declared[i].0.plugin != m.plugin => bail!("{} is already another plugin's model ({})", m.id, declared[i].0.plugin),
+            _ => {}
+        }
+        let owner = leak(&m.id);
+        let files: Vec<File> = m.files.iter().map(|f| File { repository: leak(&f.repository), revision: leak(&f.revision), name: leak(&f.name), dataset: f.dataset, size: f.size, owner }).collect();
+        let model = Box::leak(Box::new(Model { id: owner, kind: Kind::Plugin, name: leak(&m.name), note: leak(&m.note), files: Box::leak(files.into_boxed_slice()), runtimes: m.runtimes }));
+        match at {
+            Some(i) => declared[i] = (m, model),
+            None => declared.push((m, model)),
+        }
     }
     Ok(())
 }
 
+/// A Hugging Face repository's name, `owner/name`: the store makes one folder of it.
+fn repository_ok(repository: &str) -> bool {
+    let part = |p: &str| !p.is_empty() && p.len() <= 96 && !p.contains("..") && p.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'));
+    repository.split_once('/').is_some_and(|(owner, name)| part(owner) && part(name))
+}
+
+/// A commit, the only revision whose files can't change under the same name.
+fn revision_ok(revision: &str) -> bool {
+    revision.len() == 40 && revision.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// A file's name in its repository: relative, with no `..`, `.` or root in it.
+fn name_ok(name: &str) -> bool {
+    !name.is_empty() && !name.contains('\\') && Path::new(name).components().all(|c| matches!(c, Component::Normal(_)))
+}
+
 /// Every model: the engine's own, then the plugins'.
 fn all() -> Vec<&'static Model> {
-    MODELS.iter().chain(DECLARED.lock().unwrap_or_else(|p| p.into_inner()).iter().copied()).collect()
+    MODELS.iter().chain(DECLARED.lock().unwrap_or_else(|p| p.into_inner()).iter().map(|(_, m)| *m)).collect()
 }
 
 const LAYOUT: &str = "mayocream/koharu-layout-rfdetr-seg-2xl-1152";
@@ -379,7 +412,7 @@ pub fn any_gpu_file() -> bool {
 
 impl Model {
     /// It needs the GPU runtimes: the text tools' shared parts, and a plugin's model that says so.
-    fn needs_runtimes(&self) -> bool {
+    pub fn needs_runtimes(&self) -> bool {
         self.kind == Kind::Base || self.runtimes
     }
 
@@ -420,9 +453,23 @@ pub fn list() -> Vec<Listed> {
         .collect()
 }
 
+/// What the store keeps at its top, as Koharu and this engine name it: the downloads (`hugging-face`),
+/// the runtimes (`torch`, `llama`, `diffusion`, and `cuda` or `rocm` for a graphics card that needs
+/// them), the files put in by hand (`local`) and the mark that the runtimes are in. A stopped
+/// download's half-written files are inside these (`.tmp…` beside the file, `.install-…` beside a
+/// runtime). The store may be a folder the user chose with other things in it: only these are its own.
+const STORE_ENTRIES: &[&str] = &["hugging-face", "torch", "llama", "diffusion", "cuda", "rocm", "local", ".runtimes"];
+
+/// The runtimes' folders, where a stopped install leaves its `.install-…` folder.
+const RUNTIME_DIRS: &[&str] = &["torch", "llama", "diffusion", "cuda", "rocm"];
+
 /// Bytes the store takes on disk.
 pub fn used() -> u64 {
-    fn walk(dir: &std::path::Path) -> u64 {
+    used_in(Store::root())
+}
+
+fn used_in(root: &Path) -> u64 {
+    fn walk(dir: &Path) -> u64 {
         let Ok(entries) = std::fs::read_dir(dir) else { return 0 };
         entries
             .flatten()
@@ -433,7 +480,7 @@ pub fn used() -> u64 {
             })
             .sum()
     }
-    walk(Store::root())
+    STORE_ENTRIES.iter().map(|name| walk(&root.join(name))).sum()
 }
 
 /// How far a download has got, over all of its files.
@@ -479,11 +526,15 @@ pub async fn download(ids: &[String], report: impl Fn(u64, u64, &str) + Send + S
     let files: Vec<&File> = wanted.iter().flat_map(|m| m.files).filter(|f| !f.exists()).collect();
     // Only for models that run on them: the ONNX ones (tags, stickers) don't.
     let runtimes = wanted.iter().any(|m| m.needs_runtimes()) && !runtimes_marker().is_file();
+    let needed = files.iter().map(|f| f.size).sum::<u64>() + if runtimes { RUNTIMES_SIZE.unwrap_or(0) } else { 0 };
+    // Refused before it starts, rather than stopped by a full disk partway with the disk left full.
+    if let Ok(free) = fs4::available_space(Store::root())
+        && needed > free
+    {
+        bail!("this needs {} and {} is free where the models are kept ({}): free some space, or keep the models in another folder", gb(needed), gb(free), Store::root().display());
+    }
 
-    let tally = Arc::new(Mutex::new(Tally {
-        ahead: files.iter().map(|f| f.size).sum::<u64>() + if runtimes { RUNTIMES_SIZE.unwrap_or(0) } else { 0 },
-        ..Tally::default()
-    }));
+    let tally = Arc::new(Mutex::new(Tally { ahead: needed, ..Tally::default() }));
     let report = Arc::new(report);
     let listener = {
         use koharu_runtime::download::{Event as D, subscribe};
@@ -537,6 +588,10 @@ pub async fn download(ids: &[String], report: impl Fn(u64, u64, &str) + Send + S
     }
     .await;
     listener.abort();
+    if result.is_err() {
+        // A download that failed leaves nothing half-written, as one stopped does.
+        clean();
+    }
     let t = tally.lock().unwrap_or_else(|p| p.into_inner());
     if result.is_ok() {
         report(t.total(), t.total(), "");
@@ -544,21 +599,21 @@ pub async fn download(ids: &[String], report: impl Fn(u64, u64, &str) + Send + S
     result
 }
 
-/// Delete a model's files, or with "all" everything in the store.
+/// Bytes as the user reads them.
+fn gb(bytes: u64) -> String {
+    format!("{:.1} GB", bytes as f64 / 1e9)
+}
+
+/// Delete a model's files, or with "all" everything that is the store's own (`STORE_ENTRIES`).
 pub fn remove(id: &str) -> Result<()> {
     if id == "all" {
-        let root = Store::root();
-        for entry in std::fs::read_dir(root).with_context(|| format!("could not read {}", root.display()))?.flatten() {
-            let path = entry.path();
-            let gone = if entry.file_type().is_ok_and(|t| t.is_dir()) { std::fs::remove_dir_all(&path) } else { std::fs::remove_file(&path) };
-            gone.with_context(|| format!("could not delete {}", path.display()))?;
-        }
-        return Ok(());
+        return remove_all(Store::root());
     }
     let model = find(id)?;
     if model.kind == Kind::Base {
         bail!("the shared parts are needed by every model; remove everything instead");
     }
+    let root = Store::root().canonicalize().with_context(|| format!("could not find {}", Store::root().display()))?;
     for file in model.files {
         if let Some(path) = file.local() {
             bail!("{} was put in {} by hand, not downloaded; it is left where it is", file.name, path.parent().map(|d| d.display().to_string()).unwrap_or_default());
@@ -568,16 +623,17 @@ pub fn remove(id: &str) -> Result<()> {
         if shared {
             continue;
         }
-        let path = file.path();
+        let path = inside(&root, &file.path())?;
         if path.is_file() {
             std::fs::remove_file(&path).with_context(|| format!("could not delete {}", path.display()))?;
         }
         if file.exists() {
             bail!("{} is somewhere this engine doesn't expect; Koharu's store layout has changed", file.name);
         }
-        // Folders left empty go too.
+        // Folders left empty go too, up to the store (the path's folders are real ones, so this
+        // compares like with like).
         let mut dir = path.parent();
-        while let Some(d) = dir.filter(|d| d.starts_with(Store::root()) && *d != Store::root()) {
+        while let Some(d) = dir.filter(|d| d.starts_with(&root) && *d != root) {
             if std::fs::remove_dir(d).is_err() {
                 break;
             }
@@ -587,10 +643,64 @@ pub fn remove(id: &str) -> Result<()> {
     Ok(())
 }
 
-/// Delete what a stopped download left half-written: Koharu stages each file
-/// as a `.tmp…` file next to where it goes and renames it when it is complete.
+/// Delete the store's own entries in `root`, and nothing else that is there.
+fn remove_all(root: &Path) -> Result<()> {
+    for name in STORE_ENTRIES {
+        let path = root.join(name);
+        // Not followed: a link is deleted, not what it points to.
+        let gone = match std::fs::symlink_metadata(&path) {
+            Ok(m) if m.is_dir() => std::fs::remove_dir_all(&path),
+            Ok(_) => std::fs::remove_file(&path),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => Err(e),
+        };
+        gone.with_context(|| format!("could not delete {}", path.display()))?;
+    }
+    Ok(())
+}
+
+/// Where `path` really is: `..` taken off by name, and the folders of it that exist followed through
+/// links (the last part as it is: a link there is what gets deleted, not what it points to). An error
+/// unless that is inside `root`, which is a real path itself. The paths of a plugin's model are made
+/// from its manifest; whatever it says, nothing outside the store is deleted for it.
+fn inside(root: &Path, path: &Path) -> Result<PathBuf> {
+    let mut plain = PathBuf::new();
+    for part in path.components() {
+        match part {
+            Component::ParentDir => {
+                plain.pop();
+            }
+            Component::CurDir => {}
+            other => plain.push(other),
+        }
+    }
+    let outside = || anyhow::anyhow!("{} is outside the models' folder; it is left where it is", path.display());
+    let name = plain.file_name().ok_or_else(outside)?.to_owned();
+    // The folders that don't exist yet are added back after the real path of those that do.
+    let mut folder = plain.parent().ok_or_else(outside)?.to_path_buf();
+    let mut missing = Vec::new();
+    let real = loop {
+        match folder.canonicalize() {
+            Ok(real) => break real,
+            Err(_) => {
+                missing.push(folder.file_name().ok_or_else(outside)?.to_owned());
+                folder = folder.parent().ok_or_else(outside)?.to_path_buf();
+            }
+        }
+    };
+    let full = missing.into_iter().rev().fold(real, |p, n| p.join(n)).join(name);
+    if !full.starts_with(root) || full == root {
+        return Err(outside());
+    }
+    Ok(full)
+}
+
+/// Delete what a stopped or failed download left half-written: Koharu stages each file as a `.tmp…`
+/// file next to where it goes and renames it when it is complete, and each runtime as an
+/// `.install-…` folder next to its own. Plugins' models included.
 pub fn clean() {
-    let mut dirs: Vec<PathBuf> = MODELS.iter().flat_map(|m| m.files).filter(|f| f.local().is_none()).filter_map(|f| f.path().parent().map(PathBuf::from)).collect();
+    let mut dirs: Vec<PathBuf> = all().into_iter().flat_map(|m| m.files).filter(|f| f.local().is_none()).filter_map(|f| f.path().parent().map(PathBuf::from)).collect();
+    dirs.sort();
     dirs.dedup();
     for dir in dirs {
         let Ok(entries) = std::fs::read_dir(&dir) else { continue };
@@ -599,5 +709,103 @@ pub fn clean() {
                 let _ = std::fs::remove_file(entry.path());
             }
         }
+    }
+    clean_installs(Store::root());
+}
+
+/// The runtimes' stopped installs: `.install-…` in a runtime's folder (`cuda/`) or in its release's
+/// (`torch/<release>/`).
+fn clean_installs(root: &Path) {
+    let folders = |dir: &Path| std::fs::read_dir(dir).into_iter().flatten().flatten().filter(|e| e.file_type().is_ok_and(|t| t.is_dir())).collect::<Vec<_>>();
+    for name in RUNTIME_DIRS {
+        for entry in folders(&root.join(name)) {
+            let releases = folders(&entry.path());
+            for e in std::iter::once(entry).chain(releases) {
+                if e.file_name().to_string_lossy().starts_with(".install-") {
+                    let _ = std::fs::remove_dir_all(e.path());
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A folder of the test's own, empty, as its real path.
+    fn folder(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("quire-engine-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir.canonicalize().unwrap()
+    }
+
+    #[test]
+    fn removing_everything_leaves_what_isnt_the_stores() {
+        let root = folder("all");
+        let snapshot = root.join("hugging-face/models/a--b/snapshots/c");
+        std::fs::create_dir_all(&snapshot).unwrap();
+        std::fs::write(snapshot.join("model.pt"), [0; 100]).unwrap();
+        std::fs::create_dir_all(root.join("torch/release/.install-1")).unwrap();
+        std::fs::write(root.join("torch/release/.install-1/part"), [0; 10]).unwrap();
+        std::fs::write(root.join(".runtimes"), b"").unwrap();
+        // The user's own, in a folder they chose for the models.
+        std::fs::write(root.join("holiday.jpg"), [0; 1000]).unwrap();
+        std::fs::create_dir(root.join("Pictures")).unwrap();
+        assert_eq!(used_in(&root), 110);
+        clean_installs(&root);
+        assert_eq!(used_in(&root), 100);
+        remove_all(&root).unwrap();
+        assert_eq!(used_in(&root), 0);
+        assert!(!root.join("hugging-face").exists() && !root.join("torch").exists() && !root.join(".runtimes").exists());
+        assert!(root.join("holiday.jpg").is_file() && root.join("Pictures").is_dir());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_declared_models_files_can_only_be_in_the_store() {
+        let declare_one = |id: &str, repository: &str, revision: &str, name: &str| declare(&serde_json::json!([{ "plugin": "p", "id": id, "name": "M", "files": [{ "repository": repository, "revision": revision, "name": name }] }]).to_string());
+        let commit = "0123456789abcdef0123456789abcdef01234567";
+        assert!(declare_one("t-fine", "owner/name", commit, "sub/model.pt").is_ok());
+        assert!(declare_one("t-revision", "owner/name", "../../..", "model.pt").is_err());
+        assert!(declare_one("t-branch", "owner/name", "main", "model.pt").is_err());
+        assert!(declare_one("t-repository", "owner/..", commit, "model.pt").is_err());
+        assert!(declare_one("t-absolute-repository", "/etc", commit, "model.pt").is_err());
+        assert!(declare_one("t-absolute", "owner/name", commit, "/etc/passwd").is_err());
+        assert!(declare_one("t-up", "owner/name", commit, "a/../../b").is_err());
+        assert!(declare_one("..", "", "", "model.pt").is_err());
+        assert!(find("t-fine").is_ok() && find("t-revision").is_err() && find("t-absolute").is_err());
+    }
+
+    #[test]
+    fn nothing_outside_the_store_is_deleted() {
+        let root = folder("inside");
+        let models = root.join("hugging-face/models");
+        std::fs::create_dir_all(&models).unwrap();
+        let file = models.join("a--b/snapshots/c/model.pt");
+        assert_eq!(inside(&root, &file).unwrap(), file);
+        assert!(inside(&root, &models.join("a--b/snapshots/../../../../../etc/passwd")).is_err());
+        assert!(inside(&root, Path::new("/etc/passwd")).is_err());
+        assert!(inside(&root, &root).is_err());
+        // A link in the store to a folder outside it.
+        #[cfg(unix)]
+        {
+            let away = folder("away");
+            std::os::unix::fs::symlink(&away, models.join("link")).unwrap();
+            assert!(inside(&root, &models.join("link/model.pt")).is_err());
+            std::fs::remove_dir_all(&away).unwrap();
+        }
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_plugin_updates_its_own_models_and_no_other_plugins() {
+        let declare_one = |plugin: &str, name: &str| declare(&serde_json::json!([{ "plugin": plugin, "id": "t-mine", "name": name, "files": [{ "name": "model.pt" }] }]).to_string());
+        declare_one("a", "First").unwrap();
+        declare_one("a", "Second").unwrap();
+        assert_eq!(find("t-mine").unwrap().name, "Second");
+        assert!(declare_one("b", "Theirs").is_err());
+        assert_eq!(find("t-mine").unwrap().name, "Second");
     }
 }

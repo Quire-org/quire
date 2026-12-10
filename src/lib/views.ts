@@ -11,8 +11,8 @@ let doc: Record<string, unknown> = {};
 let docRoot: string | null = null;
 
 const save = debounced("views", 500, async (root) => {
-  if (docRoot === root) await Promise.resolve().then(() => api.viewsSave(root, doc)).catch(() => {});
-});
+  if (docRoot === root) await Promise.resolve().then(() => api.viewsSave(root, doc));
+}, "What the screens were left showing");
 
 // What earlier versions kept in the browser: not taken over (it was one for every library), gone.
 for (const key of ["quire.browseFilters", "quire.albumFilters", "quire.tags.collapsed", "quire.dupes.scope"]) {

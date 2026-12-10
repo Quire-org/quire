@@ -1,6 +1,8 @@
 import { create } from "zustand";
 import { debounced } from "./lib/pending";
 import { api } from "./lib/api";
+import { onLibrary } from "./lib/libraryEvents";
+import { has, rekeyRecord, type MovePair, type Mover } from "./lib/moves";
 import { albumPages as pagesOf, eachOnce, moveIntoBucket, originalOf, useStore } from "./store";
 
 /** The pages of an album that the tag index knows (for reading what they show). */
@@ -116,7 +118,7 @@ interface TagsStore {
   /** The tags and index entries of files gone for good (purged from the trash, deleted outside the app a month ago). */
   forgetKeys(gone: (key: string) => boolean): void;
   /** A save waiting to happen, done now (the backend learns from the saved tags). */
-  flush(): Promise<void>;
+  flush(): Promise<boolean>;
   setSuggestOrder(order: "likely" | "unsure"): void;
   /** Index crops of each picture too, or not. */
   setLookCloser(on: boolean): void;
@@ -229,8 +231,8 @@ const tagsSave = debounced("tags", 400, async (root) => {
   const { auto: _auto, indexed: _indexed, ...mine } = data;
   void _auto;
   void _indexed;
-  await api.saveTags(root, mine).catch((e) => useStore.getState().toast(`Could not save tags: ${String(e)}`, "error"));
-});
+  await api.saveTags(root, mine);
+}, "Your tags");
 // Another library: its tags, not this one's, and nothing of this one's written there.
 useStore.subscribe((s, prev) => {
   // Another library (or none): a run indexing the last one stops (it carries on when that one opens
@@ -239,6 +241,7 @@ useStore.subscribe((s, prev) => {
   if (s.root !== prev.root && loadedFor !== null && loadedFor !== s.root) {
     tagsSave.cancel();
     loadedFor = null;
+    toldFor = null;
     loading = null;
     useTags.setState({
       data: null,
@@ -249,6 +252,8 @@ useStore.subscribe((s, prev) => {
   }
 });
 let loadedFor: string | null = null;
+/** The library whose failed read was already reported. */
+let toldFor: string | null = null;
 
 /** A tag as typed, type/name or just a name (in the folder given, else the first), as its id; null for nothing typed. */
 export function tagIdFrom(typed: string, types: string[], folder?: string): string | null {
@@ -599,6 +604,44 @@ export function telling(d: TagData, index: number): number {
   return share > 0.5 ? 0 : 1 - share;
 }
 
+/** What a "yes" to some things changes, kept so that taking it back puts everything as it was. */
+export interface TagSnapshot {
+  tag: string;
+  /** Each key's tag list before (none for a key that carried nothing), and the unattached list's. */
+  before: Record<string, string[] | undefined>;
+  /** The keys the yes cleared from the tag's turned-down list. */
+  denied: string[];
+  /** A tag that says where things are: undone by moving them back, not by a list. */
+  place?: string[];
+}
+
+/** Taken just before `setTag(keys, tag, true)`. */
+export function snapshotTags(keys: string[], tag: string): TagSnapshot {
+  const d = useTags.getState().data;
+  if (d?.places?.includes(typeOf(tag))) return { tag, before: {}, denied: [], place: keys };
+  const all = tagKeysFor(keys);
+  const before: TagSnapshot["before"] = { "": d?.tags[""] };
+  for (const k of all) before[k] = d?.tags[k];
+  const asked = new Set(all);
+  return { tag, before, denied: (d?.denied?.[tag] ?? []).filter((k) => asked.has(k)) };
+}
+
+/** The inverse of the yes it was taken for: the tags the things had (descendants, a tag a "one of" folder displaced) and the turned-down entries come back, added parents go. */
+export function restoreTags(snap: TagSnapshot): void {
+  const t = useTags.getState();
+  if (snap.place) return t.setTag(snap.place, snap.tag, false);
+  const d = t.data;
+  if (!d) return;
+  const tags = { ...d.tags };
+  for (const [k, list] of Object.entries(snap.before)) {
+    if (list) tags[k] = list;
+    else delete tags[k];
+  }
+  const denied = snap.denied.length ? { ...(d.denied ?? {}), [snap.tag]: [...new Set([...(d.denied?.[snap.tag] ?? []), ...snap.denied])] } : d.denied;
+  useTags.setState({ data: { ...d, tags, denied } });
+  t.save();
+}
+
 export const useTags = create<TagsStore>((set, get) => ({
   data: null,
   loaded: false,
@@ -658,9 +701,10 @@ export const useTags = create<TagsStore>((set, get) => ({
         get().syncPlaces();
       } catch (e) {
         if (useStore.getState().root !== root) return;
-        useStore.getState().toast(`Could not load tags: ${String(e)}`, "error");
-        loadedFor = root;
-        set({ data: { ...EMPTY }, loaded: true });
+        // Not loaded stays not loaded: an empty document here would be saved over the real one at the
+        // next edit. Said once per library, though several screens ask.
+        if (toldFor !== root) useStore.getState().toast(`Could not load tags: ${String(e)}`, "error");
+        toldFor = root;
       }
     })();
     loading = { root, p };
@@ -863,7 +907,8 @@ export const useTags = create<TagsStore>((set, get) => ({
     if (!d) return;
     const tags = { ...d.tags };
     const denied = { ...(d.denied ?? {}) };
-    if (on && denied[tag]) denied[tag] = denied[tag].filter((k) => !keys.includes(k));
+    const asked = new Set(keys);
+    if (on && denied[tag]) denied[tag] = denied[tag].filter((k) => !asked.has(k));
     // A subtag brings its parents along; taking a tag off takes its subtags with it. In a "pick one"
     // folder the tag's branch takes the place of the one there was.
     const type = typeOf(tag);
@@ -871,18 +916,25 @@ export const useTags = create<TagsStore>((set, get) => ({
     const line = on ? [...ancestorsOf(d, tag).reverse(), tag] : [];
     const below = on ? null : descendantsOf(d, tag);
     const dropped = new Set<string>();
-    for (const k of keys) {
+    for (const k of asked) {
       const list = tags[k] ?? [];
       const kept = on ? [...list.filter((x) => !sole || typeOf(x) !== type || sameBranch(d, x, tag)), ...line.filter((x) => !list.includes(x))] : list.filter((x) => x !== tag && !below!.has(x));
-      for (const x of list) if (!kept.includes(x)) dropped.add(x);
+      const keptSet = new Set(kept);
+      for (const x of list) if (!keptSet.has(x)) dropped.add(x);
       if (kept.length) tags[k] = kept;
       else delete tags[k];
     }
     // A tag taken off the last thing carrying it stays (empty) until it is deleted: switching the only
-    // "day" picture to "night" mustn't make "day" go.
-    for (const x of dropped) {
-      if (Object.entries(tags).some(([k, list]) => k && list.includes(x))) continue;
-      if (!tags[""]?.includes(x)) tags[""] = [...(tags[""] ?? []), x];
+    // "day" picture to "night" mustn't make "day" go. One pass over what carries tags, not one per tag.
+    if (dropped.size) {
+      for (const [k, list] of Object.entries(tags)) {
+        if (!k) continue;
+        for (const x of list) dropped.delete(x);
+        if (!dropped.size) break;
+      }
+      const held = new Set(tags[""] ?? []);
+      const lost = [...dropped].filter((x) => !held.has(x));
+      if (lost.length) tags[""] = [...(tags[""] ?? []), ...lost];
     }
     set({ data: { ...d, tags, denied } });
     get().save();
@@ -1854,6 +1906,44 @@ useTags.subscribe((st, prev) => {
 // Albums linked as translations (the library read, or a link made): their tags join.
 useStore.subscribe((st, prev) => {
   if (st.library?.albumTranslations !== prev.library?.albumTranslations) useTags.getState().joinVersions();
+});
+
+// Files moved: their tags (an album's too, the pages an album was read by, turned-down suggestions)
+// and the tag index go with them. Gone for good: what they had goes.
+onLibrary({
+  name: "Tags",
+  async moved({ move, root, here, also }) {
+    await useTags.getState().load();
+    const d = useTags.getState().data;
+    if (!d || !here()) return;
+    // An album's tags sit under "album:<its folder>" (a file moving moves no album).
+    const tagKey: Mover = Object.assign((k: string) => (isAlbumTagKey(k) ? (() => { const to = move(k.slice(6)); return to == null ? null : `album:${to}`; })() : move(k)), { keys: move.keys });
+    // Tags it has at its new key already (a bucket's, or given there since) are kept beside the moved ones.
+    const tags = rekeyRecord(d.tags, tagKey, (at, moved) => [...new Set([...moved, ...at])]);
+    const auto = rekeyRecord(d.auto, move);
+    const indexed = rekeyRecord(d.indexed, move);
+    const albums0 = rekeyRecord(d.albums ?? {}, move) ?? d.albums ?? {};
+    const pagesMoved = Object.values(albums0).some((list) => list.some((k) => move(k) != null));
+    const albums = pagesMoved ? Object.fromEntries(Object.entries(albums0).map(([a, list]) => [a, list.map((k) => move(k) ?? k)])) : albums0;
+    const deniedMoved = Object.values(d.denied ?? {}).some((list) => list.some((k) => tagKey(k) != null));
+    const denied = deniedMoved ? Object.fromEntries(Object.entries(d.denied ?? {}).map(([t, list]) => [t, list.map((k) => tagKey(k) ?? k)])) : d.denied;
+    // The backend's index (embeddings and the tagger's words) is kept by file: told each file that moved.
+    const known = (k: string) => has(d.indexed, k) || has(d.auto, k);
+    const filesMoved: MovePair[] = (move.keys?.filter(known) ?? [...new Set([...Object.keys(d.indexed), ...Object.keys(d.auto)])]).flatMap((k) => {
+      const to = move(k);
+      return to == null ? [] : [[k, to] as MovePair];
+    });
+    if (filesMoved.length && root) also("The tag index", () => api.tagsIndexRename(root, filesMoved));
+    if (!tags && !auto && !indexed && albums === d.albums && denied === d.denied) return;
+    useTags.setState({ data: { ...d, tags: tags ?? d.tags, auto: auto ?? d.auto, indexed: indexed ?? d.indexed, albums, denied } });
+    useTags.getState().save();
+  },
+  async forgotten({ gone, here, unlinked }) {
+    // After an album translation whose original went is unlinked: its tags stay on the translation.
+    await unlinked;
+    await useTags.getState().load();
+    if (here()) useTags.getState().forgetKeys(gone);
+  },
 });
 /**
  * An indexing run cut short (the app quit, or a restart while working on it) carries on, held if it

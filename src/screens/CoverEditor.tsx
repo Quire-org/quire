@@ -7,7 +7,7 @@ import { StickerShelf, STICKER_DRAG, type DraggedSticker } from "../components/S
 import { Select } from "../components/Select";
 import { Popover } from "../components/Popover";
 import { ContextMenu, type MenuItem } from "../components/ContextMenu";
-import { isTypingTarget } from "../lib/hotkeys";
+import { dialogOpen, isTypingTarget } from "../lib/hotkeys";
 import { assets, exportCover, pictureAspect, useScrapbook } from "../scrapbook/store";
 import { openBoardWindow } from "../scrapbook/boardWindow";
 import { copyPicture, useSourcePictures } from "../scrapbook/pictures";
@@ -66,7 +66,8 @@ export function CoverEditor() {
 
   useEffect(() => {
     const onKey = (ev: KeyboardEvent) => {
-      if (isTypingTarget(ev.target)) return;
+      // Not under a dialog or the sticker studio: their keys are theirs (⌫ would delete a layer behind).
+      if (isTypingTarget(ev.target) || dialogOpen()) return;
       const st = useScrapbook.getState();
       const ed = st.editing;
       if (!ed) return;
@@ -1056,7 +1057,7 @@ function Page({ doc, selected, many, typing }: { doc: ScrapDoc; selected: string
       });
     };
     const onKey = (ev: KeyboardEvent) => {
-      if (!(ev.metaKey || ev.ctrlKey) || isTypingTarget(ev.target)) return;
+      if (!(ev.metaKey || ev.ctrlKey) || isTypingTarget(ev.target) || dialogOpen()) return;
       if (ev.key === "=" || ev.key === "+") zoomToRef.current(zoomRef.current * 1.25);
       else if (ev.key === "-") zoomToRef.current(zoomRef.current / 1.25);
       else if (ev.key === "0") setZoom(1);

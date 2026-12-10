@@ -1,5 +1,5 @@
 import { invoke, convertFileSrc, Channel } from "@tauri-apps/api/core";
-import { backendJob, startJob } from "./jobs";
+import { backendJob, childPause, startJob } from "./jobs";
 import { isPdfPage } from "./pdf";
 import type { Incoming } from "./filing";
 import { open } from "@tauri-apps/plugin-dialog";
@@ -54,6 +54,13 @@ export interface FindDownload {
   animation?: { zip: string; name: string; frames: { file: string; delay: number }[] };
 }
 
+/** A command that takes a while, as a job in Activity: Stop reaches it by the id it is given (one that ignores the id just runs through). */
+function fileJob<T>(title: string, source: string, cmd: string, args: Record<string, unknown>): Promise<T> {
+  const { job, id } = backendJob({ title, source, total: { unknown: "The backend says when it is done, not how far it has got" } });
+  return invoke<T>(cmd, { ...args, job: id }).finally(job.finish);
+}
+const items = (n: number) => `${n} item${n === 1 ? "" : "s"}`;
+
 function filesCommand<T>(cmd: string, args: Record<string, unknown>, init: Parameters<typeof backendJob>[0]): Promise<T> {
   const { job, id } = backendJob(init);
   const ch = new Channel<VaultProgress>();
@@ -61,8 +68,14 @@ function filesCommand<T>(cmd: string, args: Record<string, unknown>, init: Param
   return invoke<T>(cmd, { ...args, job: id, onProgress: ch }).finally(job.finish);
 }
 
+/** The Vault jobs that hold the vault's other commands off (the backend refuses them "in Activity" while one runs). */
+export const VAULT_ENCRYPT_TITLE = "Encrypting the library";
+export const VAULT_REMOVE_TITLE = "Taking the vault apart";
+
 export const api = {
   /** Replace the Dock / taskbar icon of the running app with this PNG. */
+  /** Backend jobs running now, for a page that lost track of them (a reload). */
+  jobList: () => invoke<{ id: string; title: string; source: string; paused: boolean }[]>("job_list"),
   setAppIcon: (png: Uint8Array) => invoke<void>("set_app_icon", png),
   loadLibrary: (root: string) => invoke<Library>("load_library", { root }),
   saveLibrary: (root: string, library: Library) =>
@@ -73,8 +86,17 @@ export const api = {
     invoke<MediaItem[]>("scan_dir", { root, dir }),
   scanAll: (root: string, library: Library, includeAlbums = false) =>
     invoke<MediaItem[]>("scan_all", { root, library, includeAlbums }),
+  /**
+   * The folders (keys, as items have them) the last `scanAll` of this root couldn't read whole: a
+   * folder it was refused, one that failed or was cut short. What is kept for files there isn't
+   * missing, only not looked at. Asked right after `scanAll`; [] when everything was read.
+   */
+  scanUnread: (root: string) => invoke<string[]>("scan_unread", { root }),
+  /** Every PDF the library walk meets, wherever it lies (an album's or not); an older backend has no such command. */
+  scanPdfs: (root: string, library: Library) => invoke<{ key: string; size: number; modified: number; primary: string }[]>("scan_pdfs", { root, library }),
   scanAlbums: (root: string, library: Library) => invoke<Album[]>("scan_albums", { root, library }),
-  moveDir: (root: string, dir: string, dest: string) => invoke<string>("move_dir", { root, dir, dest }),
+  /** A folder moved, as an Activity job (Stop leaves it where it was: the command ends "stopped"). */
+  moveDir: (root: string, dir: string, dest: string, source = "Files") => fileJob<string>("Moving a folder", source, "move_dir", { root, dir, dest }),
   albumRenamePlan: (root: string, library: Library) => invoke<AlbumRename[]>("album_rename_plan", { root, library }),
   albumRenameApply: (plan: AlbumRename[]) => invoke<AlbumRename[]>("album_rename_apply", { root: currentRoot(), plan }),
   // vault
@@ -101,12 +123,21 @@ export const api = {
     ch.onmessage = (p) => job.update({ done: p.done, total: p.total });
     return invoke<number>("vault_shard", { root, job: id, onProgress: ch }).finally(job.finish);
   },
+  /** The encrypted files with no fingerprint in the index yet given one, in batches (a job in Activity); `missing`: ones no longer on the drive. */
+  vaultMark: (unmarked: number) => {
+    const { job, id } = backendJob({ title: `Noting ${unmarked.toLocaleString("en-GB")} encrypted file${unmarked === 1 ? "" : "s"}`, source: "Vault", total: unmarked });
+    const ch = new Channel<VaultProgress>();
+    ch.onmessage = (p) => job.update({ done: p.done, total: p.total });
+    return invoke<{ marked: number; missing: number }>("vault_mark", { job: id, onProgress: ch }).finally(job.finish);
+  },
+  /** Why a file kept in the open vault can't be shown (missing, swapped or damaged on the drive), in a sentence; null when nothing is wrong with it, or it isn't in the vault. */
+  vaultProblem: (root: string, path: string) => invoke<string | null>("vault_problem", { root, path }),
   vaultEncryptAll: (root: string, onProgress: (p: VaultProgress) => void) =>
-    vaultCommand("vault_encrypt_all", { root }, { title: "Encrypting the library", source: "Vault", total: 0, bytes: true }, onProgress),
+    vaultCommand("vault_encrypt_all", { root }, { title: VAULT_ENCRYPT_TITLE, source: "Vault", total: 0, bytes: true }, onProgress),
   vaultExport: (root: string, paths: string[], dest: string) =>
     vaultCommand("vault_export", { root, paths, dest }, { title: `Decrypting ${paths.length} file${paths.length === 1 ? "" : "s"} out`, source: "Vault", total: 0, bytes: true }),
   vaultRemove: (root: string, onProgress: (p: VaultProgress) => void) =>
-    vaultCommand("vault_remove", { root }, { title: "Taking the vault apart", source: "Vault", total: 0, bytes: true }, onProgress),
+    vaultCommand("vault_remove", { root }, { title: VAULT_REMOVE_TITLE, source: "Vault", total: 0, bytes: true }, onProgress),
   // edits
   editTools: () => invoke<EditTools>("edit_tools"),
   /** `job`: the Activity job's backend id, so its Pause and Stop reach ffmpeg. */
@@ -155,8 +186,11 @@ export const api = {
   libraryClaim: (root: string) => invoke<void>("library_claim", { root }),
   /** A library's files from when the app was Media Sorter get Quire's names; `kept`: old ones left, Quire having its own. */
   libraryAdoptNames: (root: string) => invoke<{ renamed: number; kept: string[] }>("library_adopt_names", { root }),
+  /** The flush after "app-quitting" is done: the app exits at once instead of waiting out the backend's grace. */
+  quitNow: () => invoke<void>("quit_now"),
   libraryRelease: () => invoke<void>("library_release"),
-  pluginUpdate: (id: string, acceptNewPermissions: boolean) => invoke<Manifest>("plugin_update", { id, acceptNewPermissions }),
+  /** Update to the commit that was shown, granting only the new permissions that were shown with it. */
+  pluginUpdate: (id: string, commit: string, accept: string[]) => invoke<Manifest>("plugin_update", { id, commit, accept }),
   pluginStorageGet: (id: string) => invoke<Record<string, unknown>>("plugin_storage_get", { id }),
   pluginStorageSet: (id: string, key: string, value: unknown) => invoke<void>("plugin_storage_set", { id, key, value }),
   pluginSettingsGet: (id: string) => invoke<Record<string, unknown>>("plugin_settings_get", { id }),
@@ -174,7 +208,7 @@ export const api = {
   /** Picks downloaded for Import, as an Activity job: per pick, its files (in this computer's cache) or what went wrong. */
   findDownload: (id: string, platform: string, works: FindDownload[], headers: Record<string, string>) => {
     const files = works.reduce((n, w) => n + w.files.length + (w.animation ? 1 : 0), 0);
-    const { job, id: jobId } = backendJob({ title: `Downloading ${works.length} from ${platform}`, source: "Find", total: files });
+    const { job, id: jobId } = backendJob({ title: `Downloading ${works.length} from ${platform}`, source: "Find", total: files, ...(works.some((w) => w.animation) ? childPause() : {}) });
     const ch = new Channel<{ done: number; total: number; bytes: number; current: string }>();
     ch.onmessage = (p) => job.update({ done: p.done, total: p.total, detail: formatMB(p.bytes), items: p.current ? [{ key: `find:${p.current}`, name: p.current }] : [] });
     return invoke<{ key: string; files: string[]; error: string | null }[]>("find_download", { id, works, headers, job: jobId, onProgress: ch }).finally(job.finish);
@@ -223,6 +257,8 @@ export const api = {
   iosCloseFolder: () => invoke<void>("ios_close_folder"),
   /** The screen kept from dimming and locking, or left to again (iOS only). */
   iosKeepAwake: (on: boolean) => invoke<void>("ios_keep_awake", { on }),
+  /** The app has written what it had to as it left the screen: the vault may lock now (it does by itself a moment later). */
+  iosFlushed: () => invoke<void>("ios_flushed"),
   /** Other apps' audio taken for a video with sound, or given back with word that they can go on (iOS only). */
   iosHoldOtherAudio: (hold: boolean) => invoke<void>("ios_hold_other_audio", { hold }),
   iosHaptic: (kind: string) => invoke<void>("ios_haptic", { kind }),
@@ -244,6 +280,8 @@ export const api = {
   /** A plugin's own pipeline (its WebAssembly module) on a picture: the picture it gives back (PNG), if any, and what it answers. */
   pluginEngineRun: (id: string, root: string, path: string, options: unknown) =>
     invoke<{ pngBase64: string | null; width: number; height: number; result: unknown; seconds: number }>("plugin_engine_run", { id, root, path, options }),
+  /** Stops the engine request running now (a plugin's pipeline, say); an older backend has no such command. */
+  engineCancel: () => invoke<void>("engine_cancel"),
   engineModels: () => invoke<EngineCatalog>("engine_models"),
   /** This computer's memory and chip, to weigh language models against. */
   hardware: () => invoke<Hardware>("hardware"),
@@ -308,7 +346,6 @@ export const api = {
   /** Small JPEG frames of a video at these seconds, as data URLs ("" where one failed). */
   videoThumbs: (root: string, path: string, times: number[], width: number) => invoke<string[]>("video_thumbs", { root, path, times, width }),
   /** One video from two that overlap, written next to the base; the new file's path. */
-  videoCombine: (root: string, base: string, other: string, head: number, tailFrom: number | null, name: string) => invoke<string>("video_combine", { root, base, other, head, tailFrom, name }),
   engineStoreSet: (path: string | null) => {
     const halfway = "Moving the folder can't stop halfway: the models would be split between two places.";
     const job = startJob({ title: "Moving the model folder", source: "Local models", total: { unknown: "One move of the whole folder." }, pause: { cannot: halfway }, stop: { cannot: halfway } });
@@ -316,7 +353,7 @@ export const api = {
   },
   engineDownload: (model: string, onProgress: (p: DownloadProgress) => void) => {
     // Stop is the download's own, which also deletes what it left half-written.
-    const { job, id } = backendJob({ title: `Downloading ${model}`, source: "Local models", total: 0, bytes: true, stop: () => void invoke("engine_cancel_download") });
+    const { job, id } = backendJob({ title: `Downloading ${model}`, source: "Local models", total: 0, bytes: true, stop: () => void invoke("engine_cancel_download"), ...childPause() });
     const ch = new Channel<DownloadProgress>();
     ch.onmessage = (p) => {
       onProgress(p);
@@ -350,9 +387,10 @@ export const api = {
   // files tab
   listDir: (root: string, dir: string) => invoke<DirEntryInfo[]>("list_dir", { root, dir }),
   fsMkdir: (root: string, dir: string, name: string) => invoke<string>("fs_mkdir", { root, dir, name }),
-  fsMove: (root: string, paths: string[], dest: string) => invoke<string[]>("fs_move", { root, paths, dest }),
+  /** Files and folders moved (a job in Activity, under `source`): where each went. */
+  fsMove: (root: string, paths: string[], dest: string, source = "Files") => fileJob<string[]>(`Moving ${items(paths.length)}`, source, "fs_move", { root, paths, dest }),
   fsRename: (root: string, path: string, newName: string) => invoke<string>("fs_rename", { root, path, newName }),
-  fsDelete: (root: string, paths: string[]) => invoke<number>("fs_delete", { root, paths }),
+  fsDelete: (root: string, paths: string[], source = "Files") => fileJob<number>(`Deleting ${items(paths.length)}`, source, "fs_delete", { root, paths }),
   /** Every picture and video an import would bring in from these files and folders (the trash left out). */
   importScan: (root: string, sources: string[], trash: string) => invoke<Incoming[]>("import_scan", { root, sources, trash }),
   /** Fingerprints of files, in the library or outside it, to find exact copies (none: unreadable). */
@@ -361,6 +399,8 @@ export const api = {
   importFiles: (root: string, items: { src: string; dest: string }[]) =>
     filesCommand<(string | null)[]>("import_files", { root, items }, { title: `Importing ${items.length} file${items.length === 1 ? "" : "s"}`, source: "Import", total: 0, bytes: true }),
   driveInfo: (root: string) => invoke<DriveInfo>("drive_info", { root }),
+  /** What the drive is (bus, removable, file system, device) without the slow health reads. */
+  driveKind: (root: string) => invoke<Pick<DriveInfo, "bus" | "removable" | "fileSystem" | "device">>("drive_kind", { root }),
   readBenchmark: (root: string, maxBytes = 128 * 1024 * 1024) => invoke<Benchmark>("read_benchmark", { root, maxBytes }),
   /** Every file read through, as an Activity job (paused and stopped there, or with `stop`). */
   verifyReadability: (root: string, onProgress: (p: VerifyProgress) => void) => {
@@ -419,6 +459,8 @@ export const api = {
   imageHash: (path: string, isRaw: boolean) =>
     invoke<ImageHashResult>("image_hash", { root: currentRoot(), path, isRaw }),
   fileFingerprint: (path: string) => invoke<string>("file_fingerprint", { root: currentRoot(), path }),
+  /** Whether two files are the same byte for byte (read whole): what an "exact copy" is checked by before one is trashed. */
+  filesIdentical: (a: string, b: string) => invoke<boolean>("files_identical", { root: currentRoot(), a, b }),
   /** What was where at the last full look at the library (lib/snapshot), or null. */
   snapshotLoad: (root: string) => invoke<unknown>("snapshot_load", { root }),
   snapshotSave: (root: string, snapshot: unknown) => invoke<void>("snapshot_save", { root, snapshot }),
@@ -442,8 +484,8 @@ export const api = {
     invoke<void>("restore_files", { root: currentRoot(), moves }),
   trashInfo: (root: string, library: Library) =>
     invoke<TrashInfo>("trash_info", { root, library }),
-  emptyTrash: (root: string, library: Library) =>
-    invoke<number>("empty_trash", { root, library }),
+  /** The trash emptied for good, as a job in Activity: how many files were deleted. */
+  emptyTrash: (root: string, library: Library) => fileJob<number>("Emptying the trash", "Trash", "empty_trash", { root, library }),
   scanTrash: (root: string, library: Library) =>
     invoke<MediaItem[]>("scan_trash", { root, library }),
   rawPreview: (path: string) => invoke<ArrayBuffer>("raw_preview", { root: currentRoot(), path }),
@@ -464,16 +506,18 @@ export const fileSrc = (path: string) => convertFileSrc(path);
 /** URL for one of Find's downloads waiting for Import: read through the key it was sealed with (staged.rs). */
 export const stagedSrc = (path: string) => convertFileSrc(path, "staged");
 
-/** URL for an item: through the vault protocol when encrypted, the asset protocol otherwise; a PDF's page drawn about as wide as the screen. */
+/**
+ * URL for an item: through the vault protocol when encrypted, the asset protocol otherwise; a PDF's page drawn about as wide as the screen.
+ * Its modified time goes with it (`v`, which both protocols leave aside: they read the path only), so a file saved over itself
+ * (a video trimmed, a picture rotated) isn't shown from the webview's cache.
+ */
 export const mediaUrl = (item: { primary: string; vaultId?: string; modified?: number }) =>
   isPdfPage(item)
     ? `${convertFileSrc(item.primary, "thumb")}?w=${Math.min(3200, Math.round(window.screen.width * (window.devicePixelRatio || 1)))}&v=${item.modified ?? 0}&root=${encodeURIComponent(currentRoot())}`
-    : item.vaultId
-      ? convertFileSrc(item.vaultId, "vault")
-      : convertFileSrc(item.primary);
+    : `${item.vaultId ? convertFileSrc(item.vaultId, "vault") : convertFileSrc(item.primary)}?v=${item.modified ?? 0}`;
 
 /** Widths the backend makes thumbnails at (thumbs.rs); asking for one of these shares its copy. */
-const THUMB_WIDTHS = [192, 320, 480, 720, 1024];
+const THUMB_WIDTHS = [192, 320, 480, 720, 1024, 1600, 2048];
 /** Formats the backend can't shrink (the webview decodes them), and GIFs, which would stop moving. */
 const NO_THUMB = /\.(heic|heif|avif|gif)$/i;
 

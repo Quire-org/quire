@@ -4,12 +4,13 @@ import { Modal } from "./Modal";
 import { Select } from "./Select";
 import { useStore } from "../store";
 import { api } from "../lib/api";
-import { steppedJob, type Gate } from "../lib/jobs";
+import { steppedJob, wasStopped, type Gate } from "../lib/jobs";
 import { PART, filedFolder, folderName, fromRoot, isFilingName, ownFolderOf, partOf, planParts, targetFor, within } from "../lib/filing";
 import { naturalCompare } from "../lib/format";
 import { isPdfPage } from "../lib/pdf";
 import { folderLabel } from "./OwnFolderPicker";
 import type { DirEntryInfo, Library, MediaItem, Target } from "../lib/types";
+import { isEnter } from "../lib/hotkeys";
 
 type Action = "leave" | "keep";
 
@@ -137,7 +138,7 @@ export function OrganiseDialog() {
             const s = useStore.getState();
             if (!s.root) return;
             const left = await api.listDir(s.root, r.path).catch(() => null);
-            if (left && left.every((e) => e.isDir && e.count === 0)) await api.fsDelete(s.root, [r.path]).catch(() => {});
+            if (left && left.every((e) => e.isDir && e.count === 0)) await api.fsDelete(s.root, [r.path], "Organise").catch(() => {});
             if (back) useStore.setState({ organiseOpen: true });
           })();
         },
@@ -167,7 +168,9 @@ export function OrganiseDialog() {
           s.relocatePaths([[from, renamed]]);
           from = renamed;
         }
-        const [now] = await api.fsMove(root, [from], `${root}/${bucket.path}`);
+        const [now] = await api.fsMove(root, [from], `${root}/${bucket.path}`, "Organise");
+        // Stopped before it moved: it stays where it was, and so does the rest.
+        if (!now) break;
         s.relocatePaths([[from, now]]);
         job.update({ done: ++done });
         // Its loose pictures, and those of the folders of yours in it, filed by the day in each.
@@ -191,7 +194,8 @@ export function OrganiseDialog() {
       setTicked(new Set());
       await load();
     } catch (e) {
-      s.toast(`Organising stopped: ${String(e)}`, "error");
+      if (wasStopped(e)) s.toast(`Organising stopped: ${done} of ${total} done, the rest left as they were`, "warn");
+      else s.toast(`Organising stopped: ${String(e)}`, "error");
     } finally {
       job.finish();
       setRunning(false);
@@ -209,7 +213,7 @@ export function OrganiseDialog() {
           <span className="small dim">Buckets</span>
           <span className="small">{buckets.length ? buckets.map((b) => b.name).join(", ") : "none yet"}</span>
           <span className="grow" />
-          <input className="input" placeholder="New bucket: Private, Professional…" value={newBucket} onChange={(e) => setNewBucket(e.target.value)} onKeyDown={(e) => e.key === "Enter" && void makeBucket()} />
+          <input className="input" placeholder="New bucket: Private, Professional…" value={newBucket} onChange={(e) => setNewBucket(e.target.value)} onKeyDown={(e) => isEnter(e) && void makeBucket()} />
           <button className="btn sm" disabled={!folderName(newBucket)} onClick={() => void makeBucket()}>
             <Plus /> Add
           </button>

@@ -11,8 +11,9 @@ use std::io::Cursor;
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 /// The widths thumbnails are made at: a requested width goes up to the next one,
-/// so nearby tile sizes share one copy.
-pub const WIDTHS: [u32; 5] = [192, 320, 480, 720, 1024];
+/// so nearby tile sizes share one copy. The largest are a phone's or a tablet's screen, where the
+/// viewer shows one until the picture is zoomed (the memory budget below still holds them all).
+pub const WIDTHS: [u32; 7] = [192, 320, 480, 720, 1024, 1600, 2048];
 
 pub fn bucket(w: u32) -> u32 {
     WIDTHS.iter().copied().find(|&b| b >= w).unwrap_or(WIDTHS[WIDTHS.len() - 1])
@@ -179,13 +180,58 @@ pub fn keep(key: String, t: Arc<Thumb>) {
     }
 }
 
+/// Lets go of every thumbnail of a file under `prefix`: a locked vault's pictures
+/// mustn't stay in memory where the next library or a stray request could see them.
+pub fn forget_under(prefix: &str) {
+    let mut c = cache().lock().unwrap_or_else(|p| p.into_inner());
+    c.map.retain(|k, _| !k.starts_with(prefix));
+    let Cache { map, order, bytes } = &mut *c;
+    order.retain(|k| map.contains_key(k));
+    *bytes = map.values().map(|t| t.bytes.len()).sum();
+}
+
 /* ---------------- how many at once ---------------- */
 
 /// Decoding takes a core and the full picture's memory: only so many at once, the
-/// rest wait their turn instead of all starting together when a grid opens.
+/// rest wait their turn instead of all starting together when a grid opens. The
+/// newest asked goes first: a fling past hundreds of tiles leaves them waiting, and
+/// the ones on screen now, asked last, shouldn't wait behind them. The picture is
+/// read only once its turn has come, so those waiting hold nothing of it.
 pub struct Slot;
 
-static SLOTS: (Mutex<usize>, Condvar) = (Mutex::new(0), Condvar::new());
+/// The turns: how many are decoding, and who waits (in the order they asked).
+struct Turns {
+    state: Mutex<(usize, Vec<u64>, u64)>,
+    cv: Condvar,
+}
+
+impl Turns {
+    const fn new() -> Turns {
+        Turns { state: Mutex::new((0, Vec::new(), 0)), cv: Condvar::new() }
+    }
+
+    /// Waits until fewer than `max` are decoding and no one asked after this one is waiting.
+    fn take(&self, max: usize) {
+        let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let me = st.2;
+        st.2 += 1;
+        st.1.push(me);
+        while st.0 >= max || st.1.last() != Some(&me) {
+            st = self.cv.wait(st).unwrap_or_else(|p| p.into_inner());
+        }
+        st.1.pop();
+        st.0 += 1;
+        // The one asked before this may go too, if there is room still.
+        self.cv.notify_all();
+    }
+
+    fn give(&self) {
+        self.state.lock().unwrap_or_else(|p| p.into_inner()).0 -= 1;
+        self.cv.notify_all();
+    }
+}
+
+static TURNS: Turns = Turns::new();
 
 fn max_slots() -> usize {
     std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).clamp(2, 8)
@@ -193,21 +239,14 @@ fn max_slots() -> usize {
 
 impl Slot {
     pub fn take() -> Slot {
-        let (lock, cv) = &SLOTS;
-        let mut n = lock.lock().unwrap_or_else(|p| p.into_inner());
-        while *n >= max_slots() {
-            n = cv.wait(n).unwrap_or_else(|p| p.into_inner());
-        }
-        *n += 1;
+        TURNS.take(max_slots());
         Slot
     }
 }
 
 impl Drop for Slot {
     fn drop(&mut self) {
-        let (lock, cv) = &SLOTS;
-        *lock.lock().unwrap_or_else(|p| p.into_inner()) -= 1;
-        cv.notify_one();
+        TURNS.give();
     }
 }
 
@@ -293,7 +332,33 @@ mod tests {
     fn widths_round_up_to_a_bucket() {
         assert_eq!(bucket(100), 192);
         assert_eq!(bucket(321), 480);
-        assert_eq!(bucket(5000), 1024);
+        assert_eq!(bucket(1170), 1600);
+        assert_eq!(bucket(2048), 2048);
+        assert_eq!(bucket(5000), 2048);
+    }
+
+    #[test]
+    fn the_newest_waiting_goes_first() {
+        let turns = Arc::new(Turns::new());
+        turns.take(1);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut waiting = vec![];
+        for name in ["scrolled past", "on screen"] {
+            let (turns, tx) = (turns.clone(), tx.clone());
+            waiting.push(std::thread::spawn(move || {
+                turns.take(1);
+                tx.send(name).unwrap();
+                turns.give();
+            }));
+            std::thread::sleep(std::time::Duration::from_millis(150));
+        }
+        turns.give();
+        assert_eq!(rx.recv().unwrap(), "on screen");
+        assert_eq!(rx.recv().unwrap(), "scrolled past");
+        for w in waiting {
+            w.join().unwrap();
+        }
+        assert_eq!(turns.state.lock().unwrap().0, 0);
     }
 
     #[test]
@@ -303,5 +368,18 @@ mod tests {
         keep("t-b".into(), big);
         assert!(cached("t-a").is_none());
         assert!(cached("t-b").is_some());
+    }
+
+    #[test]
+    fn a_locked_librarys_thumbnails_are_let_go() {
+        let small = Arc::new(Thumb { bytes: vec![0; 10], mime: "image/jpeg" });
+        keep("/forget-lib/a.jpg|1|2|320".into(), small.clone());
+        keep("/forget-other/b.jpg|1|2|320".into(), small);
+        forget_under("/forget-lib");
+        assert!(cached("/forget-lib/a.jpg|1|2|320").is_none());
+        // The other test fills the budget alongside, so only the count is checked for the rest.
+        let c = cache().lock().unwrap();
+        assert_eq!(c.order.len(), c.map.len());
+        assert_eq!(c.bytes, c.map.values().map(|t| t.bytes.len()).sum::<usize>());
     }
 }

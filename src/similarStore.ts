@@ -1,6 +1,7 @@
 import { useEffect, useMemo } from "react";
 import { create } from "zustand";
 import { api } from "./lib/api";
+import { onLibrary } from "./lib/libraryEvents";
 import { LOOKS_FLOOR, SIGNALS, rankSimilar, type Signal, type SimilarData } from "./lib/similar";
 import { useStore } from "./store";
 import type { MediaItem, TagData } from "./lib/types";
@@ -31,13 +32,16 @@ export function showSimilar(item: MediaItem) {
   useStore.getState().openBrowse();
 }
 
-/** Pictures moved (see followMoves): the one its likes show, and those it found, go on being them. */
-export function followSimilar(move: (key: string) => string | null) {
+/** Pictures moved: the one its likes show, and those it found, go on being them. */
+function followSimilar(move: (key: string) => string | null) {
   const { seed, looks } = useSimilar.getState();
   if (!seed) return;
   const to = (k: string) => move(k) ?? k;
   useSimilar.setState({ seed: to(seed), looks: looks && { of: to(looks.of), near: new Map([...looks.near].map(([k, c]) => [to(k), c])) } });
 }
+
+// Show similar's picture, and those it found, moved while its likes show.
+onLibrary({ name: "Show similar", moved: ({ move }) => followSimilar(move) });
 
 export const endSimilar = () => useSimilar.setState({ seed: null });
 

@@ -2,19 +2,14 @@ import { lazy, Suspense, useEffect, useRef } from "react";
 import { IconContext } from "@phosphor-icons/react";
 import { ActivityScreen } from "../components/Activity";
 import { ConfirmHost } from "../components/Confirm";
-import { FindLogin } from "../components/FindLogin";
-import { FindSourceDialog } from "../components/FindSourceDialog";
 import { FolderBrowserHost } from "../components/FolderBrowser";
-import { KeepDialog } from "../components/KeepDialog";
 import { PluginHost } from "../components/PluginHost";
 import { ScreenGuard } from "../components/ScreenGuard";
-import { SeriesAddDialog } from "../components/SeriesAdd";
 import { Toasts } from "../components/Toasts";
-import { useFind } from "../findStore";
 import { SCREENS } from "../components/TopNav";
 import { api } from "../lib/api";
 import { dialogOpen, isTypingTarget } from "../lib/hotkeys";
-import { HOME_DEVICE } from "../lib/platform";
+import { useShell } from "../lib/platform";
 import { Home } from "../screens/Home";
 import { VaultUnlock } from "../screens/VaultUnlock";
 import { useStore, type Screen } from "../store";
@@ -36,6 +31,11 @@ const MobileAlbums = lazy(() => import("./Albums").then((m) => ({ default: m.Mob
 const MobileTags = lazy(() => import("./Tags").then((m) => ({ default: m.MobileTags })));
 const MobilePeople = lazy(() => import("./People").then((m) => ({ default: m.MobilePeople })));
 const MobileArtists = lazy(() => import("./Artists").then((m) => ({ default: m.MobileArtists })));
+// The dialogs of Find, series and plugins come with their stores, which the first screen has no use for.
+const KeepDialog = lazy(() => import("../components/KeepDialog").then((m) => ({ default: m.KeepDialog })));
+const FindSourceDialog = lazy(() => import("../components/FindSourceDialog").then((m) => ({ default: m.FindSourceDialog })));
+const SeriesAddDialog = lazy(() => import("../components/SeriesAdd").then((m) => ({ default: m.SeriesAddDialog })));
+const FindLogin = lazy(() => import("../components/FindLogin").then((m) => ({ default: m.FindLogin })));
 const MobileScrapbook = lazy(() => import("./Scrapbook").then((m) => ({ default: m.MobileScrapbook })));
 
 let startupHandled = false;
@@ -98,26 +98,40 @@ export default function MobileApp() {
     return () => window.removeEventListener("keydown", onKey);
   }, []);
   // Find's side panel is folded away until asked for, and folds away again as a section is picked.
+  const shell = useShell();
   useEffect(() => {
-    if (HOME_DEVICE !== "phone") return;
-    useStore.setState({ sideCollapsed: true });
-    return useFind.subscribe((f, prev) => {
-      if (f.view !== prev.view) useStore.setState({ sideCollapsed: true });
+    if (shell === "phone") useStore.setState({ sideCollapsed: true });
+  }, [shell]);
+  const onFind = screen === "find";
+  useEffect(() => {
+    if (shell !== "phone" || !onFind) return;
+    let off: (() => void) | undefined;
+    let gone = false;
+    // Find's store is read when Find is first on the screen, not at the start.
+    void import("../findStore").then(({ useFind }) => {
+      if (gone) return;
+      off = useFind.subscribe((f, prev) => {
+        if (f.view !== prev.view) useStore.setState({ sideCollapsed: true });
+      });
     });
-  }, []);
+    return () => {
+      gone = true;
+      off?.();
+    };
+  }, [shell, onFind]);
 
   // Pictures opened from a list come back to that list; the bars give the picture the screen.
   const viewing = screen === "viewer" && (source.kind !== "unsorted" || hudHidden);
   // A picture opened from a list lies over it: the list is still there, as it was, behind it as it is pulled away.
   const under = screen === "viewer" && source.kind !== "unsorted" && UNDER.has(viewerBack) ? viewerBack : null;
   const shown = under ?? screen;
-  const tablet = HOME_DEVICE === "tablet";
+  const tablet = shell === "tablet";
   // A tablet's sidebar stays beside a picture opened from a list; a phone's bar makes way for the picture's own.
   const showNav = screen !== "welcome" && (!viewing || (tablet && !!under));
 
   return (
     <IconContext.Provider value={{ weight: iconWeight, size: 20, className: "ico" }}>
-      <div className={`m-app ${HOME_DEVICE ?? "phone"}`}>
+      <div className={`m-app ${shell ?? "phone"}`}>
         {showNav && tablet && <Sidebar current={shown} />}
         <main className="m-main">
           <ScreenGuard key={shown} screen={shown}>
@@ -142,16 +156,16 @@ export default function MobileApp() {
       <ConfirmHost />
       <FolderBrowserHost />
       <PluginHost />
-      <KeepDialog />
-      <FindSourceDialog />
-      <SeriesAddDialog />
       <Suspense fallback={null}>
+        <KeepDialog />
+        <FindSourceDialog />
+        <SeriesAddDialog />
+        <FindLogin />
         <InfoPanel />
         {settings && <Settings />}
         {importOpen && <ImportDialog />}
       </Suspense>
       {pendingRoot && <VaultUnlock />}
-      <FindLogin />
       <Toasts />
       {locked && <MobileLock />}
     </IconContext.Provider>

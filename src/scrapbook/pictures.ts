@@ -14,15 +14,22 @@ export function useSourcePictures(target: { kind: "album"; key: string } | { kin
   const tagData = useTags((x) => x.data);
   const [pages, setPages] = useState<MediaItem[]>([]);
   const album = target.kind === "album" ? albums.find((a) => a.key === target.key) : undefined;
+  const albumKey = album?.key;
   const albumPath = album?.path;
   useEffect(() => {
+    // Another album's pages are not this one's: none while they load (or if they can't be read).
+    setPages([]);
     if (!root || !album) return;
     let alive = true;
-    void albumPages(root, album).then((list) => alive && setPages(list.filter((i) => i.kind === "image" || i.kind === "raw")), () => {});
+    void albumPages(root, album).then(
+      (list) => alive && setPages(list.filter((i) => i.kind === "image" || i.kind === "raw")),
+      (e) => alive && useStore.getState().toast(`The album's pages couldn't be read: ${String(e)}`, "error"),
+    );
     return () => {
       alive = false;
     };
-  }, [root, albumPath]);
+    // The album by its key and path: the list of albums read again (a new object for the same album) doesn't read its pages again.
+  }, [root, albumKey, albumPath]); // eslint-disable-line react-hooks/exhaustive-deps
   return useMemo(() => {
     if (target.kind === "album") return pages;
     if (!tagData || !target.id) return [];
@@ -35,7 +42,7 @@ export function useSourcePictures(target: { kind: "album"; key: string } | { kin
       if (it && (it.kind === "image" || it.kind === "raw") && !it.albumKey) out.push(it);
     }
     return out;
-  }, [target, pages, tagData, all]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [target, pages, tagData, all]);
 }
 
 /** A picture copied into the scrapbook's own files (scaled to fit `max`), so the cover keeps it whatever happens to the original. */

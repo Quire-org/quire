@@ -257,28 +257,37 @@ mod guess_tests {
     }
 }
 
-/// Move a folder to an exact target path (rename, or copy + delete across devices).
-pub fn move_dir_to(dir: &Path, target: &Path) -> Result<(), String> {
+/// Move a folder to an exact target path (rename, or copy + delete across devices). A copy across
+/// devices waits between files while `ctl` is paused; stopped, what was copied goes again and the
+/// folder stays where it was ("stopped").
+pub fn move_dir_to(dir: &Path, target: &Path, ctl: &crate::jobctl::Control) -> Result<(), String> {
     if target.starts_with(dir) {
         return Err("cannot move a folder into itself".into());
     }
     match fs::rename(dir, target) {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == std::io::ErrorKind::CrossesDevices || e.raw_os_error() == Some(18) => {
-            copy_recursive(dir, target)?;
+            if let Err(e) = copy_recursive(dir, target, ctl) {
+                // Never half a folder left on the other drive: the whole of it is still where it was.
+                let _ = fs::remove_dir_all(target);
+                return Err(e);
+            }
             fs::remove_dir_all(dir).map_err(|e| e.to_string())
         }
         Err(e) => Err(format!("move {}: {e}", dir.display())),
     }
 }
 
-fn copy_recursive(src: &Path, dst: &Path) -> Result<(), String> {
+fn copy_recursive(src: &Path, dst: &Path, ctl: &crate::jobctl::Control) -> Result<(), String> {
     fs::create_dir_all(dst).map_err(|e| e.to_string())?;
     for entry in fs::read_dir(src).map_err(|e| e.to_string())? {
+        if !ctl.go_on() {
+            return Err("stopped".into());
+        }
         let entry = entry.map_err(|e| e.to_string())?;
         let to = dst.join(entry.file_name());
         if entry.file_type().map_err(|e| e.to_string())?.is_dir() {
-            copy_recursive(&entry.path(), &to)?;
+            copy_recursive(&entry.path(), &to, ctl)?;
         } else {
             fs::copy(entry.path(), &to).map_err(|e| e.to_string())?;
         }
@@ -289,6 +298,22 @@ fn copy_recursive(src: &Path, dst: &Path) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_copy_across_drives_stopped_leaves_the_folder_whole_and_nothing_half_copied() {
+        let base = std::env::temp_dir().join(format!("ms-copydir-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(base.join("src/inner")).unwrap();
+        for p in ["src/a.jpg", "src/b.jpg", "src/inner/c.jpg"] {
+            fs::write(base.join(p), b"x").unwrap();
+        }
+        let job = crate::jobctl::register("copydir-test", None, None);
+        crate::jobctl::stop("copydir-test");
+        assert_eq!(copy_recursive(&base.join("src"), &base.join("dst"), &job.ctl), Err("stopped".to_string()));
+        copy_recursive(&base.join("src"), &base.join("all"), &crate::jobctl::Control::default()).unwrap();
+        assert!(base.join("all/inner/c.jpg").is_file() && base.join("src/inner/c.jpg").is_file());
+        let _ = fs::remove_dir_all(&base);
+    }
 
     #[test]
     fn albums_are_subfolders_with_cover_and_counts() {
@@ -313,7 +338,7 @@ mod tests {
         assert_eq!(trip.key, "Albums/Trip");
         assert_eq!(trip.cover.as_ref().unwrap().name, "b");
 
-        let moved = ctx.move_dir(&ar.join("Trip"), &root.join("Keep")).unwrap();
+        let moved = ctx.move_dir(&ar.join("Trip"), &root.join("Keep"), &crate::jobctl::Control::default()).unwrap();
         assert_eq!(moved, root.join("Keep/Trip"));
         assert!(moved.join("sub/c.png").exists());
         let _ = fs::remove_dir_all(&root);
@@ -358,7 +383,9 @@ pub fn decode_name(name: &str) -> Option<String> {
     if !changed {
         return None;
     }
-    let decoded = String::from_utf8_lossy(&out).into_owned();
+    // Escapes that don't make text (`%FF`, half a character) aren't a name that was escaped: left as
+    // they are rather than turned into replacement characters.
+    let decoded = String::from_utf8(out).ok()?;
     let cleaned: String = decoded
         .chars()
         .map(|c| if c.is_control() || c == '/' || c == '\\' || c == ':' { ' ' } else { c })
@@ -424,6 +451,8 @@ mod rename_tests {
         assert_eq!(decode_name("100%"), None); // not an escape
         assert_eq!(decode_name("a%2Fb%12c").as_deref(), Some("a b c")); // slash and control char
         assert!(decode_name("%20%20").is_none()); // decodes to nothing
+        assert_eq!(decode_name("Caf%E9%20Trip"), None); // Latin-1, not UTF-8
+        assert_eq!(decode_name("Half%E2%82"), None); // a character cut short
     }
 
     #[test]

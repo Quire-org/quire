@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { ArrowLeft, Cards, MagnifyingGlass, PencilSimple } from "@phosphor-icons/react";
 import { askText } from "../components/Confirm";
 import { picturesOf, usePeople, type Person } from "../peopleStore";
@@ -10,6 +10,14 @@ import { SwipeDeck, type SwipeCard } from "./SwipeDeck";
 import { TileGrid } from "./TileGrid";
 import { BarSearch } from "./ThumbBar";
 import { MobileTop } from "./TopBar";
+
+/** A person's tile and the space between rows, as the stylesheet has them (.m-person, .m-people-grid); the tile's narrowest width and the gap between tiles. */
+const TILE_H = 196;
+const ROW_GAP = 14;
+const TILE_MIN = 104;
+const COL_GAP = 8;
+/** Rows kept ready above and below the view. */
+const OVERSCAN = 3;
 
 /**
  * Everyone named, their pictures, and the faces that look like each of them to say yes or no to, one
@@ -36,6 +44,31 @@ function Roster() {
   const doubts = useDoubts();
   const [q, setQ] = useState("");
   const [searching, setSearching] = useState(false);
+  // Only the rows in and near the view are made: a library of hundreds of people is hundreds of face crops.
+  const body = useRef<HTMLDivElement>(null);
+  const grid = useRef<HTMLDivElement>(null);
+  const [view, setView] = useState({ top: 0, h: 0, w: 0, at: 0 });
+  useEffect(() => {
+    const el = body.current;
+    if (!el) return;
+    const measure = () => {
+      const g = grid.current;
+      setView({ top: el.scrollTop, h: el.clientHeight, w: g?.clientWidth ?? el.clientWidth, at: g ? g.getBoundingClientRect().top - el.getBoundingClientRect().top + el.scrollTop : 0 });
+    };
+    measure();
+    let raf = 0;
+    const onScroll = () => {
+      if (!raf) raf = requestAnimationFrame(() => ((raf = 0), measure()));
+    };
+    el.addEventListener("scroll", onScroll, { passive: true });
+    const ro = new ResizeObserver(measure);
+    ro.observe(el);
+    return () => {
+      el.removeEventListener("scroll", onScroll);
+      ro.disconnect();
+      cancelAnimationFrame(raf);
+    };
+  }, []);
   const toReview = (id: string) => (suggested.get(id)?.length ?? 0) + (doubts.get(id)?.length ?? 0);
   const list = useMemo(() => {
     const needle = q.trim().toLowerCase();
@@ -45,6 +78,13 @@ function Roster() {
       .map((x) => ({ person: x, pictures: theirs.get(x.id)?.length ?? 0 }))
       .sort((a, b) => b.pictures - a.pictures || a.person.name.localeCompare(b.person.name));
   }, [doc, q, faces]);
+  const cols = Math.max(1, Math.floor((view.w + COL_GAP) / (TILE_MIN + COL_GAP)));
+  const stride = TILE_H + ROW_GAP;
+  const rows = Math.ceil(list.length / cols);
+  const firstRow = Math.max(0, Math.floor((view.top - view.at) / stride) - OVERSCAN);
+  const lastRow = Math.min(rows, Math.ceil((view.top - view.at + view.h) / stride) + OVERSCAN);
+  // Before it is measured, one screenful.
+  const shown = view.h ? list.slice(firstRow * cols, lastRow * cols) : list.slice(0, 60);
   return (
     <>
       <MobileTop current="people">
@@ -57,11 +97,11 @@ function Roster() {
           <input className="input" autoFocus type="search" autoCorrect="off" autoCapitalize="off" spellCheck={false} placeholder="Search people" value={q} onChange={(e) => setQ(e.target.value)} />
         </BarSearch>
       )}
-      <div className="m-collection-body">
+      <div className="m-collection-body" ref={body}>
         {!doc && <p className="m-empty dim">Loading People…</p>}
         {doc && !list.length && <p className="m-empty dim">{q ? "No one is called that." : "No one named yet: faces are found and named on your computer."}</p>}
-        <div className="m-people-grid">
-          {list.map(({ person: x, pictures }) => {
+        <div className="m-people-grid" ref={grid} style={view.h ? { paddingTop: firstRow * stride, paddingBottom: Math.max(0, rows - lastRow) * stride } : undefined}>
+          {shown.map(({ person: x, pictures }) => {
             const face = portraitOf(x, facesOf.get(x.id) ?? []);
             const n = toReview(x.id);
             return (

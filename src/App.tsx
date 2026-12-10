@@ -1,9 +1,10 @@
 import { useEffect } from "react";
 import { IconContext } from "@phosphor-icons/react";
 import { themes } from "./themes";
-import { useStore } from "./store";
+import { docWords, useStore } from "./store";
 import { isTypingTarget, dialogOpen } from "./lib/hotkeys";
 import { flushAll } from "./lib/pending";
+import { adoptBackendJobs } from "./lib/jobs";
 import { statsClosing } from "./lib/stats";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { api } from "./lib/api";
@@ -49,6 +50,7 @@ export default function App() {
   const screen = useStore((s) => s.screen);
   const studio = useScrapbook((s) => s.studio);
   const loading = useStore((s) => s.loading);
+  const stale = useStore((s) => s.stale);
   const settingsOpen = useStore((s) => s.settingsOpen);
   const trashOpen = useStore((s) => s.trashOpen);
   const helpOpen = useStore((s) => s.helpOpen);
@@ -65,6 +67,11 @@ export default function App() {
   const mode = useStore((s) => s.mode);
   const iconWeight = themes.find((t) => t.id === theme)?.iconWeight ?? "regular";
   const openRoot = useStore((s) => s.openRoot);
+
+  // Backend jobs still running from before the page was reloaded (the dev app's restarts) get their row in Activity again.
+  useEffect(() => {
+    void adoptBackendJobs();
+  }, []);
 
   // Faces looked for by themselves, after the tag index (People).
   useEffect(() => {
@@ -101,16 +108,24 @@ export default function App() {
 
   // The window closing: what the stores still have to write (a rating a moment ago) is written first,
   // then the boards' windows and the window go (destroyed: closing it again would only ask this again).
+  // What couldn't be written keeps the window open, said; closed again, it goes without it.
   useEffect(() => {
     let unlisten: (() => void) | null = null;
     let closing = false;
+    let closeAnyway = false;
     void getCurrentWindow()
       .onCloseRequested(async (e) => {
         e.preventDefault();
         if (closing) return;
         closing = true;
         statsClosing();
-        await flushAll().catch(() => {});
+        const failed = await flushAll();
+        if (failed.length && !closeAnyway) {
+          closing = false;
+          closeAnyway = true;
+          useStore.getState().toast(`Not saved: ${docWords(failed).join(", ")}. Close the window again to close without ${failed.length === 1 ? "it" : "them"}.`, "error");
+          return;
+        }
         await import("@tauri-apps/api/webviewWindow")
           .then(async ({ getAllWebviewWindows }) => Promise.all((await getAllWebviewWindows()).filter((w) => w.label.startsWith("board-")).map((w) => w.destroy())))
           .catch(() => {});
@@ -143,6 +158,21 @@ export default function App() {
   // This build's version, for Settings › Updates. Updates are looked for when a library that asks for
   // it opens (see lib/librarySettings).
   useEffect(() => void useUpdates.getState().loadBuild(), []);
+
+  // Quitting (⌘Q, the app's menu) doesn't ask the window: the backend says so before the app goes,
+  // and what the stores still have to write is written.
+  useEffect(() => {
+    const off = listen("app-quitting", () => {
+      statsClosing();
+      // Nothing a stale library holds can be written, so nothing is waited for; then the app goes at
+      // once (an older backend, with no such command, goes by itself after its own wait).
+      void flushAll()
+        .catch(() => [])
+        .then(() => api.quitNow())
+        .catch(() => {});
+    });
+    return () => void off.then((f) => f());
+  }, []);
 
   // A change in an open vault went through, but the vault's list of its files couldn't be written
   // (the backend tries again with the next change): said, not kept quiet.
@@ -194,6 +224,14 @@ export default function App() {
       {importOpen && <ImportDialog />}
       <FindLogin />
       {loading && screen !== "welcome" && <div className="loading-bar mono">{loading}</div>}
+      {stale && (
+        <div className="stale-bar" role="alert">
+          <span>This library was changed on another device while it was open here. What you changed here since can't be saved. Open it again to carry on.</span>
+          <button className="btn primary" onClick={() => void useStore.getState().reopenStale()} autoFocus>
+            Open it again
+          </button>
+        </div>
+      )}
       <Toasts />
     </IconContext.Provider>
   );

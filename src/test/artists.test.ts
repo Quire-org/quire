@@ -235,3 +235,49 @@ describe("an artist's works looked for in the library", () => {
   });
 });
 
+
+describe("what was said of an artist", () => {
+  const link = (id: string) => ({ platform: "example", id, account: id, url: null });
+
+  it("moves to the one they are joined into, each once, and goes with one removed", () => {
+    const a = useArtists.getState();
+    const one = a.create("One", link("1"))!;
+    const two = a.create("Two", link("2"))!;
+    const three = a.create("Three", link("3"))!;
+    useArtists.setState({ doc: { ...useArtists.getState().doc!, notTheirs: [`${one}|a.png`, `${two}|a.png`, `${two}|b.png`, `${three}|c.png`], notSame: [pairKeyOf(one, three), pairKeyOf(one, two), pairKeyOf(two, three)] } });
+    useArtists.getState().merge(one, two);
+    const d = useArtists.getState().doc!;
+    expect([...d.notTheirs!].sort()).toEqual([`${three}|c.png`, `${two}|a.png`, `${two}|b.png`].sort());
+    // "one is not three" became "two is not three" (said already: once); "one is not two" is no pair now.
+    expect(d.notSame).toEqual([pairKeyOf(two, three)]);
+    useArtists.getState().remove(three);
+    expect(useArtists.getState().doc!.notTheirs).toEqual([`${two}|a.png`, `${two}|b.png`]);
+    expect(useArtists.getState().doc!.notSame).toEqual([]);
+  });
+
+  it("keeps the version a document was written as", async () => {
+    const { api } = await import("../lib/api");
+    vi.mocked(api.artistsLoad).mockResolvedValueOnce({ version: 7, artists: {}, items: {}, dismissed: [] });
+    useArtists.setState({ doc: null, docRoot: null });
+    expect((await useArtists.getState().load())?.version).toBe(7);
+  });
+});
+
+const pairKeyOf = (a: string, b: string) => (a < b ? `${a}|${b}` : `${b}|${a}`);
+
+describe("a document that can't be read", () => {
+  it("stays unread, is said once, and is never saved over (a newer Quire's, say)", async () => {
+    const { api } = await import("../lib/api");
+    vi.mocked(api.artistsLoad).mockRejectedValue(new Error("made by a newer Quire"));
+    useArtists.setState({ doc: null, docRoot: null });
+    useStore.setState({ root: "/newer", toasts: [] } as never);
+    expect(await useArtists.getState().load()).toBeNull();
+    expect(await useArtists.getState().load()).toBeNull();
+    expect(useArtists.getState().doc).toBeNull();
+    expect(useStore.getState().toasts.filter((t) => t.text.startsWith("Find's data")).length).toBe(1);
+    useArtists.getState().create("Kaze");
+    await new Promise((r) => setTimeout(r, 400));
+    expect(saved.docs).toEqual([]);
+    vi.mocked(api.artistsLoad).mockResolvedValue(null);
+  });
+});

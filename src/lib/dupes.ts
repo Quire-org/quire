@@ -314,6 +314,16 @@ export function quadsAlike(a: ImageSig, b: ImageSig, threshold: number): number 
   return n;
 }
 
+/**
+ * Whether two pictures of a group look alike themselves, not only through others: a group of look-alikes
+ * is joined pair by pair (A like B, B like C), so A and C may not be. Without signatures it can't be
+ * told, and they count as alike (they were grouped by something).
+ */
+export function alikeDirectly(a: { image?: ImageSig }, b: { image?: ImageSig }, opts: MatchOptions): boolean {
+  if (!a.image || !b.image) return true;
+  return hamming(a.image.phash, b.image.phash) <= opts.imageThreshold || quadsAlike(a.image, b.image, opts.quadThreshold) >= opts.quadsNeeded;
+}
+
 class UnionFind {
   parent: number[];
   constructor(n: number) {
@@ -995,9 +1005,10 @@ export interface ExactPlan {
  * For each exact group of pictures, the copy to keep and the copies to trash.
  * Byte-identical copies share their resolution (one may simply not have been
  * measured). Videos are left alone: a compilation can hold a whole clip, and
- * both are worth keeping.
+ * both are worth keeping. The keeper: the most pixels, then a rated one (the
+ * highest), then the most tags.
  */
-export function planExact(groups: DupeGroup[], info: (m: DupeMember) => { tags: string[]; fp?: string }): ExactPlan[] {
+export function planExact(groups: DupeGroup[], info: (m: DupeMember) => { tags: string[]; fp?: string; rating?: number }): ExactPlan[] {
   const out: ExactPlan[] = [];
   for (const g of groups) {
     if (g.kind !== "exact" || g.members.length < 2) continue;
@@ -1014,6 +1025,7 @@ export function planExact(groups: DupeGroup[], info: (m: DupeMember) => { tags: 
     const ranked = [...g.members].sort(
       (a, b) =>
         pixels(b) - pixels(a) ||
+        (meta.get(b)!.rating ?? -1) - (meta.get(a)!.rating ?? -1) ||
         meta.get(b)!.tags.length - meta.get(a)!.tags.length ||
         // An album page stays anyway, so it is the better keeper.
         Number(!!b.item.albumKey) - Number(!!a.item.albumKey) ||

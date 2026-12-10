@@ -34,6 +34,7 @@ export function PageTurn({ item, index, fit }: { item: MediaItem | undefined; in
     const ms = now - lastAt.current < TURN ? QUICK : TURN;
     lastAt.current = now;
     setTurn({ id: now, from: was.item, forward: index > was.index, ms });
+    // A turn is a move to another item (by its key), with where it was and in which queue as of then.
   }, [item?.key]); // eslint-disable-line react-hooks/exhaustive-deps
 
   if (!turn || !item) return null;
@@ -53,6 +54,7 @@ export function Leaf({ src, motion, away, ms, fit, onDone }: { src: string; moti
   useEffect(() => {
     const t = setTimeout(onDone, going ? ms + 40 : ms + 1000);
     return () => clearTimeout(t);
+    // A leaf is made for one turn: its ms and onDone don't change, and a new onDone each render mustn't put its end off.
   }, [going]); // eslint-disable-line react-hooks/exhaustive-deps
   return (
     <div ref={setBox} className="fitbox page-turn" aria-hidden>

@@ -5,6 +5,7 @@ import { Modal } from "./Modal";
 import { useStore } from "../store";
 import { useFinders } from "../plugins/find";
 import { whereKept } from "../findStore";
+import { isEnter } from "../lib/hotkeys";
 
 /**
  * While a platform's sign-in page is open in its own window: what happens, where the sign-in is
@@ -54,7 +55,7 @@ export function FindLogin() {
               within 30 seconds: that's how long it lasts.
             </p>
             <div className="row">
-              <input className="input grow" autoFocus placeholder="https://…/callback?…&code=…" value={pasted} onChange={(e) => setPasted(e.target.value)} onKeyDown={(e) => (e.stopPropagation(), e.key === "Enter" && send())} />
+              <input className="input grow" autoFocus placeholder="https://…/callback?…&code=…" value={pasted} onChange={(e) => setPasted(e.target.value)} onKeyDown={(e) => (e.stopPropagation(), isEnter(e) && send())} />
               <button className="btn primary" disabled={!pasted.trim()} onClick={send}>
                 Sign in
               </button>

@@ -74,6 +74,8 @@ const { TargetBar } = await import("../components/TargetBar");
 const { ImportDialog } = await import("../components/ImportDialog");
 const { OrganiseDialog, keptName } = await import("../components/OrganiseDialog");
 const { RESERVED_KEYS, suggestHotkey } = await import("../lib/hotkeys");
+// Loaded before a move reaches for it: one still loading here answers half-made, and says it couldn't follow.
+await import("../scrapbook/store");
 
 const settle = async () => {
   for (let i = 0; i < 30; i++) await new Promise((r) => setTimeout(r, 0));

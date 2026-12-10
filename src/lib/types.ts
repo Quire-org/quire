@@ -27,6 +27,8 @@ export interface VaultStatus {
   plaintextFiles: number;
   plaintextBytes: number;
   encryptedFiles: number;
+  /** Encrypted files whose index entry has no fingerprint yet (an older backend doesn't say): `vaultMark` notes them. */
+  unmarked?: number;
   /** "touchid" | "faceid" | "hello" | "keyring" */
   quickMethod: string;
   /** The drive's format as the system names it: "msdos" (FAT), "exfat", "apfs"…, when known. */
@@ -178,12 +180,17 @@ export interface Library {
   seriesNot?: string[];
   /** What is in the trash and where it came from: trash key → the key it had (an album folder's too), so Restore puts it back there. */
   trashFrom?: Record<string, string>;
-  /** The app's settings, kept with the library so any copy of the app opening it has them (see lib/librarySettings). */
+  /** The settings set while this library was open, kept with it so any copy of the app opening it has them (see lib/librarySettings). */
   settings?: LibrarySettings;
 }
 
-/** Settings kept with a library: each is also remembered on the computer, for before a library is open. */
-export interface LibrarySettings {
+/**
+ * The settings as they show (the app's own, or a library's over them): a setting of several fields
+ * (sounds, the slideshow, asking before going online) whole.
+ */
+export interface ShownSettings {
+  /** This library uses the app's settings, and changes them: its own are put aside until it is turned off. */
+  follow?: boolean;
   theme?: string;
   mode?: "light" | "dark" | "system";
   sounds?: { menus: boolean; sorting: boolean; volume: number };
@@ -203,6 +210,17 @@ export interface LibrarySettings {
   /** Checking for updates when the library opens. */
   updates?: { auto: boolean };
 }
+
+/**
+ * Settings a library keeps: those set while it was open, a setting of several fields only by the
+ * fields it changed (the rest follow the app's). The app has its own, for the rest and for before one
+ * opens (see lib/settingsHome).
+ */
+export type LibrarySettings = Omit<ShownSettings, "sounds" | "slideshow" | "online"> & {
+  sounds?: Partial<NonNullable<ShownSettings["sounds"]>>;
+  slideshow?: Partial<NonNullable<ShownSettings["slideshow"]>>;
+  online?: Partial<NonNullable<ShownSettings["online"]>>;
+};
 
 /** Where a picture came from, kept with it through moves: a work on a platform Find searched. */
 export interface ItemSource {
@@ -243,6 +261,8 @@ export interface BackupPlan {
   bytesToCopy: number;
   sourceFiles: number;
   sourceBytes: number;
+  /** Folders (and why) the plan couldn't read: given back unchanged to the run, which then deletes nothing. Missing from an older backend. */
+  unreadable?: [string, string][];
 }
 export interface BackupProgress {
   stage: string;

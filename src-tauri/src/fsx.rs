@@ -49,11 +49,86 @@ pub fn mend_log(path: &Path) -> Result<(), String> {
     fs::OpenOptions::new().write(true).open(path).and_then(|f| f.set_len(whole as u64)).map_err(|e| e.to_string())
 }
 
-/// Write through a temp file and a rename. The temp name is unique per write, so two saves of the same
-/// file running at once (commands run in parallel) can't trip over each other's temp file.
-/// What a write refused beside a locked vault says (see `Ctx::not_beside_a_locked_vault`).
+/// Whether two paths name the same file or folder on the drive (as two names differing only in letter
+/// case do where case isn't told apart): the same file on unix, the same full name as the system
+/// gives it back elsewhere. Links are not followed.
+pub fn same_entry(a: &Path, b: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        matches!((fs::symlink_metadata(a), fs::symlink_metadata(b)), (Ok(x), Ok(y)) if x.dev() == y.dev() && x.ino() == y.ino())
+    }
+    #[cfg(not(unix))]
+    {
+        matches!((fs::canonicalize(a), fs::canonicalize(b)), (Ok(x), Ok(y)) if x == y)
+    }
+}
+
+/// What a write or a read refused beside a locked vault says (see `Ctx::not_beside_a_locked_vault`).
 pub const LOCKED: &str = "The vault is locked: nothing of this library is written in the clear beside it. Unlock it to save.";
 
+/// The document that holds the mark this copy of the app left on the library it has open (see
+/// `session_check`).
+pub const SESSION_DOC: &str = "session";
+
+/// What a save says when the library's mark is not this copy's any more.
+pub const CHANGED_ELSEWHERE: &str = "this library was changed on another device: close it and open it again";
+
+/// How long a mark read back stays good: saves come in bursts, and the drive is read once for them.
+const SESSION_FRESH: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// The library open here, the mark this copy of the app left on it as it opened, and when the mark was
+/// last read back as it was.
+struct Session {
+    root: PathBuf,
+    token: String,
+    checked: Option<std::time::Instant>,
+}
+
+static SESSION: std::sync::Mutex<Option<Session>> = std::sync::Mutex::new(None);
+
+fn session() -> std::sync::MutexGuard<'static, Option<Session>> {
+    SESSION.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+fn token_of(bytes: &[u8]) -> Option<String> {
+    serde_json::from_slice::<serde_json::Value>(bytes).ok()?.get("token")?.as_str().map(String::from)
+}
+
+/// Before a library's state is written over: whether the mark this copy of the app left as it opened
+/// the library is still the one there (`read` reads it). Another device that opened the library
+/// meanwhile left its own, and what this copy holds in memory would undo what was done there. Read
+/// back at most every few seconds. A library this copy left no mark on (one that couldn't be written,
+/// a library not opened through the app) is not asked; a released 1.0.0 leaves none and reads past it.
+pub fn session_check(root: &Path, read: impl FnOnce() -> Result<Option<Vec<u8>>, String>) -> Result<(), String> {
+    let token = match session().as_ref() {
+        Some(s) if s.root == root => {
+            if s.checked.is_some_and(|t| t.elapsed() < SESSION_FRESH) {
+                return Ok(());
+            }
+            s.token.clone()
+        }
+        _ => return Ok(()),
+    };
+    match read() {
+        Ok(Some(b)) if token_of(&b).as_deref() == Some(token.as_str()) => {
+            if let Some(s) = session().as_mut().filter(|s| s.root == root && s.token == token) {
+                s.checked = Some(std::time::Instant::now());
+            }
+            Ok(())
+        }
+        Err(e) if e == LOCKED => Err(e),
+        _ => Err(CHANGED_ELSEWHERE.into()),
+    }
+}
+
+/// The library closed: no mark of this copy's to look for any more.
+pub fn session_end() {
+    *session() = None;
+}
+
+/// Write through a temp file and a rename. The temp name is unique per write, so two saves of the same
+/// file running at once (commands run in parallel) can't trip over each other's temp file.
 pub fn write_atomic(p: &Path, bytes: &[u8]) -> Result<(), String> {
     static N: AtomicU64 = AtomicU64::new(0);
     let _turn = p.parent().and_then(one_at_a_time);
@@ -78,6 +153,32 @@ pub fn write_atomic(p: &Path, bytes: &[u8]) -> Result<(), String> {
         format!("rename {}: {e}", p.display())
     })?;
     sync_dir(p);
+    Ok(())
+}
+
+/// A secret written for this user alone (a remembered key, a sign-in), through a temp file and a
+/// rename. On unix the file is made with mode 0600 from the start, never written first and narrowed
+/// after (another process could open it in between), and the rename replaces one an earlier build
+/// left readable by others. Elsewhere the folder's own access (the user's profile) is what keeps it.
+#[cfg(any(test, not(any(target_os = "macos", target_os = "ios"))))]
+pub fn write_private(p: &Path, bytes: &[u8]) -> Result<(), String> {
+    use std::io::Write;
+    let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("secret");
+    let tmp = p.with_file_name(format!(".{name}.{}.tmp", std::process::id()));
+    let _ = fs::remove_file(&tmp);
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let written = (|| {
+        let mut f = options.open(&tmp)?;
+        f.write_all(bytes)?;
+        f.sync_all()
+    })();
+    if let Err(e) = written.and_then(|_| fs::rename(&tmp, p)) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e.to_string());
+    }
     Ok(())
 }
 
@@ -172,6 +273,9 @@ pub fn sync_dir(p: &Path) {
     let _ = p;
 }
 
+/// A file's size, and a way to read it at an offset (see `Ctx::reader`).
+type Reader<'a> = (u64, crate::dupes::ReadAt<'a>);
+
 pub struct Ctx<'a> {
     pub root: PathBuf,
     pub vault: Option<VaultAccess<'a>>,
@@ -213,6 +317,32 @@ impl<'a> Ctx<'a> {
     pub fn reading(root: &Path, vault: Option<&'a Vault>) -> Ctx<'a> {
         let vault = vault.filter(|v| v.root == root).map(VaultAccess::Read);
         Ctx { root: root.to_path_buf(), vault }
+    }
+
+    /// The library's mark is still this copy's (see `session_check`).
+    pub fn session_ok(&self) -> Result<(), String> {
+        session_check(&self.root, || self.load_meta(SESSION_DOC).map(|t| t.map(String::into_bytes)))
+    }
+
+    /// A library opened by this copy of the app: a new mark left on it, in its vault when that is open.
+    /// The library it holds already keeps its mark, read back now instead (a library opened again
+    /// while it stayed open here is not taken for a new one).
+    pub fn session_begin(&self) -> Result<(), String> {
+        let ours = match session().as_mut().filter(|s| s.root == self.root) {
+            Some(s) => {
+                s.checked = None;
+                true
+            }
+            None => false,
+        };
+        if !ours {
+            let mut bytes = [0u8; 16];
+            rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut bytes);
+            let token = hex::encode(bytes);
+            self.put_meta(SESSION_DOC, &serde_json::json!({ "token": token }).to_string())?;
+            *session() = Some(Session { root: self.root.clone(), token, checked: None });
+        }
+        self.session_ok()
     }
 
     fn rel(&self, p: &Path) -> Option<String> {
@@ -264,6 +394,7 @@ impl<'a> Ctx<'a> {
     /// drive, where its name would be there for anyone to read; else made on the drive.
     pub fn make_dir(&mut self, dir: &Path) -> Result<(), String> {
         let Some(rel) = self.rel(dir) else { return fs::create_dir_all(dir).map_err(|e| e.to_string()) };
+        self.not_beside_a_locked_vault()?;
         let Some(v) = self.vault.as_deref_mut() else { return fs::create_dir_all(dir).map_err(|e| e.to_string()) };
         let keep = format!("{rel}/{KEEP}");
         if v.entry_by_rel(&keep).is_none() {
@@ -405,8 +536,9 @@ impl<'a> Ctx<'a> {
         fs::remove_file(p).map_err(|e| format!("remove {}: {e}", p.display()))
     }
 
-    /// Move a whole folder (disk part and vault part).
-    pub fn move_dir(&mut self, dir: &Path, dest_dir: &Path) -> Result<PathBuf, String> {
+    /// Move a whole folder (disk part and vault part). Copied onto another drive, it is paused and
+    /// stopped with `ctl` between files (stopped: "stopped", and nothing moved).
+    pub fn move_dir(&mut self, dir: &Path, dest_dir: &Path, ctl: &crate::jobctl::Control) -> Result<PathBuf, String> {
         let _one_at_a_time = moves_lock();
         let name = dir.file_name().ok_or("folder has no name")?.to_string_lossy().into_owned();
         let mut target = dest_dir.join(&name);
@@ -417,7 +549,7 @@ impl<'a> Ctx<'a> {
         }
         if dir.is_dir() {
             fs::create_dir_all(dest_dir).map_err(|e| e.to_string())?;
-            crate::albums::move_dir_to(dir, &target)?;
+            crate::albums::move_dir_to(dir, &target, ctl)?;
         }
         if let (Some(from), Some(to)) = (self.rel(dir), self.rel(&target))
             && let Some(v) = self.vault.as_deref_mut() {
@@ -426,11 +558,12 @@ impl<'a> Ctx<'a> {
         Ok(target)
     }
 
-    /// Rename a folder in place (disk part and vault part).
+    /// Rename a folder in place (disk part and vault part). A new name differing only in letter case
+    /// is the same folder on a drive that doesn't tell case apart, not another one in the way.
     pub fn rename_dir(&mut self, from: &Path, to: &Path) -> Result<(), String> {
         let _one_at_a_time = moves_lock();
         if from.is_dir() {
-            if to.exists() {
+            if to.exists() && !same_entry(from, to) {
                 return Err(format!("{} already exists", to.display()));
             }
             fs::rename(from, to).map_err(|e| format!("rename {}: {e}", from.display()))?;
@@ -461,22 +594,37 @@ impl<'a> Ctx<'a> {
     }
 
     pub fn fingerprint(&self, p: &Path) -> Result<String, String> {
+        let (size, read_at) = self.reader(p)?;
+        crate::dupes::fingerprint_with(size, read_at)
+    }
+
+    /// Whether two files hold the same bytes, every one of them compared (decrypted when needed).
+    pub fn same_bytes(&self, a: &Path, b: &Path) -> Result<bool, String> {
+        crate::dupes::same_bytes_with(self.reader(a)?, self.reader(b)?)
+    }
+
+    /// A file's size, and a way to read it at any offset (decrypted when needed).
+    fn reader(&self, p: &Path) -> Result<Reader<'_>, String> {
         if let Some(id) = self.vault_id(p) {
             let v = self.vault.as_deref().unwrap();
             let size = v.entry_by_id(&id).map(|e| e.size).unwrap_or(0);
-            return crate::dupes::fingerprint_with(size, |off, buf| {
-                let bytes = v.read_range(&id, off, off + buf.len() as u64)?;
-                buf[..bytes.len()].copy_from_slice(&bytes);
-                Ok(bytes.len())
-            });
+            return Ok((
+                size,
+                Box::new(move |off, buf: &mut [u8]| {
+                    let bytes = v.read_range(&id, off, off + buf.len() as u64)?;
+                    buf[..bytes.len()].copy_from_slice(&bytes);
+                    Ok(bytes.len())
+                }),
+            ));
         }
-        crate::dupes::file_fingerprint(p)
+        crate::dupes::file_reader(p)
     }
 
     /// A library with a vault that isn't open here: nothing of it is written in the clear beside the
-    /// vault (a save still waiting as it was locked, a job still running, the tag index in memory).
+    /// vault (a save still waiting as it was locked, a job still running, the tag index in memory), and
+    /// nothing read there is taken for the library's (what is in the clear there is not what it holds).
     pub fn not_beside_a_locked_vault(&self) -> Result<(), String> {
-        if crate::vault::exists(&self.root) {
+        if self.vault.is_none() && crate::vault::exists(&self.root) {
             return Err(LOCKED.into());
         }
         Ok(())
@@ -488,6 +636,7 @@ impl<'a> Ctx<'a> {
         if let Some(v) = self.vault.as_deref() {
             return Ok(v.read_meta(name)?.map(|b| String::from_utf8_lossy(&b).into_owned()));
         }
+        self.not_beside_a_locked_vault()?;
         let p = self.root.join(format!(".quire.{name}.json"));
         if !p.exists() {
             return Ok(None);
@@ -496,17 +645,29 @@ impl<'a> Ctx<'a> {
     }
 
     /// A metadata document that won't read, set aside as `<name>.broken` (the latest such; an older
-    /// one goes), so a fresh one can start and the reader keeps what was there.
+    /// one goes), so a fresh one can start and the reader keeps what was there: JSON or bytes; a log
+    /// as `<name>.broken.log`.
     pub fn set_aside_meta(&mut self, name: &str) {
         if let Some(v) = self.vault.as_deref_mut() {
             v.set_aside_meta(name);
             return;
         }
-        let p = self.root.join(format!(".quire.{name}.json"));
-        let _ = fs::rename(&p, self.root.join(format!(".quire.{name}.broken")));
+        for (from, to) in [("json", "broken"), ("bin", "broken"), ("log", "broken.log")] {
+            let p = self.root.join(format!(".quire.{name}.{from}"));
+            if p.is_file() {
+                let _ = fs::rename(&p, self.root.join(format!(".quire.{name}.{to}")));
+            }
+        }
     }
 
+    /// A document written, once the library is still the one this copy of the app opened (see
+    /// `session_check`).
     pub fn save_meta(&self, name: &str, text: &str) -> Result<(), String> {
+        self.session_ok()?;
+        self.put_meta(name, text)
+    }
+
+    fn put_meta(&self, name: &str, text: &str) -> Result<(), String> {
         if let Some(v) = self.vault.as_deref() {
             return v.write_meta(name, text.as_bytes());
         }
@@ -519,6 +680,7 @@ impl<'a> Ctx<'a> {
         if let Some(v) = self.vault.as_deref() {
             return v.read_meta(name);
         }
+        self.not_beside_a_locked_vault()?;
         match fs::read(self.root.join(format!(".quire.{name}.bin"))) {
             Ok(b) => Ok(Some(b)),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
@@ -527,6 +689,7 @@ impl<'a> Ctx<'a> {
     }
 
     pub fn save_meta_bytes(&self, name: &str, bytes: &[u8]) -> Result<(), String> {
+        self.session_ok()?;
         if let Some(v) = self.vault.as_deref() {
             return v.write_meta(name, bytes);
         }
@@ -553,6 +716,7 @@ impl<'a> Ctx<'a> {
         if let Some(v) = self.vault.as_deref() {
             return v.read_meta_records(name);
         }
+        self.not_beside_a_locked_vault()?;
         match fs::read(self.root.join(format!(".quire.{name}.log"))) {
             Ok(b) => Ok(records(&b).into_iter().map(<[u8]>::to_vec).collect()),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
@@ -594,6 +758,7 @@ impl<'a> Ctx<'a> {
         if let Some(v) = self.vault.as_deref() {
             return v.read_blob(name);
         }
+        self.not_beside_a_locked_vault()?;
         match fs::read(self.blobs_dir().join(name)) {
             Ok(b) => Ok(Some(b)),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
@@ -640,6 +805,26 @@ pub fn plaintext_files(root: &Path) -> Vec<FileRef> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_secret_is_for_this_user_alone_from_the_start() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("quire-private-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("github-sign-in.json");
+        // One an earlier build left readable by everyone: replaced, not widened again.
+        fs::write(&p, b"old").unwrap();
+        fs::set_permissions(&p, fs::Permissions::from_mode(0o644)).unwrap();
+        write_private(&p, b"token").unwrap();
+        assert_eq!(fs::read(&p).unwrap(), b"token");
+        assert_eq!(fs::metadata(&p).unwrap().permissions().mode() & 0o777, 0o600);
+        write_private(&dir.join("new.key"), b"key").unwrap();
+        assert_eq!(fs::metadata(dir.join("new.key")).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 2, "no temp file left");
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn a_vaults_folders_are_kept_in_it_not_on_the_drive() {
@@ -794,6 +979,15 @@ mod tests {
         assert_eq!(ctx.read_all(Path::new(&a.primary)).unwrap(), b"aaaa");
         assert_eq!(ctx.read_all(Path::new(&b.primary)).unwrap(), b"bb");
         assert_eq!(ctx.fingerprint(Path::new(&a.primary)).unwrap(), crate::dupes::fingerprint_with(4, |_, buf| { buf[..4].copy_from_slice(b"aaaa"); Ok(4) }).unwrap());
+        // Compared byte for byte, decrypted: a vault file and a plain one alike, and not.
+        fs::write(root.join("DCIM/copy.jpg"), b"aaaa").unwrap();
+        fs::write(root.join("DCIM/other.jpg"), b"aaab").unwrap();
+        assert!(ctx.same_bytes(Path::new(&a.primary), &root.join("DCIM/copy.jpg")).unwrap());
+        assert!(!ctx.same_bytes(Path::new(&a.primary), &root.join("DCIM/other.jpg")).unwrap());
+        assert!(!ctx.same_bytes(Path::new(&a.primary), Path::new(&b.primary)).unwrap(), "another size");
+        assert!(ctx.same_bytes(Path::new(&a.primary), &root.join("DCIM/none.jpg")).is_err());
+        fs::remove_file(root.join("DCIM/copy.jpg")).unwrap();
+        fs::remove_file(root.join("DCIM/other.jpg")).unwrap();
 
         // Move the encrypted pair into Keep: index renames, nothing appears on disk.
         let moved = ctx.move_group(&a.files.iter().map(PathBuf::from).collect::<Vec<_>>(), &root.join("Keep")).unwrap();

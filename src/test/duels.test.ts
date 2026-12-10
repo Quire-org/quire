@@ -109,6 +109,44 @@ describe("the row of comparisons", () => {
   });
 });
 
+describe("the next card, found in one pass", () => {
+  // What it was before: three passes over the pool, and a list searched for each of its members.
+  function before<T extends { key: string; still: boolean }>(pool: T[], dealt: { key: string; still: boolean }[], order: "browse" | "learn", known: (k: string) => { score: number; sure: number }, met: (a: string, b: string) => boolean, random: () => number) {
+    const shown = new Set(dealt.map((d) => d.key));
+    const left = pool.filter((p) => !shown.has(p.key));
+    const last = dealt[dealt.length - 1];
+    const same = last ? left.filter((p) => p.still === last.still) : [];
+    const fresh = last ? same.filter((p) => !met(last.key, p.key)) : [];
+    if (last && fresh.length) return { pick: order === "learn" ? fresh[mostTelling(known(last.key), fresh.map((p) => known(p.key)), random)] : fresh[0], start: false };
+    const others = left.filter((p) => !same.includes(p));
+    const row = same.length >= 2 ? same : [others.filter((p) => p.still), others.filter((p) => !p.still)].find((g) => g.length >= 2);
+    if (!row) return null;
+    return { pick: order === "learn" ? row.reduce((a, b) => (known(b.key).sure > known(a.key).sure ? b : a)) : row[0], start: true };
+  }
+
+  it("gives what the three passes gave, for every state of a deck, both orders", () => {
+    let seed = 7;
+    const rand = () => ((seed = (seed * 16807) % 2147483647) / 2147483647);
+    for (let round = 0; round < 60; round++) {
+      const pool = Array.from({ length: 2 + Math.floor(rand() * 9) }, (_, i) => ({ key: `k${i}`, still: rand() < 0.6 }));
+      const strength = new Map(pool.map((p) => [p.key, { score: rand() * 3 - 1.5, sure: 0.2 + rand() }]));
+      const known = (k: string) => strength.get(k)!;
+      const metPairs = new Set(pool.flatMap((a) => pool.filter((b) => a.key < b.key && rand() < 0.3).map((b) => `${a.key}|${b.key}`)));
+      const met = (a: string, b: string) => metPairs.has([a, b].sort().join("|"));
+      for (const order of ["browse", "learn"] as const) {
+        const dealt: { key: string; still: boolean }[] = [];
+        for (;;) {
+          const want = before(pool, dealt, order, known, met, () => 0.5);
+          const got = nextToCompare(pool, dealt, order, known, met, () => 0.5);
+          expect(got).toEqual(want);
+          if (!got) break;
+          dealt.push(got.pick);
+        }
+      }
+    }
+  });
+});
+
 describe("a swipe across", () => {
   it("is a finger gone far enough across, more across than up or down", () => {
     expect([swipeOf(-45, 30, 200), swipeOf(60, 10, 200), swipeOf(30, 0, 400), swipeOf(45, 60, 200)]).toEqual([-1, 1, 0, 0]);

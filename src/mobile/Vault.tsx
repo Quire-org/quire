@@ -1,9 +1,8 @@
 import { useState } from "react";
 import { Fingerprint, LockKey } from "@phosphor-icons/react";
 import { api } from "../lib/api";
-import { flushAll } from "../lib/pending";
 import { useStore } from "../store";
-import { useLock } from "./lifecycle";
+import { lockNow } from "./lifecycle";
 
 /** Settings' Vault on a phone or tablet: locking it and Face ID. Making one and changing its passphrase are for the computer. */
 export function MobileVault() {
@@ -24,17 +23,11 @@ export function MobileVault() {
       setBusy(false);
     }
   };
-  const lock = async () => {
-    await flushAll().catch(() => {});
-    await api.vaultLock();
-    useStore.getState().set({ settingsOpen: false, vaultOpen: false });
-    useLock.setState({ locked: true });
-  };
 
   return (
     <div className="m-settings-body">
       <p className="dim">The vault locks by itself the moment Quire leaves the screen.</p>
-      <button className="btn" disabled={busy} onClick={() => void run(lock)}>
+      <button className="btn" disabled={busy} onClick={() => void run(lockNow)}>
         <LockKey /> Lock now
       </button>
       <hr className="rule" />

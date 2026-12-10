@@ -5,6 +5,8 @@ import { formatTime } from "../lib/format";
 import type { FaceView, MediaItem } from "../lib/types";
 import { nameMatches, useFaceMode, usePeople, type PeopleDoc, type Person, type PersonKind } from "../peopleStore";
 import { useStore } from "../store";
+import { fold, sameName } from "../lib/names";
+import { isEnter } from "../lib/hotkeys";
 
 /**
  * Faces, wherever one shows: cut from its picture, the one that stands for a person, each person's
@@ -125,19 +127,19 @@ export function NameField({ kind, onDone, placeholder, anyKind, focus = true, re
   const options = useMemo((): NameOption[] => {
     // Of either kind where it may be either (someone in a picture with no face to show it).
     const all = Object.values(people ?? {}).filter((x) => anyKind || x.kind === kind);
-    if (!typed) return lately.map((n) => all.find((x) => x.name.toLowerCase() === n)).filter((x): x is Person => !!x).map((person) => ({ person }));
+    if (!typed) return lately.map((n) => all.find((x) => fold(x.name) === n)).filter((x): x is Person => !!x).map((person) => ({ person }));
     const found = nameMatches(all, typed, (id) => facesOf.get(id)?.length ?? 0).slice(0, 6);
     // No one by exactly that name: a new one, last.
-    return [...found.map((person) => ({ person })), ...(found.some((x) => x.name.toLowerCase() === typed.toLowerCase()) ? [] : [{ fresh: typed }])];
+    return [...found.map((person) => ({ person })), ...(found.some((x) => sameName(x.name, typed)) ? [] : [{ fresh: typed }])];
   }, [people, anyKind, kind, typed, facesOf]);
   const take = (o: NameOption | undefined) => {
     if (!o) return onDone(null);
     const name = "person" in o ? o.person.name : o.fresh;
-    lately.splice(0, lately.length, ...[name.toLowerCase(), ...lately.filter((n) => n !== name.toLowerCase())].slice(0, 6));
+    lately.splice(0, lately.length, ...[fold(name), ...lately.filter((n) => n !== fold(name))].slice(0, 6));
     onDone(name, "person" in o ? o.person : undefined);
   };
   /** By exactly what is typed: the one of that name, else a new one. */
-  const exact = (): NameOption => options.find((o) => "person" in o && o.person.name.toLowerCase() === typed.toLowerCase()) ?? { fresh: typed };
+  const exact = (): NameOption => options.find((o) => "person" in o && sameName(o.person.name, typed)) ?? { fresh: typed };
   return (
     <div className="name-field">
       <input
@@ -153,7 +155,7 @@ export function NameField({ kind, onDone, placeholder, anyKind, focus = true, re
           e.stopPropagation();
           // A name being put together (Japanese, Chinese…): its Enter ends that, not this.
           if (e.nativeEvent.isComposing || e.keyCode === 229) return;
-          if (e.key === "Enter") take(typed && (e.shiftKey || e.metaKey || e.ctrlKey) ? exact() : options[lit]);
+          if (isEnter(e)) take(typed && (e.shiftKey || e.metaKey || e.ctrlKey) ? exact() : options[lit]);
           else if (e.key === "Escape") onDone(null);
           else if (e.key === "ArrowDown") setLit(Math.min(lit + 1, options.length - 1));
           else if (e.key === "ArrowUp") setLit(Math.max(lit - 1, typed ? 0 : -1));

@@ -1,6 +1,6 @@
 import type { ReactNode } from "react";
 import { List } from "@phosphor-icons/react";
-import { HOME_DEVICE } from "../lib/platform";
+import { useShell } from "../lib/platform";
 import { useFinders } from "../plugins/find";
 import { useStore, type Screen } from "../store";
 import { useHere } from "./groups";
@@ -13,6 +13,7 @@ import { BarActions } from "./ThumbBar";
  */
 export function MobileTop({ current, children, bar }: { current: Screen; children?: ReactNode; bar?: ReactNode }) {
   const here = useHere(current);
+  const shell = useShell();
   // Find's sections, once there is a platform to have some.
   const platforms = useFinders((f) => Object.keys(f.finders).length > 0);
   const sections = current === "find" && platforms && (
@@ -20,7 +21,7 @@ export function MobileTop({ current, children, bar }: { current: Screen; childre
       <List />
     </button>
   );
-  if (HOME_DEVICE === "phone")
+  if (shell === "phone")
     return (
       <header className="m-top thin">
         {bar && <div className="m-top-bar">{bar}</div>}

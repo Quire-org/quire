@@ -21,6 +21,11 @@ use std::time::{SystemTime, UNIX_EPOCH};
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 const MAX_ZIP: u64 = 50 * 1024 * 1024;
 const MAX_ENTRY: u64 = 25 * 1024 * 1024;
+/// What a plugin archive may unpack to in all, counted as written (an archive can declare any size).
+const MAX_UNPACKED: u64 = 2 * MAX_ZIP;
+/// Files and folders in a plugin archive: a plugin is a few dozen; tens of thousands of empty ones
+/// would only fill the disk's folder tables.
+const MAX_ENTRIES: usize = 5000;
 const MAX_STORAGE: usize = 5 * 1024 * 1024;
 const MAX_FETCH_BODY: usize = 20 * 1024 * 1024;
 
@@ -115,6 +120,21 @@ pub fn valid_id(id: &str) -> bool {
     (2..=48).contains(&id.len()) && !id.starts_with('-') && id.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
 }
 
+/// Where a plugin's own model file comes from: `owner/name` on Hugging Face (letters, digits, `.`,
+/// `_`, `-`, no `.` or `..` part: the engine makes a folder of it) at a commit, so the file can't
+/// change under it. No repository: not published yet, looked for on this computer instead (the
+/// revision then means nothing, and is empty or a commit).
+fn pinned_on_hugging_face(repository: &str, revision: &str) -> bool {
+    let commit = revision.len() == 40 && revision.chars().all(|c| c.is_ascii_hexdigit());
+    if repository.is_empty() {
+        return revision.is_empty() || commit;
+    }
+    let part = |p: &str| !p.is_empty() && p != "." && p != ".." && p.chars().all(|c| c.is_ascii_alphanumeric() || "._-".contains(c));
+    let mut parts = repository.split('/');
+    let two = matches!((parts.next(), parts.next(), parts.next()), (Some(owner), Some(name), None) if part(owner) && part(name));
+    two && commit
+}
+
 pub fn validate(m: &Manifest) -> Result<(), String> {
     if !valid_id(&m.id) {
         return Err(format!("invalid plugin id \"{}\" (use 2-48 of a-z, 0-9 and -)", m.id));
@@ -144,6 +164,9 @@ pub fn validate(m: &Manifest) -> Result<(), String> {
         }
         if !m.models.iter().any(|x| x == id) {
             return Err(format!("ownModels' \"{id}\" must be named in models too"));
+        }
+        if let Some(f) = om["files"].as_array().into_iter().flatten().find(|f| !pinned_on_hugging_face(f["repository"].as_str().unwrap_or(""), f["revision"].as_str().unwrap_or(""))) {
+            return Err(format!("each file of ownModels' \"{id}\" needs a Hugging Face repository (owner/name) and its revision as a full commit (40 hex characters), or no repository while unpublished: {f}"));
         }
     }
     if let Some(engine) = &m.engine
@@ -229,6 +252,39 @@ pub struct PluginInfo {
     pub error: Option<String>,
     /// Its logo (plugin.json's `icon`) as a `data:` picture, ready to show.
     pub icon: Option<String>,
+    /// Models it brings whose ids another plugin's have already: what is wrong, one line each. Those
+    /// models aren't in Local models (the other plugin's are).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub clashes: Vec<String>,
+}
+
+/// A model declaration as the engine is given it: with the plugin it is of (the engine keys them by
+/// plugin, and refuses an id another plugin has).
+fn whose(mut model: serde_json::Value, plugin: &str) -> serde_json::Value {
+    if let Some(o) = model.as_object_mut() {
+        o.insert("plugin".into(), serde_json::Value::String(plugin.to_string()));
+    }
+    model
+}
+
+/// The models the plugins listed bring, each with its plugin, the first (by plugin id) to name an id
+/// having it; and per plugin, its models whose ids were taken already.
+fn declared(plugins: &[PluginInfo]) -> (Vec<serde_json::Value>, BTreeMap<String, Vec<String>>) {
+    let mut out: Vec<serde_json::Value> = Vec::new();
+    let mut clashes: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for p in plugins {
+        for om in p.manifest.as_ref().map(|m| m.own_models.clone()).unwrap_or_default() {
+            match out.iter().find(|o| o["id"] == om["id"]) {
+                Some(first) => clashes.entry(p.id.clone()).or_default().push(format!(
+                    "its model \"{}\" has the id of one plugin \"{}\" brings: only that one is in Local models, and this plugin can't use its own",
+                    om["id"].as_str().unwrap_or_default(),
+                    first["plugin"].as_str().unwrap_or_default()
+                )),
+                None => out.push(whose(om, &p.id)),
+            }
+        }
+    }
+    (out, clashes)
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -430,6 +486,9 @@ pub fn extract_zip(bytes: &[u8], dest: &Path, sub: Option<&str>) -> Result<PathB
         return Err("plugin archive is larger than 50 MB".into());
     }
     let mut zip = zip::ZipArchive::new(Cursor::new(bytes)).map_err(|e| format!("not a zip archive: {e}"))?;
+    if zip.len() > MAX_ENTRIES {
+        return Err(format!("plugin archive holds more than {MAX_ENTRIES} files"));
+    }
     let mut total = 0u64;
     for i in 0..zip.len() {
         let mut f = zip.by_index(i).map_err(|e| e.to_string())?;
@@ -447,17 +506,18 @@ pub fn extract_zip(bytes: &[u8], dest: &Path, sub: Option<&str>) -> Result<PathB
         if f.size() > MAX_ENTRY {
             return Err(format!("{name} is larger than 25 MB"));
         }
-        total += f.size();
-        if total > MAX_ZIP * 2 {
-            return Err("plugin archive expands to more than 100 MB".into());
-        }
         if let Some(p) = out.parent() {
             fs::create_dir_all(p).map_err(|e| e.to_string())?;
         }
-        let mut buf = Vec::with_capacity(f.size() as usize);
+        // The sizes the archive declares are only its word: what is read out is what counts.
+        let mut buf = Vec::new();
         f.by_ref().take(MAX_ENTRY + 1).read_to_end(&mut buf).map_err(|e| e.to_string())?;
         if buf.len() as u64 > MAX_ENTRY {
             return Err(format!("{name} is larger than 25 MB"));
+        }
+        total += buf.len() as u64;
+        if total > MAX_UNPACKED {
+            return Err("plugin archive expands to more than 100 MB".into());
         }
         fs::write(&out, buf).map_err(|e| e.to_string())?;
     }
@@ -832,24 +892,19 @@ impl Registry {
         if !module.is_file() {
             return Err(format!("the plugin's pipeline {rel} is missing from its folder"));
         }
-        Ok((module, m.models, m.own_models))
+        Ok((module, m.models, m.own_models.into_iter().map(|om| whose(om, id)).collect()))
     }
 
-    /// The models installed plugins bring, for the engine's catalogue (Local models lists and downloads them).
+    /// The models installed plugins bring, for the engine's catalogue (Local models lists and downloads
+    /// them), each with the plugin it is of. A model id another plugin has taken already is not handed
+    /// on: that plugin's `clashes` say so.
     pub fn own_models(&self) -> Vec<serde_json::Value> {
-        let mut out: Vec<serde_json::Value> = Vec::new();
-        for p in self.list() {
-            for om in p.manifest.map(|m| m.own_models).unwrap_or_default() {
-                if !out.iter().any(|o| o["id"] == om["id"]) {
-                    out.push(om);
-                }
-            }
-        }
-        out
+        declared(&self.list()).0
     }
 
     pub fn list(&self) -> Vec<PluginInfo> {
-        self.load_state()
+        let mut infos: Vec<PluginInfo> = self
+            .load_state()
             .into_iter()
             .map(|(id, state)| {
                 let dir = state.linked.clone().map(PathBuf::from).unwrap_or_else(|| self.installed_dir(&id));
@@ -858,9 +913,14 @@ impl Registry {
                     Err(e) => (None, Some(e)),
                 };
                 let icon = manifest.as_ref().and_then(|m| icon_data(&dir, m.icon.as_deref()?));
-                PluginInfo { manifest, id, state, dir: dir.to_string_lossy().into_owned(), error, icon }
+                PluginInfo { manifest, id, state, dir: dir.to_string_lossy().into_owned(), error, icon, clashes: Vec::new() }
             })
-            .collect()
+            .collect();
+        let mut clashes = declared(&infos).1;
+        for info in &mut infos {
+            info.clashes = clashes.remove(&info.id).unwrap_or_default();
+        }
+        infos
     }
 
     /// Granted permissions intersected with what the current manifest asks for.
@@ -1004,17 +1064,20 @@ impl Registry {
         Ok(Some(UpdateInfo { id: id.into(), current: current.version, latest: remote.version.clone(), new_permissions, manifest: remote, commit }))
     }
 
-    /// Install the newer version. New permissions are granted only with `accept_new`;
-    /// otherwise they stay denied and the plugin runs without them.
-    pub fn apply_update(&self, id: &str, accept_new: bool) -> Result<Manifest, String> {
+    /// Install the update the reader looked at: `commit`, the one `check_update` named then. Looked
+    /// for again, it must still be that commit (one pushed since asks for what the reader never saw).
+    /// Of the permissions it newly asks for, only those in `accept` (the ones shown and agreed to)
+    /// are granted; the rest stay denied and the plugin runs without them.
+    pub fn apply_update(&self, id: &str, commit: &str, accept: &[String]) -> Result<Manifest, String> {
         let info = self.check_update(id)?.ok_or("already up to date")?;
+        if !info.commit.eq_ignore_ascii_case(commit) {
+            return Err("the update changed since you looked: look once more".into());
+        }
         let st = self.load_state();
         let prev = st.get(id).cloned().unwrap_or_default();
         let r = prev.github.clone().ok_or("not installed from GitHub")?;
         let mut granted = prev.granted.clone();
-        if accept_new {
-            granted.extend(info.new_permissions.iter().cloned());
-        }
+        granted.extend(info.new_permissions.iter().filter(|p| accept.contains(p)).cloned());
         self.install_github(&r, &info.commit, granted, Some(id))
     }
 
@@ -1244,6 +1307,21 @@ mod tests {
     }
 
     #[test]
+    fn models_are_handed_on_with_their_plugin_and_a_taken_id_is_a_clash() {
+        let info = |id: &str, models: &[&str]| {
+            let mut m = manifest(id, "1.0.0", &["engine"]);
+            m.own_models = models.iter().map(|x| serde_json::json!({ "id": x, "name": x, "files": [] })).collect();
+            PluginInfo { manifest: Some(m), id: id.into(), state: PluginState::default(), dir: String::new(), error: None, icon: None, clashes: vec![] }
+        };
+        let (models, clashes) = declared(&[info("aa", &["spot", "own-a"]), info("bb", &["spot", "own-b"])]);
+        let got: Vec<(&str, &str)> = models.iter().map(|m| (m["id"].as_str().unwrap(), m["plugin"].as_str().unwrap())).collect();
+        assert_eq!(got, [("spot", "aa"), ("own-a", "aa"), ("own-b", "bb")]);
+        assert!(!clashes.contains_key("aa"));
+        assert_eq!(clashes["bb"].len(), 1);
+        assert!(clashes["bb"][0].contains("\"spot\"") && clashes["bb"][0].contains("\"aa\""), "{}", clashes["bb"][0]);
+    }
+
+    #[test]
     fn validates_a_pipeline_and_its_own_models() {
         let mut m = manifest("page-cleaner", "2.0.0", &["media:read", "engine"]);
         m.engine = Some("engine.wasm".into());
@@ -1266,6 +1344,30 @@ mod tests {
         ] {
             m.own_models = vec![bad.clone()];
             assert!(validate(&m).is_err(), "{bad}");
+        }
+        // Published: a repository on Hugging Face, at a commit.
+        let commit = "0123456789abcdef0123456789abcdef01234567";
+        for (repository, revision, ok) in [
+            ("ann/spot-finder", commit, true),
+            ("ann/spot_finder.v2", commit, true),
+            ("", commit, true),
+            ("ann/spot-finder", "main", false),
+            ("ann/spot-finder", "", false),
+            ("ann/spot-finder", &commit[1..], false),
+            ("ann/spot-finder", "0123456789abcdef0123456789abcdef0123456g", false),
+            ("ann", commit, false),
+            ("ann/spot/finder", commit, false),
+            ("../spot", commit, false),
+            ("ann/..", commit, false),
+            ("ann/.", commit, false),
+            ("/spot", commit, false),
+            ("ann/spot finder", commit, false),
+            ("ann\\spot", commit, false),
+            ("", "main", false),
+        ] {
+            let file = serde_json::json!({ "repository": repository, "revision": revision, "name": "seg.pt", "size": 1 });
+            m.own_models = vec![serde_json::json!({ "id": "my-model", "name": "x", "files": [file] })];
+            assert_eq!(validate(&m).is_ok(), ok, "{repository:?} at {revision:?}");
         }
         m.own_models = vec![serde_json::json!({ "id": "my-model", "name": "x", "files": [file] }); 11];
         assert!(validate(&m).unwrap_err().contains("at most 10"));
@@ -1333,6 +1435,13 @@ mod tests {
         // Path traversal is refused before anything is written outside.
         assert!(x(&make_zip(&[("plugin.json", &good), ("../../escape.js", b"x")]), None).is_err());
         assert!(!base.join("escape.js").exists() && !base.parent().unwrap().join("escape.js").exists());
+        // Too many files: refused before any is written.
+        let names: Vec<String> = (0..=MAX_ENTRIES).map(|i| format!("p/{i}.js")).collect();
+        let many = make_zip(&names.iter().map(|n| (n.as_str(), &b""[..])).collect::<Vec<_>>());
+        let d = base.join("many");
+        fs::create_dir_all(&d).unwrap();
+        assert!(extract_zip(&many, &d, None).unwrap_err().contains("more than"));
+        assert!(!d.join("p").exists());
         let _ = fs::remove_dir_all(&base);
     }
 
@@ -1515,16 +1624,39 @@ mod tests {
         assert_eq!(info.new_permissions, vec!["overlay".to_string()]);
 
         // Declining new permissions still updates, without granting them.
-        let m = reg.apply_update("upd", false).unwrap();
+        let m = reg.apply_update("upd", &c2, &[]).unwrap();
         assert_eq!(m.version, "1.1.0");
         assert_eq!(fs::read(reg.installed_dir("upd").join("index.js")).unwrap(), b"v2");
         assert_eq!(reg.effective_permissions("upd"), vec!["storage".to_string()]);
         assert!(reg.check_update("upd").unwrap().is_none(), "now current");
 
+        // An update pushed after the reader looked, asking for more: refused, nothing granted.
+        let c4 = "d".repeat(40);
+        let c5 = "e".repeat(40);
+        let m3 = serde_json::to_vec(&manifest("upd", "1.2.0", &["storage", "overlay", "viewer"])).unwrap();
+        let m4 = serde_json::to_vec(&manifest("upd", "1.3.0", &["storage", "overlay", "viewer", "media:read", "media:write"])).unwrap();
+        publish(&c4, &m3, b"v3");
+        let seen = reg.check_update("upd").unwrap().expect("update available");
+        assert_eq!(seen.new_permissions, vec!["overlay".to_string(), "viewer".to_string()]);
+        publish(&c5, &m4, b"v4");
+        let err = reg.apply_update("upd", &seen.commit, &seen.new_permissions).unwrap_err();
+        assert!(err.contains("changed"), "{err}");
+        assert_eq!(fs::read(reg.installed_dir("upd").join("index.js")).unwrap(), b"v2");
+        assert_eq!(reg.effective_permissions("upd"), vec!["storage".to_string()]);
+        // Looked at again: only what was agreed to is granted, not what else it asks for, nor
+        // anything named that it doesn't newly ask for.
+        let seen = reg.check_update("upd").unwrap().expect("update available");
+        assert_eq!(seen.commit, c5);
+        reg.apply_update("upd", &c5, &["viewer".into(), "media:read".into(), "find".into()]).unwrap();
+        assert_eq!(fs::read(reg.installed_dir("upd").join("index.js")).unwrap(), b"v4");
+        let mut granted = reg.effective_permissions("upd");
+        granted.sort();
+        assert_eq!(granted, vec!["media:read".to_string(), "storage".to_string(), "viewer".to_string()]);
+
         // A missing repository gives a readable error and changes nothing.
         let err = reg.install("https://github.com/ann/missing", vec![], None).unwrap_err();
         assert!(err.contains("not found on GitHub"), "{err}");
-        assert_eq!(fs::read(reg.installed_dir("upd").join("index.js")).unwrap(), b"v2");
+        assert_eq!(fs::read(reg.installed_dir("upd").join("index.js")).unwrap(), b"v4");
         let _ = fs::remove_dir_all(&base);
     }
 }

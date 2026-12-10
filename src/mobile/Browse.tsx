@@ -12,10 +12,11 @@ import { Thumb } from "../components/Thumb";
 import { haptic } from "../lib/haptics";
 import { useScrollMemory } from "../lib/scrollMemory";
 import { statsOn } from "../lib/stats";
-import { HOME_DEVICE } from "../lib/platform";
+import { useShell } from "../lib/platform";
+import { visibleSpan } from "../lib/justify";
 import { tileShapes } from "../lib/tileShapes";
 import type { MediaItem } from "../lib/types";
-import { FILTERS_OFF, useBrowseItems, type SortSel } from "../screens/browseItems";
+import { FILTERS_OFF, moveMany, rateMany, trashMany, useBrowseItems, type SortSel } from "../screens/browseItems";
 import { seriesActionFor } from "../seriesStore";
 import { showSimilar } from "../similarStore";
 import { useStore } from "../store";
@@ -29,13 +30,13 @@ import { MobileTop } from "./TopBar";
 const GAP = 3;
 /** Pixels of grid kept ready past the screen each way. */
 const OVERSCAN = 700;
-const COLS_CHOICES = HOME_DEVICE === "tablet" ? [3, 4, 5, 6, 8] : [2, 3, 4, 5];
+const COLS_CHOICES = { tablet: [3, 4, 5, 6, 8], phone: [2, 3, 4, 5] };
 
 type Sheet = "view" | "rate" | "move" | "tags" | "artist";
 
 /** Everything in the library as a grid to thumb through, narrowed by the same filters as on a computer. */
 export function MobileBrowse() {
-  const s = useStore(useShallow((x) => ({ busy: x.busy, browseFilters: x.browseFilters, library: x.library, loadAll: x.loadAll, allStale: x.allStale, loading: x.loading, moveItem: x.moveItem, openViewer: x.openViewer, root: x.root, set: x.set, setBrowseFilters: x.setBrowseFilters, setRating: x.setRating, toast: x.toast, trashItem: x.trashItem })));
+  const s = useStore(useShallow((x) => ({ busy: x.busy, browseFilters: x.browseFilters, library: x.library, loadAll: x.loadAll, allStale: x.allStale, loading: x.loading, openViewer: x.openViewer, root: x.root, set: x.set, setBrowseFilters: x.setBrowseFilters, toast: x.toast })));
   const { all, items, tiles, filters, similar, seedKey, seedItem, seriesOf, ratings, targetName } = useBrowseItems();
   const targets = s.library?.targets ?? [];
   const f = s.browseFilters;
@@ -47,6 +48,7 @@ export function MobileBrowse() {
   const [selecting, setSelecting] = useState(false);
   const [comparing, setComparing] = useState(false);
   const [selected, setSelected] = useState<Set<string>>(new Set());
+  const shell = useShell();
   const [cols, setCols] = useColumns(TILE_COLS_KEY, TILE_COLS_DEFAULT);
   const [menu, setMenu] = useState<{ at: { x: number; y: number }; items: MenuItem[] } | null>(null);
   // What a menu or the selection bar acts on: the keys of pictures, for the tag and artist sheets.
@@ -56,15 +58,20 @@ export function MobileBrowse() {
     void useTags.getState().load();
     void useVersions.getState().load();
   }, [s.root]);
+  // s.loadAll is the store's.
   useEffect(() => void s.loadAll(), [s.root, s.allStale]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // Drop what is no longer listed (moved, trashed, filtered out) from the selection.
+  // Only when the list changes, not on each tap that selects a tile.
   useEffect(() => {
-    if (!selected.size) return;
-    const keys = new Set(items.map((i) => i.key));
-    const next = new Set([...selected].filter((k) => keys.has(k)));
-    if (next.size !== selected.size) setSelected(next);
-  }, [items, selected]);
+    setSelected((sel) => {
+      if (!sel.size) return sel;
+      const keys = new Set(items.map((i) => i.key));
+      const next = new Set([...sel].filter((k) => keys.has(k)));
+      return next.size === sel.size ? sel : next;
+    });
+  }, [items]);
+  const byKey = useMemo(() => new Map(items.map((i) => [i.key, i])), [items]);
 
   /* ---------- layout ---------- */
   const aspects = useMemo(() => ({ current: tileShapes(s.root) }), [s.root]);
@@ -104,7 +111,7 @@ export function MobileBrowse() {
       if (el) setViewport({ top: el.scrollTop, h: el.clientHeight });
     });
   };
-  const { pos, total, colW } = useMemo(() => {
+  const layoutOf = useMemo(() => {
     const colW = (gridW - GAP * (cols - 1)) / cols;
     const heights = new Array<number>(cols).fill(0);
     const pos = tiles.map(({ item }) => {
@@ -116,11 +123,21 @@ export function MobileBrowse() {
       heights[c] = y + h + GAP;
       return { x: c * (colW + GAP), y, h, ratio };
     });
-    return { pos, total: Math.max(0, ...heights), colW };
+    // Tops only go down, so the tiles in view are found by bisection (visibleSpan).
+    const tops = Float64Array.from(pos, (p) => p.y);
+    return { pos, tops, tallest: pos.reduce((m, p) => Math.max(m, p.h), 0), total: Math.max(0, ...heights), colW };
+    // The shapes are filled in place: aspectVersion says when.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [tiles, gridW, cols, layout, aspectVersion, aspects]);
+  const { pos, tops, tallest, total, colW } = layoutOf;
   const minY = viewport.top - OVERSCAN;
   const maxY = viewport.top + viewport.h + OVERSCAN;
+  const inView = useMemo(() => {
+    const { start, end } = visibleSpan(tops, tallest, minY, maxY);
+    const out: number[] = [];
+    for (let i = start; i < end; i++) if (pos[i].y + pos[i].h >= minY && pos[i].y <= maxY) out.push(i);
+    return out;
+  }, [pos, tops, tallest, minY, maxY]);
 
   /* ---------- acting ---------- */
   const open = (i: number) => {
@@ -143,21 +160,20 @@ export function MobileBrowse() {
     setSelected(new Set());
   };
   const onTile = (i: number) => (selecting ? (haptic("tick"), toggle(i)) : open(i));
-  const selectedItems = useMemo(() => items.filter((i) => selected.has(i.key)), [items, selected]);
+  const selectedItems = useMemo(() => [...selected].flatMap((k) => byKey.get(k) ?? []), [byKey, selected]);
   const seriesAction = useMemo(() => seriesActionFor(selectedItems, seriesOf), [selectedItems, seriesOf]);
   const hasVersions = useVersions((v) => Object.keys(v.links).length > 0);
   const moveAll = async (list: MediaItem[], targetId: string) => {
     stopSelecting();
     setSheet(null);
-    for (const it of list) await s.moveItem(it, targetId);
+    await moveMany(list, targetId);
   };
   const trashAll = async (list: MediaItem[]) => {
     stopSelecting();
-    for (const it of list) await s.trashItem(it);
+    await trashMany(list);
   };
   const rateAll = (r: number | null) => {
-    for (const it of selectedItems) s.setRating(it, r);
-    s.toast(r == null ? `Cleared ${selectedItems.length} ratings` : `Rated ${selectedItems.length} items ${r}`, "ok");
+    void rateMany(selectedItems, r);
     setSheet(null);
   };
   const askFor = (keys: string[], what: "tags" | "artist") => {
@@ -190,7 +206,7 @@ export function MobileBrowse() {
     setComparing(true);
   };
   // On a phone the filters are in the order sheet, and its button lights while some are on.
-  const phone = HOME_DEVICE === "phone";
+  const phone = shell === "phone";
   const filtersOn = filters.some((x) => x.chips.length > 0);
 
   return (
@@ -228,9 +244,9 @@ export function MobileBrowse() {
       <div className="scroller m-scroller" ref={scrollerRef} onScroll={onScroll}>
         <div className="masonry" style={{ height: total }}>
           {gridW > 0 &&
-            tiles.map(({ item: it, members }, i) => {
+            inView.map((i) => {
+              const { item: it, members } = tiles[i];
               const p = pos[i];
-              if (p.y + p.h < minY || p.y > maxY) return null;
               return (
                 <div key={it.primary} className={`mtile ${members.length > 1 ? "stacked" : ""}`} style={{ transform: `translate(${p.x}px, ${p.y}px)`, width: colW }} onContextMenu={(e) => tileMenu(e, it, i)}>
                   {members.length > 1 && (
@@ -323,7 +339,7 @@ export function MobileBrowse() {
           </div>
           <div className="label">Across</div>
           <div className="chips">
-            {COLS_CHOICES.map((n) => (
+            {COLS_CHOICES[shell === "tablet" ? "tablet" : "phone"].map((n) => (
               <button key={n} className={chip(cols === n)} onClick={() => setCols(n)}>
                 {n}
               </button>

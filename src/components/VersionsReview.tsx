@@ -1,3 +1,4 @@
+import type { ReactNode } from "react";
 import { ArrowRight, Check, X } from "@phosphor-icons/react";
 import { Modal } from "./Modal";
 import { Flag } from "./Flag";
@@ -22,13 +23,13 @@ export function VersionsReview({ pairs, onClose }: { pairs: VersionPair[]; onClo
   if (!shown.length) return null;
   return (
     <Modal title={`${shown.length} work${shown.length === 1 ? "" : "s"} in two languages?`} onClose={onClose} wide>
-      <p className="dim">These came in from the same artist with about as many pages and most of their tags the same, in another language. Linked, they are one album: the translation is read through its original, and tags, artist and rating go on both.</p>
+      <p className="dim">These came in from the same artist in another language, and more than one of their pages is the same picture. Linked, they are one album: the translation is read through its original, and tags, artist and rating go on both.</p>
       <div className="source-list">
         {shown.map((p) => (
           <div key={`${p.original}|${p.translation}`} className="version-row">
             <Side album={byKey.get(p.original)!} code={lib?.albumLanguages?.[p.original]} />
             <ArrowRight className="dim" />
-            <Side album={byKey.get(p.translation)!} code={lib?.albumLanguages?.[p.translation]} />
+            <Side album={byKey.get(p.translation)!} code={lib?.albumLanguages?.[p.translation]} alike={<span className="small dim">{p.alike} of {p.of} pages the same pictures</span>} />
             <div className="source-acts">
               <button className="btn sm primary" onClick={() => link(p)} title="The second is a translation of the first">
                 <Check /> Link
@@ -44,7 +45,7 @@ export function VersionsReview({ pairs, onClose }: { pairs: VersionPair[]; onClo
   );
 }
 
-function Side({ album, code }: { album: Album; code?: string }) {
+function Side({ album, code, alike }: { album: Album; code?: string; alike?: ReactNode }) {
   const root = useStore((s) => s.root);
   return (
     <div className="version-side">
@@ -55,6 +56,7 @@ function Side({ album, code }: { album: Album; code?: string }) {
           <b className="ellipsis">{album.name}</b>
         </span>
         <span className="small dim">{album.count} pages</span>
+        {alike}
       </div>
     </div>
   );

@@ -1552,7 +1552,6 @@ section p {
 }
 .theme-swatch:hover {
   transform: translateY(-1px);
-  box-shadow: var(--glow);
   border-color: var(--accent);
 }
 .theme-swatch:focus-visible {
@@ -1749,6 +1748,28 @@ section p {
   color: var(--accent-2);
   z-index: 150;
   font-size: 12px;
+}
+
+/* A library changed elsewhere while open here: one lasting bar over everything, until it is opened again. */
+.stale-bar {
+  position: fixed;
+  left: 50%;
+  top: 12px;
+  transform: translateX(-50%);
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  max-width: min(720px, 92vw);
+  padding: 10px 14px;
+  background: var(--bg-2);
+  border: 1px solid var(--danger);
+  color: var(--fg);
+  z-index: 400;
+  font-size: 13px;
+}
+.open-problem {
+  margin: 0;
+  color: var(--danger);
 }
 
 /* ---------- Browse filters / Duplicates ---------- */
@@ -2229,7 +2250,6 @@ button.badge-button:hover {
   position: absolute;
   left: 0;
   top: 0;
-  will-change: transform;
 }
 .thumb-media {
   aspect-ratio: auto;
@@ -2312,17 +2332,6 @@ button.badge-button:hover {
 }
 [data-theme="cozy"] .deco {
   display: block;
-}
-.deco-corner {
-  position: absolute;
-  right: 14px;
-  bottom: 6px;
-  opacity: 0.9;
-  pointer-events: none;
-}
-.welcome-card {
-  position: relative;
-  overflow: hidden;
 }
 .deco-side {
   margin-top: auto;
@@ -2939,7 +2948,6 @@ button.badge-button:hover {
 }
 .stat.clickable:hover {
   border-color: var(--accent);
-  box-shadow: var(--glow);
 }
 .stat-v {
   font-size: 18px;
@@ -10488,7 +10496,6 @@ html.show-keys .home-block-head .kbd {
 .home-preset:hover,
 .home-preset:focus-visible {
   border-color: var(--accent);
-  box-shadow: var(--glow);
 }
 .home-preset-map {
   display: grid;
@@ -11000,6 +11007,8 @@ html.show-keys .home-block-head .kbd {
 .brand-home:not(:disabled):hover,
 .brand-home.on {
   color: var(--accent-2);
+}
+.brand-home.on {
   text-shadow: var(--glow);
 }
 

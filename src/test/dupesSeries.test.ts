@@ -66,8 +66,9 @@ describe("a group in Duplicates, with some of it a series", () => {
     expect(button(host, /as a series, trash/)).toBeUndefined();
     await act(async () => boxes()[1].click());
     await act(async () => button(host, /Keep 2 as a series, trash 1/)!.click());
+    // What c carries goes onto the kept ones first (the other stores read), then it goes.
+    await act(async () => vi.waitFor(() => expect(trashed).toEqual(["c.jpg"])));
     for (let i = 0; i < 5; i++) await act(async () => {});
-    expect(trashed).toEqual(["c.jpg"]);
     expect(useStore.getState().library!.series).toEqual([["a.jpg", "b.jpg"]]);
     expect(useDupes.getState().groups).toEqual([]);
     root.unmount();

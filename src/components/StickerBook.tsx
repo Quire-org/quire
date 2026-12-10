@@ -8,6 +8,7 @@ import { albumKeyOf, nameOf, typeOf, useTags } from "../tagsStore";
 import { usePeople } from "../peopleStore";
 import { useArtists } from "../artistsStore";
 import { ask } from "./Confirm";
+import { dialogOpen } from "../lib/hotkeys";
 import { formatDate } from "../lib/format";
 import { canThumb, mediaUrl, thumbUrl } from "../lib/api";
 
@@ -420,7 +421,7 @@ export function StickerBook({ onMake, bar }: { onMake: () => void; bar?: HTMLEle
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if ((e.target as HTMLElement)?.closest?.("input, textarea, [contenteditable]")) return;
+      if ((e.target as HTMLElement)?.closest?.("input, textarea, [contenteditable]") || dialogOpen()) return;
       // Right to left, the next page is to the left.
       if (e.key === "PageDown" || e.key === (rtl ? "ArrowLeft" : "ArrowRight")) go(target + 1);
       else if (e.key === "PageUp" || e.key === (rtl ? "ArrowRight" : "ArrowLeft")) go(target - 1);

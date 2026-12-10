@@ -1,6 +1,8 @@
-import { useEffect } from "react";
+import { lazy, Suspense } from "react";
 import { MagnifyingGlass } from "@phosphor-icons/react";
-import { keepFetchedIcon, useFind, useFindImage } from "../findStore";
+
+// The part that reads Find's store loads when an icon is given by address, so the phone's first load goes without it.
+const Fetched = lazy(() => import("./PlatformIconFetched"));
 
 /**
  * A platform's (or one of its sites') own icon: one its plugin brings along as it is, else the one
@@ -8,12 +10,13 @@ import { keepFetchedIcon, useFind, useFindImage } from "../findStore";
  * waits to go online); Find's mark until it has come, or when it has none.
  */
 export function PlatformIcon({ pluginId, url, size = 16 }: { pluginId: string; url: string | null; size?: number }) {
-  const inline = url?.startsWith("data:image/") ? url : null;
-  const kept = useFind((f) => (url && !inline ? f.icons[url] : undefined));
-  const img = useFindImage(pluginId, inline || kept ? null : url);
-  useEffect(() => {
-    if (url && img.src && !kept) keepFetchedIcon(url, img.src);
-  }, [url, img.src, kept]);
-  const src = inline ?? kept ?? img.src;
-  return src ? <img className="platform-icon" src={src} alt="" width={size} height={size} draggable={false} /> : <MagnifyingGlass size={size} />;
+  if (url?.startsWith("data:image/")) return <img className="platform-icon" src={url} alt="" width={size} height={size} draggable={false} />;
+  const mark = <MagnifyingGlass size={size} />;
+  // With no address there is nothing to fetch: Find's mark, as before.
+  if (!url) return mark;
+  return (
+    <Suspense fallback={mark}>
+      <Fetched pluginId={pluginId} url={url} size={size} />
+    </Suspense>
+  );
 }

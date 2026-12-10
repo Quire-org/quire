@@ -65,6 +65,7 @@ export function Drive() {
 
   useEffect(() => {
     if (s.root) api.driveInfo(s.root).then(setInfo).catch((e) => s.toast(String(e), "error"));
+    // For each library: s.toast is the store's.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [s.root]);
 

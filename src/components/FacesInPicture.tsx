@@ -230,6 +230,7 @@ export function FacesPanel({ videoRef }: { videoRef?: RefObject<HTMLVideoElement
     return () => {
       live = false;
     };
+    // Once as each item comes up (by its key): the same one changing (rated, tagged) isn't looked at again.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [show, key]);
 
@@ -242,6 +243,7 @@ export function FacesPanel({ videoRef }: { videoRef?: RefObject<HTMLVideoElement
     if (!v) return;
     if (v.readyState >= 1) showMoment(v, m.at);
     else v.addEventListener("loadedmetadata", () => showMoment(v, m.at), { once: true });
+    // Once as each item comes up (by its key); videoRef is a ref.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [show, key]);
 

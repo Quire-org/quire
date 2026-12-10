@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useStore } from "../store";
 import { api, pickFolder } from "../lib/api";
 import { Modal } from "../components/Modal";
@@ -43,22 +43,29 @@ export function Backup() {
     }
   };
 
+  // The comparison asked for last: one still on its way when the folder or Skip trash changed is
+  // dropped, or Run would copy by a plan made for the folder before (or the trash as it was).
+  const asked = useRef(0);
   const analyse = async () => {
     if (!s.root || !s.library || !dest) return;
+    const n = ++asked.current;
     setPlanning(true);
     setOutcome(null);
     try {
-      setPlan(await api.backupPlan(s.root, dest, s.library, skipTrash));
+      const made = await api.backupPlan(s.root, dest, s.library, skipTrash);
+      if (n !== asked.current) return;
+      setPlan(made);
       setProblem(null);
     } catch (e) {
-      setProblem(String(e).replace(/^Error: /, ""));
+      if (n === asked.current) setProblem(String(e).replace(/^Error: /, ""));
     } finally {
-      setPlanning(false);
+      if (n === asked.current) setPlanning(false);
     }
   };
 
   useEffect(() => {
-    if (dest && !plan && !planning && !problem) void analyse();
+    if (dest && !plan && !problem) void analyse();
+    // On another folder or Skip trash (each clears the plan): analyse is this render's, with them.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [dest, skipTrash]);
 
@@ -80,7 +87,8 @@ export function Backup() {
     }
   };
 
-  const todo = plan ? plan.copy.length + plan.update.length + plan.moves.length + (mirror ? plan.extra.length : 0) : 0;
+  const unreadable = plan?.unreadable ?? [];
+  const todo = plan ? plan.copy.length + plan.update.length + plan.moves.length + (mirror && !unreadable.length ? plan.extra.length : 0) : 0;
   const pct = progress && progress.totalBytes ? Math.round((progress.doneBytes / progress.totalBytes) * 100) : progress && progress.totalFiles ? Math.round((progress.doneFiles / progress.totalFiles) * 100) : 0;
 
   return (
@@ -139,11 +147,27 @@ export function Backup() {
               <span className={plan.moves.length ? "accent-text" : "dim"}>{plan.moves.length} files renamed in the backup, no copying</span>
               <span className="label">Only in backup</span>
               <span className={plan.extra.length ? (mirror ? "accent-text" : "dim") : "dim"}>
-                {plan.extra.length} files{plan.extra.length ? (mirror ? ", will be deleted" : ", kept (mirror deletions is off)") : ""}
+                {plan.extra.length} files{plan.extra.length ? (unreadable.length ? ", kept (some folders couldn't be read)" : mirror ? ", will be deleted" : ", kept (mirror deletions is off)") : ""}
               </span>
               <span className="label">To copy</span>
               <span className="accent-text">{formatBytes(plan.bytesToCopy)}</span>
             </div>
+            {unreadable.length > 0 && (
+              <div className="backup-problem small">
+                <p>
+                  {unreadable.length === 1 ? "A folder" : `${unreadable.length} folders`} here couldn't be read, so what is in {unreadable.length === 1 ? "it" : "them"} can't be compared.
+                  {mirror ? " Mirroring deletes nothing this time." : " If you mirror deletions, nothing is deleted this time."}
+                </p>
+                <div className="mono">
+                  {unreadable.slice(0, 20).map(([p, why]) => (
+                    <div key={p} className="ellipsis" title={`${p}: ${why}`}>
+                      {p}: {why}
+                    </div>
+                  ))}
+                  {unreadable.length > 20 && <div className="faint">… and {unreadable.length - 20} more</div>}
+                </div>
+              </div>
+            )}
             {plan.moves.length > 0 && (
               <details className="advanced">
                 <summary className="label">Moves</summary>

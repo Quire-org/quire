@@ -7,6 +7,7 @@ import { api, canThumb, pickFolder, thumbUrl } from "../lib/api";
 import { fromRoot, within } from "../lib/filing";
 import { naturalCompare } from "../lib/format";
 import type { DirEntryInfo, Library, MediaItem } from "../lib/types";
+import { isEnter } from "../lib/hotkeys";
 
 /** Pictures shown on a folder's tile, from inside it. */
 const PREVIEWS = 4;
@@ -174,7 +175,7 @@ function FolderBrowser({ pick, root, onAnswer }: { pick: Pick; root: string; onA
                 if (e.key === "Backspace" && !q) {
                   e.preventDefault();
                   up();
-                } else if (e.key === "Enter") {
+                } else if (isEnter(e)) {
                   e.preventDefault();
                   // What is typed names one folder here: into it; else this one is chosen.
                   if (q.trim() && shown.length === 1) go(shown[0].path);

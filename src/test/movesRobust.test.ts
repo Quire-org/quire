@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { findMoves, nextSnapshot, seenIn, snapshotSig, type Orphan, type Snapshot } from "../lib/reconcile";
+import { findMoves, firstSeenIn, goneOrphan, nextSnapshot, seenIn, snapshotSig, type Orphan, type Snapshot } from "../lib/reconcile";
 import { folderMoves } from "../lib/moves";
 import type { MediaItem } from "../lib/types";
 
@@ -34,13 +34,13 @@ async function reconcile(t: Tidy, opts: { known?: (it: MediaItem) => Orphan; sna
   for (const it of t.before) {
     if (present.has(it.key)) continue;
     const seen = seenIn(snap, it.key);
-    orphans.set(it.key, opts.known ? opts.known(it) : seen ? { s: seen[0], m: seen[1], lastSeen: snap!.at } : {});
+    orphans.set(it.key, opts.known ? opts.known(it) : seen ? { s: seen[0], m: seen[1], lastSeen: snap!.at, lastScan: snap!.scan } : {});
   }
   return findMoves({
     orphans,
     items: now,
     taken: new Set(opts.taken ?? []),
-    firstSeen: (key) => (snap ? (seenIn(snap, key)?.[2] ?? Number.MAX_SAFE_INTEGER) : undefined),
+    firstSeen: (key) => (snap ? firstSeenIn(snap, key) : undefined),
     fingerprint: async (p) => opts.fps?.[p] ?? (opts.fpOf ? opts.fpOf(now.find((i) => i.primary === p)!) : "?"),
   });
 }
@@ -104,7 +104,7 @@ describe("a folder tidy-up in Finder", () => {
     const now = [item("b/1.jpg", 100, 11_990), item("b/2.jpg", 200, 23_500)];
     const snap = nextSnapshot(null, before, () => true, 1000);
     const orphans = new Map<string, Orphan>(before.map((i) => [i.key, { s: i.size, m: i.modified, n: i.key.split("/").pop(), lastSeen: 1000 }]));
-    const found = await findMoves({ orphans, items: now, taken: new Set(), firstSeen: (k) => seenIn(snap, k)?.[2] ?? Number.MAX_SAFE_INTEGER, fingerprint: async () => "?" });
+    const found = await findMoves({ orphans, items: now, taken: new Set(), firstSeen: (k) => firstSeenIn(snap, k), fingerprint: async () => "?" });
     expect(found).toEqual([["a/1.jpg", "b/1.jpg"]]);
   });
 });
@@ -116,7 +116,7 @@ describe("videos and their sidecars", () => {
     const now = [item("Videos/GoPro/GH010123.MP4", 4_000_000_000, 1_700_000_000_123), item("Videos/DJI_0001.MP4", 2_000_000_000, 1_700_000_100_456)];
     const snap = nextSnapshot(null, before, () => true, 1000);
     const orphans = new Map<string, Orphan>(before.map((i) => [i.key, { s: i.size, m: i.modified, lastSeen: 1000 }]));
-    const found = await findMoves({ orphans, items: now, taken: new Set(), firstSeen: (k) => seenIn(snap, k)?.[2] ?? Number.MAX_SAFE_INTEGER, fingerprint: async () => "?" });
+    const found = await findMoves({ orphans, items: now, taken: new Set(), firstSeen: (k) => firstSeenIn(snap, k), fingerprint: async () => "?" });
     expect(new Map(found)).toEqual(
       new Map([
         ["GoPro/GH010123.MP4", "Videos/GoPro/GH010123.MP4"],
@@ -128,7 +128,7 @@ describe("videos and their sidecars", () => {
   it("but not a file that only shares the name (a camera's numbering starting again): its time differs", async () => {
     const before = [item("2023/GH010001.MP4", 500, 1_600_000_000_000)];
     const now = [item("2024/GH010001.MP4", 777, 1_700_000_000_000)];
-    const found = await findMoves({ orphans: new Map([["2023/GH010001.MP4", { s: 500, m: 1_600_000_000_000, lastSeen: 1000 }]]), items: now, taken: new Set(), firstSeen: () => Number.MAX_SAFE_INTEGER, fingerprint: async () => "?" });
+    const found = await findMoves({ orphans: new Map([["2023/GH010001.MP4", { s: 500, m: 1_600_000_000_000, lastSeen: 1000 }]]), items: now, taken: new Set(), firstSeen: () => ({ at: Infinity }), fingerprint: async () => "?" });
     expect(found).toEqual([]);
     void before;
   });
@@ -181,10 +181,13 @@ describe("folders that moved with their files", () => {
   it("folders above too, as far as the paths agree from the end, if nothing of theirs is left", () => {
     const moves: [string, string][] = [
       ["Phone/Trip/a.jpg", "Private/Earlier/Trip/a.jpg"],
+      ["Phone/Trip/a2.jpg", "Private/Earlier/Trip/a2.jpg"],
       ["Phone/Other/b.jpg", "Private/Earlier/Other/b.jpg"],
+      ["Phone/Other/b2.jpg", "Private/Earlier/Other/b2.jpg"],
     ];
     const present = moves.map(([, b]) => b);
-    expect(new Map(folderMoves(moves, present))).toEqual(
+    const known = moves.map(([a]) => a);
+    expect(new Map(folderMoves(moves, present, known))).toEqual(
       new Map([
         ["Phone/Trip", "Private/Earlier/Trip"],
         ["Phone/Other", "Private/Earlier/Other"],
@@ -192,13 +195,13 @@ describe("folders that moved with their files", () => {
       ]),
     );
     // Something of Phone's left: only its subfolders moved.
-    expect(new Map(folderMoves(moves, [...present, "Phone/stay.jpg"])).has("Phone")).toBe(false);
+    expect(new Map(folderMoves(moves, [...present, "Phone/stay.jpg"], known)).has("Phone")).toBe(false);
     // Its folders went different ways: Phone itself didn't move anywhere.
     const split: [string, string][] = [
       ["Phone/Trip/a.jpg", "X/Trip/a.jpg"],
       ["Phone/Other/b.jpg", "Y/Other/b.jpg"],
     ];
-    expect(new Map(folderMoves(split, split.map(([, b]) => b))).has("Phone")).toBe(false);
+    expect(new Map(folderMoves(split, split.map(([, b]) => b), split.map(([a]) => a))).has("Phone")).toBe(false);
   });
 });
 
@@ -207,16 +210,17 @@ describe("the snapshot", () => {
     const a = item("a/1.jpg", 1, 1);
     const b = item("a/2.jpg", 2, 2);
     const s1 = nextSnapshot(null, [a, b], () => true, 1000);
-    expect(seenIn(s1, "a/1.jpg")).toEqual([1, 1, 1000]);
+    expect(seenIn(s1, "a/1.jpg")).toEqual([1, 1, 1000, 1]);
     // Later: 1 edited in place (still first seen then), 2 gone with a rating, 3 new.
     const c = item("b/3.jpg", 3, 3);
     const s2 = nextSnapshot(s1, [{ ...a, size: 5 }, c], (k) => k === "a/2.jpg", 2000);
-    expect(seenIn(s2, "a/1.jpg")).toEqual([5, 1, 1000]);
-    expect(seenIn(s2, "b/3.jpg")).toEqual([3, 3, 2000]);
-    expect(s2.gone).toEqual({ "a/2.jpg": [2, 2, 1000] });
-    // Found again (or nothing kept any more): no longer gone. Still gone: its last-seen time stays.
+    expect(seenIn(s2, "a/1.jpg")).toEqual([5, 1, 1000, 1]);
+    expect(seenIn(s2, "b/3.jpg")).toEqual([3, 3, 2000, 2]);
+    // Missing since this look, last seen at look 1.
+    expect(s2.gone).toEqual({ "a/2.jpg": [2, 2, 2000, 1] });
+    // Found again (or nothing kept any more): no longer gone. Still gone: as it was.
     expect(nextSnapshot(s2, [c], () => false, 3000).gone).toEqual({});
-    expect(nextSnapshot(s2, [c], () => true, 3000).gone["a/2.jpg"]).toEqual([2, 2, 1000]);
+    expect(nextSnapshot(s2, [c], () => true, 3000).gone["a/2.jpg"]).toEqual([2, 2, 2000, 1]);
   });
 
   it("is only written again when what it says changed, not its time", () => {
@@ -231,16 +235,16 @@ describe("the snapshot", () => {
     const p = item("old/p.jpg", 7, 7);
     const s1 = nextSnapshot(null, [p], () => true, 1000);
     const s2 = nextSnapshot(s1, [item("new/half.jpg", 1, 1)], () => true, 2000);
-    expect(s2.gone["old/p.jpg"]).toEqual([7, 7, 1000]);
+    expect(s2.gone["old/p.jpg"]).toEqual([7, 7, 2000, 1]);
     // Look 3: it is there now (first seen since it went): found.
     const now = [item("new/half.jpg", 1, 1), item("new/p.jpg", 7, 7)];
     const s3 = nextSnapshot(s2, now, () => true, 3000);
     const g = s2.gone["old/p.jpg"];
     const found = await findMoves({
-      orphans: new Map([["old/p.jpg", { s: g[0], m: g[1], lastSeen: g[2] }]]),
+      orphans: new Map([["old/p.jpg", goneOrphan(g)]]),
       items: now,
       taken: new Set(),
-      firstSeen: (k) => seenIn(s2, k)?.[2] ?? Number.MAX_SAFE_INTEGER,
+      firstSeen: (k) => firstSeenIn(s2, k),
       fingerprint: async () => "?",
     });
     expect(found).toEqual([["old/p.jpg", "new/p.jpg"]]);

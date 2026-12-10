@@ -39,7 +39,8 @@ function useAllowed(): ReadonlySet<string> | null {
   const albums = useStore((s) => s.albums);
   const folders = useHome((h) => h.doc?.folders);
   return useMemo(() => {
-    if (!folders || folders.mode === "all" || !folders.list.length) return null;
+    // "Only these folders" with none listed allows nothing, so it is not "nothing kept off".
+    if (!folders || folders.mode === "all" || (folders.mode === "hide" && !folders.list.length)) return null;
     return new Set([...pool.map((i) => i.key), ...albums.filter((a) => shownOnHome(a.key, folders)).map((a) => albumKeyOf(a.key))]);
   }, [pool, albums, folders]);
 }
@@ -57,6 +58,7 @@ function useChosen(filter: BlockFilter | undefined): MediaItem[] {
     if (filter?.artists?.length) void useArtists.getState().load();
   }, [wants, filter?.people?.length, filter?.artists?.length]);
   return useMemo(() => {
+    if (filter?.gone) return [];
     const base = filter?.album ? pool.filter((i) => i.albumKey === filter.album) : pool.filter((i) => !i.albumKey);
     return filterPictures(base, filter ?? {}, data);
   }, [pool, filter, data]);
@@ -143,6 +145,7 @@ function NumberLine({ line }: { line: StatLine }) {
       case "artists":
         return [artists ? (allowed ? new Set(Object.entries(artists.items).flatMap(([k, ids]) => (allowed.has(k) ? ids : []))).size : Object.keys(artists.artists).length) : null, null];
     }
+    // The summary is changed in place: its rev says when.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [line.measure, line.period, chosen, all, albums, people, faces, tags, artists, allowed, folders, stats?.doc, stats?.rev, logged, narrowed]);
   const share = line.share && m.share && whole !== null;
@@ -188,6 +191,7 @@ export function ChartBlock({ block }: { block: Block }) {
   const narrowed = !!kind.filtered && narrows(block.filter);
   // Tags, people and artists: among the pictures its filters chose, else among all the Home may show.
   const among = useMemo(() => (narrowed ? new Set(items.map((i) => i.key)) : allowed), [narrowed, items, allowed]);
+  // The summary is changed in place: its rev says when.
   const parts = useMemo(() => partsOf(chart, { items, among, ratings: ratings ?? {}, tags, people: people ?? null, faces, artists: artists ?? null, days: stats?.doc.days ?? {}, now: Date.now() }), [chart, items, among, ratings, tags, people, faces, artists, stats?.doc, stats?.rev]); // eslint-disable-line react-hooks/exhaustive-deps
   const say = (v: number) => (chart.bytes && kind.sized ? formatBytes(v) : chart.of === "time" ? `${v.toLocaleString("en-GB")} h` : v.toLocaleString("en-GB"));
   // A click goes to what a part is of, in Browse, where Browse can show it.

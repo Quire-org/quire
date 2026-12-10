@@ -12,7 +12,7 @@ import { loadPref, savePref, useStore } from "../store";
 import { useTags } from "../tagsStore";
 import { asTag, characterGuess, characterTagOf, niceTag, picturesOf, scanSoon, seenIn, seriesOfTag, useFaceMode, usePeople, type PeopleDoc, type Person, type PersonKind } from "../peopleStore";
 import { canThumb, mediaUrl, thumbUrl } from "../lib/api";
-import { dialogOpen, isTypingTarget } from "../lib/hotkeys";
+import { dialogOpen, isEnter, isTypingTarget } from "../lib/hotkeys";
 import { allSources } from "../lib/sources";
 import { useScrollMemory } from "../lib/scrollMemory";
 import { oneOfTwins } from "../lib/faceTwins";
@@ -31,6 +31,7 @@ function useTwins(): ReadonlyMap<number, number[]> {
   const faces = usePeople((s) => s.faces);
   const items = useStore((s) => s.allItems);
   const links = useStore((s) => s.library?.albumTranslations);
+  // twins() reads the stores: these say when what it reads changed.
   // eslint-disable-next-line react-hooks/exhaustive-deps
   return useMemo(() => usePeople.getState().twins(), [faces, items, links]);
 }
@@ -176,6 +177,7 @@ function ScanState({ onLeave, onConvert }: { onLeave: () => void; onConvert: () 
       setModels(!!list.find((m) => m.id === "faces")?.downloaded);
     });
   }, []);
+  // p.pending() reads the stores: these say when what it reads changed.
   // eslint-disable-next-line react-hooks/exhaustive-deps
   const pending = useMemo(() => p.pending().length, [p.doc, p.scanned, all]);
   const faces = p.faces.length;
@@ -564,7 +566,7 @@ function WhoStrip() {
       if (!g || isTypingTarget(e.target) || covered() || e.metaKey || e.ctrlKey || e.altKey || naming) return;
       const el = document.activeElement;
       if (el && el !== document.body && !strip.current?.contains(el)) return;
-      if (e.key === "Enter" && guess) nameThem(guess.name, guess.from);
+      if (isEnter(e) && guess) nameThem(guess.name, guess.from);
       else if ((e.key === "n" || e.key === "N") && ticked.length) setNaming(true);
       else if (e.key === "x" || e.key === "X") putAside();
       else if (e.key === "c" || e.key === "C") setChecking(!checking);
@@ -887,7 +889,7 @@ function Roster({ filter, setFilter }: { filter: Filter; setFilter: (f: Filter) 
             onChange={(e) => setQ(e.target.value)}
             onKeyDown={(e) => {
               e.stopPropagation();
-              if (e.key === "Enter" && shown[0]) p.setOpen(shown[0].id);
+              if (isEnter(e) && shown[0]) p.setOpen(shown[0].id);
               if (e.key === "Escape") (setQ(""), e.currentTarget.blur());
             }}
           />
@@ -961,16 +963,15 @@ function PersonPage({ person }: { person: Person }) {
   const saidNo = useSaidNo().get(person.id)?.length ?? 0;
   const doubted = useDoubts().get(person.id);
   const doubtSet = useMemo(() => new Set(doubted ?? []), [doubted]);
-  const yearOf = (f: FaceView) => new Date(items.get(f.key)?.modified ?? 0).getFullYear();
+  const yearOf = useCallback((f: FaceView) => new Date(items.get(f.key)?.modified ?? 0).getFullYear(), [items]);
   // Pictures, not faces: one they are in twice counts once.
   const years = useMemo(() => {
     const out = new Map<number, number>();
     const seen = new Set<string>();
     for (const f of mine) if (items.get(f.key) && !seen.has(f.key)) (seen.add(f.key), out.set(yearOf(f), (out.get(yearOf(f)) ?? 0) + 1));
     return [...out.entries()].sort((a, b) => a[0] - b[0]);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [mine, items]);
-  const shown = useMemo(() => mine.filter((f) => items.get(f.key) && (year === null || yearOf(f) === year)).sort((a, b) => (items.get(b.key)?.modified ?? 0) - (items.get(a.key)?.modified ?? 0)), [mine, items, year]);
+  }, [mine, items, yearOf]);
+  const shown = useMemo(() => mine.filter((f) => items.get(f.key) && (year === null || yearOf(f) === year)).sort((a, b) => (items.get(b.key)?.modified ?? 0) - (items.get(a.key)?.modified ?? 0)), [mine, items, year, yearOf]);
   // A picture once, with all their faces in it (a video: its faces are at different moments, so one tile, its first face marked).
   const tiles = useMemo(() => {
     const byKey = new Map<string, FaceView[]>();
@@ -1061,7 +1062,7 @@ function PersonPage({ person }: { person: Person }) {
             autoFocus
             onKeyDown={(e) => {
               e.stopPropagation();
-              if (e.key === "Enter" && e.currentTarget.value.trim()) (p.rename(person.id, e.currentTarget.value), setRenaming(false));
+              if (isEnter(e) && e.currentTarget.value.trim()) (p.rename(person.id, e.currentTarget.value), setRenaming(false));
               if (e.key === "Escape") setRenaming(false);
             }}
             onBlur={() => setRenaming(false)}
@@ -1248,6 +1249,7 @@ function CharacterFacts({ person, keys }: { person: Person; keys: string[] }) {
     for (const k of keyz) for (const [i, pr] of said[k] ?? []) if (pr >= 0.5 && names?.[i]?.category === category) n.set(i, (n.get(i) ?? 0) + 1);
     return [...n].sort((a, b) => b[1] - a[1]);
   };
+  // counted reads names, which auto is made again with.
   const tagsSeen = useMemo(() => counted(4, keys, auto), [keys, auto]); // eslint-disable-line react-hooks/exhaustive-deps
   // Where they are from: the series in their pictures (the tagger's, and their platforms'), the
   // series the tagger sees with their name across the library, and those of other characters.
@@ -1266,6 +1268,7 @@ function CharacterFacts({ person, keys }: { person: Person; keys: string[] }) {
       for (const [i] of counted(3, withThem, data.auto).slice(0, 3)) add(niceTag(names![i].name), 0);
     }
     return [...n].sort((a, b) => b[1] - a[1]).map(([k, c]) => ({ label: shown.get(k)!, count: c }));
+    // tag by which it is (made anew each render); counted reads names.
   }, [keys, auto, sources, tag?.i, data, names]); // eslint-disable-line react-hooks/exhaustive-deps
   const othersFrom = useMemo(() => [...new Set(Object.values(p.doc!.people).filter((x) => x.id !== person.id && x.kind === "character" && x.from).map((x) => x.from!))], [p.doc, person.id]);
 
@@ -1390,7 +1393,7 @@ function SuggestField({ placeholder, initial, free, suggest, extra, onPick, onCa
         onKeyDown={(e) => {
           e.stopPropagation();
           if (e.key === "Escape") onCancel();
-          if (e.key !== "Enter") return;
+          if (!isEnter(e)) return;
           const exact = list.find((x) => x.value.toLowerCase() === text.trim().toLowerCase());
           const v = exact?.value ?? (free ? text.trim() : list[0]?.value);
           if (v) onPick(v);

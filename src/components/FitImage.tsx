@@ -36,17 +36,34 @@ export function useFitSize(el: HTMLElement | null, natural: Natural | null, mode
   return { width: Math.round(natural.w * scale), height: Math.round(natural.h * scale) };
 }
 
-/** An image fitted (or filling) its parent box, portrait or landscape. `zoomable` adds the click-to-loupe. */
-export function FitImage({ src, mode = "fit", className = "", alt = "", onError, blurBackdrop, zoomable, overlayKey }: { src: string; mode?: FitMode; className?: string; alt?: string; onError?: () => void; blurBackdrop?: boolean; zoomable?: boolean; overlayKey?: string }) {
+/**
+ * An image fitted (or filling) its parent box, portrait or landscape. `zoomable` adds the click-to-loupe.
+ * `full` is the same picture whole: once `upgrade` is true it is read in the background and put in
+ * `src`'s place the moment it can be drawn, in the same element, so nothing flashes or moves.
+ */
+export function FitImage({ src, full, upgrade, mode = "fit", className = "", alt = "", onError, blurBackdrop, zoomable, overlayKey }: { src: string; full?: string; upgrade?: boolean; mode?: FitMode; className?: string; alt?: string; onError?: () => void; blurBackdrop?: boolean; zoomable?: boolean; overlayKey?: string }) {
   const [el, setEl] = useState<HTMLDivElement | null>(null);
   const [natural, setNatural] = useState<Natural | null>(null);
   useEffect(() => setNatural(null), [src]);
+  const [drawn, setDrawn] = useState<string | null>(null);
+  useEffect(() => {
+    if (!full || !upgrade || drawn === full) return;
+    let alive = true;
+    const im = new Image();
+    im.src = full;
+    // One that can't be decoded stays as the small one is.
+    im.decode().then(() => alive && setDrawn(full), () => {});
+    return () => {
+      alive = false;
+    };
+  }, [full, upgrade, drawn]);
+  const shown = full && drawn === full ? full : src;
   const size = useFitSize(el, natural, mode);
   const img = (
     <img
       key={src}
       className={`stage-media ${size ? "sized" : ""}`}
-      src={src}
+      src={shown}
       alt={alt}
       draggable={false}
       style={size ?? undefined}

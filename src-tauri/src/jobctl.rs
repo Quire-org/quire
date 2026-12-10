@@ -32,8 +32,16 @@ impl Control {
     }
 }
 
-fn jobs() -> &'static Mutex<HashMap<String, Arc<Control>>> {
-    static J: OnceLock<Mutex<HashMap<String, Arc<Control>>>> = OnceLock::new();
+/// A job registered: its control, and what Activity calls it and where it was started from (for a
+/// page that lost track of it: `list`).
+struct Entry {
+    ctl: Arc<Control>,
+    title: String,
+    source: String,
+}
+
+fn jobs() -> &'static Mutex<HashMap<String, Entry>> {
+    static J: OnceLock<Mutex<HashMap<String, Entry>>> = OnceLock::new();
     J.get_or_init(Default::default)
 }
 
@@ -46,16 +54,37 @@ pub struct Registered {
 impl Drop for Registered {
     fn drop(&mut self) {
         let mut j = jobs().lock().unwrap_or_else(|p| p.into_inner());
-        if j.get(&self.id).is_some_and(|c| Arc::ptr_eq(c, &self.ctl)) {
+        if j.get(&self.id).is_some_and(|e| Arc::ptr_eq(&e.ctl, &self.ctl)) {
             j.remove(&self.id);
         }
     }
 }
 
-pub fn register(id: &str) -> Registered {
+/// Registers a job under `id`, with what Activity calls it and where it was started (when the caller
+/// knows: else "Working", from "Quire").
+pub fn register(id: &str, title: Option<&str>, source: Option<&str>) -> Registered {
     let ctl = Arc::new(Control::default());
-    jobs().lock().unwrap_or_else(|p| p.into_inner()).insert(id.to_string(), ctl.clone());
+    let entry = Entry { ctl: ctl.clone(), title: title.unwrap_or("Working").to_string(), source: source.unwrap_or("Quire").to_string() };
+    jobs().lock().unwrap_or_else(|p| p.into_inner()).insert(id.to_string(), entry);
     Registered { id: id.to_string(), ctl }
+}
+
+/// A job running now, as `list` gives it.
+#[derive(serde::Serialize, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct Running {
+    pub id: String,
+    pub title: String,
+    pub source: String,
+    pub paused: bool,
+}
+
+/// The jobs registered now (a page reloaded while they run takes them up again from this).
+pub fn list() -> Vec<Running> {
+    let j = jobs().lock().unwrap_or_else(|p| p.into_inner());
+    let mut out: Vec<Running> = j.iter().map(|(id, e)| Running { id: id.clone(), title: e.title.clone(), source: e.source.clone(), paused: e.ctl.paused() }).collect();
+    out.sort_by(|a, b| a.id.cmp(&b.id));
+    out
 }
 
 /// Nothing to pause or stop (no id given): a control that is never paused or stopped.
@@ -64,14 +93,14 @@ pub fn none() -> Arc<Control> {
 }
 
 pub fn pause(id: &str, on: bool) {
-    if let Some(c) = jobs().lock().unwrap_or_else(|p| p.into_inner()).get(id) {
-        c.pause.store(on, Ordering::SeqCst);
+    if let Some(e) = jobs().lock().unwrap_or_else(|p| p.into_inner()).get(id) {
+        e.ctl.pause.store(on, Ordering::SeqCst);
     }
 }
 
 pub fn stop(id: &str) {
-    if let Some(c) = jobs().lock().unwrap_or_else(|p| p.into_inner()).get(id) {
-        c.stop.store(true, Ordering::SeqCst);
+    if let Some(e) = jobs().lock().unwrap_or_else(|p| p.into_inner()).get(id) {
+        e.ctl.stop.store(true, Ordering::SeqCst);
     }
 }
 
@@ -97,6 +126,15 @@ fn signal(pid: u32, sig: i32) {
     unsafe {
         libc::kill(pid as i32, sig);
     }
+}
+
+/// A child process ended for good: continued first if it was suspended (a paused job's), killed, and
+/// waited for, so it neither lingers frozen nor stays behind as a zombie.
+pub fn end_child(child: &mut std::process::Child) {
+    #[cfg(unix)]
+    signal(child.id(), libc::SIGCONT);
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 pub fn watch_child(ctl: Arc<Control>, pid: u32) -> ChildWatch {
@@ -141,8 +179,10 @@ mod tests {
 
     #[test]
     fn pauses_until_resumed_and_stops_by_id() {
-        let r = register("t-1");
+        let r = register("t-1", Some("Backing up"), Some("Backup"));
         pause("t-1", true);
+        let listed = list().into_iter().find(|j| j.id == "t-1").unwrap();
+        assert_eq!(listed, Running { id: "t-1".into(), title: "Backing up".into(), source: "Backup".into(), paused: true });
         let ctl = r.ctl.clone();
         let t0 = Instant::now();
         let waiter = std::thread::spawn(move || ctl.go_on());
@@ -154,6 +194,7 @@ mod tests {
         stop("t-1");
         assert!(!r.ctl.go_on());
         drop(r);
+        assert!(!list().iter().any(|j| j.id == "t-1"), "gone from the list with it");
         stop("t-1"); // gone: nothing happens
         assert!(none().go_on());
     }
@@ -161,7 +202,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn suspends_resumes_and_kills_a_child() {
-        let r = register("t-child");
+        let r = register("t-child", None, None);
         let mut child = std::process::Command::new("sleep").arg("30").spawn().unwrap();
         let w = watch_child(r.ctl.clone(), child.id());
         let state = |pid: u32| String::from_utf8(std::process::Command::new("ps").args(["-o", "stat=", "-p", &pid.to_string()]).output().unwrap().stdout).unwrap();
@@ -177,5 +218,17 @@ mod tests {
         assert!(!status.success());
         assert!(t0.elapsed() < Duration::from_secs(5), "killed, not slept out");
         drop(w);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_suspended_child_is_ended_and_waited_for() {
+        let mut child = std::process::Command::new("sleep").arg("30").spawn().unwrap();
+        signal(child.id(), libc::SIGSTOP);
+        let t0 = Instant::now();
+        end_child(&mut child);
+        assert!(t0.elapsed() < Duration::from_secs(5));
+        // Waited for already: nothing left of it to wait on.
+        assert!(child.try_wait().unwrap().is_some());
     }
 }

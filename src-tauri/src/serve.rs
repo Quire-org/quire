@@ -4,7 +4,7 @@
 //! does that with HTTP ranges here, and nothing is ever written in the clear.
 //! The server lives as long as the `Served` it returns.
 
-use crate::vault::{self, Keys};
+use crate::vault::{self, Entry, Keys};
 use rand::RngCore;
 use std::io::{BufRead, BufReader, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
@@ -34,8 +34,8 @@ impl Drop for Served {
     }
 }
 
-/// Serve object `id` (`size` bytes in the clear). `ext` ends the address, as a hint to ffmpeg.
-pub fn serve(keys: Arc<Keys>, id: String, size: u64, ext: &str) -> Result<Served, String> {
+/// Serve the object entry `e` names. `ext` ends the address, as a hint to ffmpeg.
+pub fn serve(keys: Arc<Keys>, e: Entry, ext: &str) -> Result<Served, String> {
     let listener = TcpListener::bind("127.0.0.1:0").map_err(|e| format!("serve to ffmpeg: {e}"))?;
     let addr = listener.local_addr().map_err(|e| e.to_string())?;
     let mut token = [0u8; 16];
@@ -50,15 +50,16 @@ pub fn serve(keys: Arc<Keys>, id: String, size: u64, ext: &str) -> Result<Served
                 break;
             }
             let Ok(conn) = conn else { continue };
-            let (keys, id, path) = (keys.clone(), id.clone(), path.clone());
-            std::thread::spawn(move || answer(conn, &keys, &id, size, &path));
+            let (keys, e, path) = (keys.clone(), e.clone(), path.clone());
+            std::thread::spawn(move || answer(conn, &keys, &e, &path));
         }
     });
     Ok(Served { url, stop, addr, thread: Some(thread) })
 }
 
 /// One request: the whole object, or the range asked for. Anything else is refused.
-fn answer(mut conn: TcpStream, keys: &Keys, id: &str, size: u64, path: &str) {
+fn answer(mut conn: TcpStream, keys: &Keys, e: &Entry, path: &str) {
+    let size = e.size;
     let _ = conn.set_read_timeout(Some(Duration::from_secs(30)));
     let Ok(read_half) = conn.try_clone() else { return };
     let mut reader = BufReader::new(read_half);
@@ -112,7 +113,7 @@ fn answer(mut conn: TcpStream, keys: &Keys, id: &str, size: u64, path: &str) {
     while pos < end {
         // The first piece ends on a piece boundary, so the rest decrypt whole chunks.
         let to = ((pos / PIECE + 1) * PIECE).min(end);
-        let Ok(bytes) = keys.read_range(id, size, pos, to) else { return };
+        let Ok(bytes) = keys.read_range(e, pos, to) else { return };
         // ffmpeg hangs up when it jumps elsewhere: stop quietly.
         if conn.write_all(&bytes).is_err() {
             return;
@@ -153,7 +154,7 @@ mod tests {
         let mut v = Vault::create(&root, "serve test passphrase").unwrap();
         let e = v.add_file(&root.join("v.mp4"), "v.mp4").unwrap();
         std::fs::remove_file(root.join("v.mp4")).unwrap();
-        let s = serve(Arc::new(v.keys()), e.id.clone(), e.size, "mp4").unwrap();
+        let s = serve(Arc::new(v.keys()), e.clone(), "mp4").unwrap();
         assert!(s.url.starts_with("http://127.0.0.1:") && s.url.ends_with(".mp4"));
 
         let (st, head, body) = get(&s.url, "GET", None);

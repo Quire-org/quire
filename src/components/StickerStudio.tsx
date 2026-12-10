@@ -209,6 +209,7 @@ function Finder({ item, onBack, onNext }: { item: MediaItem; onBack: () => void;
     const s = found.subjects[0];
     const x = Math.floor((s.x0 + s.x1) / 2);
     for (let y = s.y0; y < s.y1; y++) if (onSubject(s, found.labels, base.W, x, y)) return setChosen([[x, y]]);
+    // As each cut is found (base comes with it): choosing none afterwards is the reader's to do.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [found]);
 

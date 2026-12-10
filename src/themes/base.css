@@ -143,16 +143,14 @@ h3 {
     box-shadow var(--transition);
   white-space: nowrap;
 }
-/* Where there is a pointer to hover with. A finger has none: a tapped button would stay "hovered",
-   its glow left behind it, until something else was tapped. */
+/* Where there is a pointer to hover with. A finger has none: a tapped button would stay "hovered"
+   until something else was tapped. Hovering changes the face and the edge, and adds no glow. */
 @media (hover: hover) {
   .btn:hover {
     background: var(--bg-3);
     border-color: var(--accent);
-    box-shadow: var(--glow);
   }
   .btn.primary:hover {
-    box-shadow: var(--glow-strong);
     filter: brightness(1.08);
   }
   .btn.danger:hover {
@@ -346,7 +344,6 @@ input[type="checkbox"]::after {
 }
 input[type="checkbox"]:hover {
   border-color: var(--accent);
-  box-shadow: var(--glow);
 }
 input[type="checkbox"]:checked {
   background: var(--accent);

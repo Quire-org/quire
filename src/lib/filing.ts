@@ -1,4 +1,5 @@
 import { naturalCompare } from "./format";
+import { sameName } from "./names";
 import type { DirEntryInfo, MediaItem, Target } from "./types";
 
 /**
@@ -105,9 +106,6 @@ export function typedFolders(text: string): { names: string[]; bad?: string } {
   const bad = names.find(isFilingName);
   return bad ? { names, bad } : { names };
 }
-
-/** Folder names compare as the drive does: any case, however an accent is written (APFS and FAT both). */
-const sameName = (a: string, b: string) => a.normalize("NFC").toLowerCase() === b.normalize("NFC").toLowerCase();
 
 /**
  * A folder of yours under `parent` by names, each spelled as the folder there already is when one is

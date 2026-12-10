@@ -1,62 +1,22 @@
 import { useMemo } from "react";
 import { create } from "zustand";
 import { api } from "./lib/api";
-import { steppedJob } from "./lib/jobs";
-import { cacheValid } from "./lib/dupes";
 import { SERIES_LOOKS, addable, lookAlikes, pairKey, seriesIndex, type Series } from "./lib/series";
-import { CACHE_VERSION, signItem, useDupes } from "./dupesStore";
+import { lookAt, useDupes } from "./dupesStore";
 import type { CachedSig } from "./lib/dupes";
 import { useVersions } from "./versionsStore";
 import { useArtists } from "./artistsStore";
 import { useStore } from "./store";
 import type { MediaItem } from "./lib/types";
 
-/**
- * Series suggested in Sort: the pictures waiting there are looked at as the duplicate check does
- * (once each, kept in its cache), so the one on show can be offered with its look-alikes.
- */
-interface SeriesStore {
-  /** Bumped as pictures are looked at, so suggestions are made again. */
-  looked: number;
-}
-
-const useSeries = create<SeriesStore>(() => ({ looked: 0 }));
-
 const isPicture = (i: MediaItem) => (i.kind === "image" || i.kind === "raw") && !i.albumKey;
 
-let looking = false;
-
-/** The pictures among `items` not looked at yet, looked at: a job in Activity (pause, stop), skipped while the duplicate check runs. */
-export async function lookForSeries(items: MediaItem[]): Promise<void> {
-  const root = useStore.getState().root;
-  if (looking || !root) return;
-  await useDupes.getState().loadCache();
-  const ds = useDupes.getState();
-  if (ds.running || ds.cacheRoot !== root) return;
-  const cache = ds.cache;
-  const todo = items.filter((i) => isPicture(i) && !(cacheValid(cache[i.key], i) && cache[i.key].image));
-  if (!todo.length) return;
-  looking = true;
-  const { job, gate } = steppedJob({ title: "Looking for series", source: "Sort", total: todo.length });
-  const save = () => api.saveCache(root, { version: CACHE_VERSION, sigs: cache, ignored: useDupes.getState().ignored, matched: useDupes.getState().matched }).catch(() => {});
-  try {
-    for (let k = 0; k < todo.length; k++) {
-      if (!(await gate.pass()) || useStore.getState().root !== root || useDupes.getState().running) break;
-      const it = todo[k];
-      job.update({ done: k, detail: `${k + 1} of ${todo.length}: ${it.name}`, items: [{ key: it.key, name: it.name }] });
-      await signItem(it, cache);
-      if (k % 25 === 24) {
-        useSeries.setState({ looked: useSeries.getState().looked + 1 });
-        await save();
-      }
-    }
-    await save();
-  } finally {
-    job.finish();
-    looking = false;
-    useSeries.setState({ looked: useSeries.getState().looked + 1 });
-  }
-}
+/**
+ * Series suggested in Sort: the pictures waiting there are looked at as the duplicate check does
+ * (once each, kept in its cache; a job in Activity), so the one on show can be offered with its
+ * look-alikes.
+ */
+export const lookForSeries = (items: MediaItem[]): Promise<boolean> => lookAt(items.filter(isPicture), { title: "Looking for series", source: "Sort" });
 
 /** Whether two pictures may never be a series: said not to be one, or a picture and its version (linked by their files' fingerprints). */
 function turnedDown(seriesNot: readonly string[] | undefined, cache: Record<string, CachedSig | undefined>, links: Record<string, { from?: string } | undefined>) {
@@ -75,7 +35,7 @@ function turnedDown(seriesNot: readonly string[] | undefined, cache: Record<stri
  */
 export function useSuggestedSeries(item: MediaItem | undefined, queue: MediaItem[]): string[] {
   const library = useStore((s) => s.library);
-  const looked = useSeries((s) => s.looked);
+  const looked = useDupes((d) => d.looked);
   const cache = useDupes((d) => d.cache);
   const links = useVersions((v) => v.links);
   return useMemo(() => {

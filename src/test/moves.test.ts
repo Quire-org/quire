@@ -39,6 +39,8 @@ const { useTags } = await import("../tagsStore");
 const { useDupes } = await import("../dupesStore");
 const { useJobs } = await import("../lib/jobs");
 const { mover } = await import("../lib/moves");
+const { flushAll } = await import("../lib/pending");
+const { nextSnapshot } = await import("../lib/reconcile");
 
 const item = (key: string, size = 100, modified = 7): MediaItem => {
   const name = key.split("/").pop()!.replace(/\.[^.]+$/, "");
@@ -50,6 +52,7 @@ const settle = async () => {
 
 function setup() {
   be.saved = {};
+  be.snapshot = null;
   be.renamed = [];
   const tags: Partial<TagData> = {
     version: 1,
@@ -79,7 +82,7 @@ function setup() {
   useDupes.setState({ cacheRoot: null, cache: {}, ignored: [], matched: null });
 }
 
-const expectFollowed = () => {
+const expectFollowed = async () => {
   const lib = useStore.getState().library!;
   expect(lib.ratings).toEqual({ "Albums/Iceland/p1.jpg": 9 });
   expect(Object.keys(lib.ids)).toEqual(["Albums/Iceland/p1.jpg"]);
@@ -95,6 +98,8 @@ const expectFollowed = () => {
   expect(be.renamed.sort()).toEqual([["Albums/Trip/p1.jpg", "Albums/Iceland/p1.jpg"], ["Albums/Trip/p2.jpg", "Albums/Iceland/p2.jpg"]]);
   expect(Object.keys(useDupes.getState().cache).sort()).toEqual(["Albums/Iceland/p1.jpg", "Albums/Iceland/p2.jpg"]);
   expect(useDupes.getState().ignored[0].keys).toEqual(["Albums/Iceland/p2.jpg", "DCIM/x.jpg"]);
+  // Written a moment later (a bulk move writes it once), or as the library closes.
+  await flushAll();
   expect((be.saved.cache as { sigs: object }).sigs).toHaveProperty(["Albums/Iceland/p1.jpg"]);
 };
 
@@ -103,14 +108,16 @@ describe("what is kept about files goes with them", () => {
     setup();
     followMoves([["Albums/Trip", "Albums/Iceland"]]);
     await settle();
-    expectFollowed();
+    await expectFollowed();
   });
 
   it("the same done in Finder: found again by what is known of the files, the folder read from them", async () => {
     setup();
+    // The last look saw the album where it was.
+    be.snapshot = nextSnapshot(null, [item("Albums/Trip/p1.jpg", 100, 7), item("Albums/Trip/p2.jpg", 200, 7), item("DCIM/x.jpg", 50, 3)], () => true, Date.now() - 1000);
     await useStore.getState().reconcileKeys([item("Albums/Iceland/p1.jpg", 100, 7), item("Albums/Iceland/p2.jpg", 200, 7), item("DCIM/x.jpg", 50, 3)]);
     await settle();
-    expectFollowed();
+    await expectFollowed();
   });
 
   it("a trashed file's tags stay for Undo, and a new file of the same name elsewhere doesn't take them", async () => {
@@ -129,7 +136,7 @@ describe("what is kept about files goes with them", () => {
     useStore.setState({ library: { ...useStore.getState().library!, targets: [{ id: "t1", name: "Trip", path: "/vol/Albums/Trip/best" }] } } as never);
     useStore.getState().relocatePaths([["/vol/Albums/Trip", "/vol/Albums/Iceland"]]);
     await settle();
-    expectFollowed();
+    await expectFollowed();
     expect(useStore.getState().library!.targets[0].path).toBe("/vol/Albums/Iceland/best");
   });
 

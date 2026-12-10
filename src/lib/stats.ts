@@ -846,6 +846,7 @@ export function useViewStats(current: MediaItem | undefined, videoRef: RefObject
       el?.removeEventListener("seeked", onSeeked);
       el?.removeEventListener("ended", onEnded);
     };
+    // One look for each item come to (by its key), timed from then: the same one changing isn't another look.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [key]);
   // The viewer closed: the next one shown is picked, not come to; an album being read is left.

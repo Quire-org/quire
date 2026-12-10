@@ -1,5 +1,7 @@
 import { create } from "zustand";
 import { invoke } from "@tauri-apps/api/core";
+import { api } from "./api";
+import { IS_WINDOWS } from "./platform";
 
 /**
  * Long jobs the app runs, for Activity (the progress ring at the top). The rule (docs/activity.md):
@@ -35,6 +37,8 @@ export interface JobInit {
   /** Stop; what is done stays done. */
   stop: Control<() => void>;
   open?: { label: string; go: () => void };
+  /** The id the backend knows it by, when one command runs it. */
+  backendId?: string;
 }
 
 export interface RunningJob {
@@ -59,6 +63,7 @@ export interface RunningJob {
   pause: Control<(paused: boolean) => void>;
   stop: Control<() => void>;
   open?: { label: string; go: () => void };
+  backendId?: string;
 }
 
 export interface JobHandle {
@@ -114,6 +119,7 @@ export function startJob(init: JobInit): JobHandle {
     pause,
     stop,
     open: init.open,
+    backendId: init.backendId,
   };
   useJobs.setState((s) => ({ jobs: [...s.jobs, job] }));
   // Progress can come many times a second: drawn at most every 150 ms (and always at the end).
@@ -164,14 +170,16 @@ export class Gate {
 }
 
 /** A job done step by step in the app: Pause holds it before the next step, Stop ends it there. */
-export function steppedJob(init: Omit<JobInit, "pause" | "stop"> & { onPause?: (paused: boolean) => void; onStop?: () => void }): { job: JobHandle; gate: Gate } {
+export function steppedJob(init: Omit<JobInit, "pause" | "stop"> & { pause?: { cannot: string }; onPause?: (paused: boolean) => void; onStop?: () => void }): { job: JobHandle; gate: Gate } {
   const gate = new Gate();
   const job = startJob({
     ...init,
-    pause: (on) => {
-      gate.pause(on);
-      init.onPause?.(on);
-    },
+    pause:
+      init.pause ??
+      ((on) => {
+        gate.pause(on);
+        init.onPause?.(on);
+      }),
     stop: () => {
       gate.stop();
       init.onStop?.();
@@ -185,12 +193,80 @@ export function steppedJob(init: Omit<JobInit, "pause" | "stop"> & { onPause?: (
  * (the command waits or stops at its next step, see jobctl.rs). Stop can be swapped for the
  * command's own (a download's, which also cleans up).
  */
-export function backendJob(init: Omit<JobInit, "pause" | "stop"> & { stop?: JobInit["stop"] }): { job: JobHandle; id: string } {
+export function backendJob(init: Omit<JobInit, "pause" | "stop"> & { stop?: JobInit["stop"]; pause?: { cannot: string } }): { job: JobHandle; id: string } {
   const id = `backend-${Date.now()}-${++next}`;
   const job = startJob({
     ...init,
-    pause: (on) => void invoke("job_pause", { id, on }).catch(() => {}),
-    stop: init.stop ?? (() => void invoke("job_stop", { id }).catch(() => {})),
+    backendId: id,
+    pause: init.pause ?? ((on) => void invoke("job_pause", { id, on }).catch(() => {})),
+    stop: init.stop ?? (() => stopBackend(id, job.id)),
   });
   return { job, id };
+}
+
+/** Why a job whose work is a child process (ffmpeg, the engine) can't pause on Windows, which has no way to hold one. */
+export const CHILD_PAUSE_REASON = "Pausing can't hold ffmpeg or the engine on Windows: Stop ends it.";
+
+/** Spread into a `backendJob` that runs a child process: says so where Pause can't hold it. */
+export function childPause(windows: boolean = IS_WINDOWS): { pause?: { cannot: string } } {
+  return windows ? { pause: { cannot: CHILD_PAUSE_REASON } } : {};
+}
+
+/** The text a backend command ends with when the reader pressed Stop in Activity. */
+export function wasStopped(e: unknown): boolean {
+  return String(e).replace(/^Error: /, "").trim() === "stopped";
+}
+
+/** What to tell when a stop cut a batch short: "Stopped: 12 of 40 moved". */
+export const stoppedLine = (done: number, total: number, verb: string) => `Stopped: ${done.toLocaleString("en-GB")} of ${total.toLocaleString("en-GB")} ${verb}`;
+
+/** Asks a backend job to stop; if that fails, its row goes back to running and says so. */
+function stopBackend(id: string, row: string) {
+  invoke("job_stop", { id }).catch(() => {
+    useJobs.setState((s) => ({ jobs: s.jobs.map((j) => (j.id === row ? { ...j, stopping: false, detail: "It could not be stopped." } : j)) }));
+  });
+}
+
+/** Backend jobs taken over from a list, by their id there, with the row each shows in. */
+const adopted = new Map<string, JobHandle>();
+let watching: ReturnType<typeof setTimeout> | null = null;
+
+/**
+ * At start: backend jobs the page doesn't know (it was reloaded while they ran or sat paused) get a
+ * row of their own, with Pause and Stop wired to them and a size they can't tell. A row ends when a
+ * later look no longer lists its job; the list is looked at every few seconds only while some
+ * adopted job exists. A backend without the command has nothing to adopt.
+ */
+export async function adoptBackendJobs(): Promise<void> {
+  let listed: { id: string; title: string; source: string; paused: boolean }[];
+  try {
+    listed = await api.jobList();
+  } catch {
+    return;
+  }
+  // Answered with nothing (a mock, a backend that doesn't know the command): nothing to adopt.
+  if (!Array.isArray(listed)) return;
+  const live = new Set(listed.map((j) => j.id));
+  for (const [id, handle] of adopted) {
+    if (live.has(id)) continue;
+    handle.finish();
+    adopted.delete(id);
+  }
+  // Ones this page started itself are known by their id already.
+  const known = new Set(useJobs.getState().jobs.map((j) => j.backendId).filter(Boolean));
+  for (const j of listed) {
+    if (adopted.has(j.id) || known.has(j.id)) continue;
+    const handle: JobHandle = startJob({
+      title: j.title,
+      source: j.source,
+      total: { unknown: "Taken over after the page reloaded; it can't tell how far it is." },
+      backendId: j.id,
+      pause: (on) => void invoke("job_pause", { id: j.id, on }).catch(() => {}),
+      stop: () => stopBackend(j.id, handle.id),
+    });
+    if (j.paused) useJobs.setState((s) => ({ jobs: s.jobs.map((r) => (r.id === handle.id ? { ...r, paused: true } : r)) }));
+    adopted.set(j.id, handle);
+  }
+  if (watching) clearTimeout(watching);
+  watching = adopted.size ? setTimeout(() => ((watching = null), void adoptBackendJobs()), 4000) : null;
 }

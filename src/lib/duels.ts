@@ -116,13 +116,25 @@ export function nextToCompare<T extends { key: string; still: boolean }>(
   random: () => number = Math.random,
 ): { pick: T; start: boolean } | null {
   const shown = new Set(dealt.map((d) => d.key));
-  const left = pool.filter((p) => !shown.has(p.key));
   const last = dealt[dealt.length - 1];
-  const same = last ? left.filter((p) => p.still === last.still) : [];
-  const fresh = last ? same.filter((p) => !met(last.key, p.key)) : [];
-  if (last && fresh.length) return { pick: order === "learn" ? fresh[mostTelling(known(last.key), fresh.map((p) => known(p.key)), random)] : fresh[0], start: false };
-  const others = left.filter((p) => !same.includes(p));
-  const row = same.length >= 2 ? same : [others.filter((p) => p.still), others.filter((p) => !p.still)].find((g) => g.length >= 2);
+  // One pass over the pool: of the kind of the last one (`same`, of which `fresh` hasn't met it), or of the other kinds.
+  const same: T[] = [];
+  const fresh: T[] = [];
+  const stills: T[] = [];
+  const videos: T[] = [];
+  for (const p of pool) {
+    if (shown.has(p.key)) continue;
+    if (last && p.still === last.still) {
+      same.push(p);
+      if (!met(last.key, p.key)) {
+        // As listed, the first that hasn't met it is the answer: no need to look further.
+        if (order !== "learn") return { pick: p, start: false };
+        fresh.push(p);
+      }
+    } else (p.still ? stills : videos).push(p);
+  }
+  if (last && fresh.length) return { pick: fresh[mostTelling(known(last.key), fresh.map((p) => known(p.key)), random)], start: false };
+  const row = same.length >= 2 ? same : [stills, videos].find((g) => g.length >= 2);
   if (!row) return null;
   // Learning the most starts from what is known least.
   return { pick: order === "learn" ? row.reduce((a, b) => (known(b.key).sure > known(a.key).sure ? b : a)) : row[0], start: true };

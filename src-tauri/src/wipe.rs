@@ -240,8 +240,8 @@ pub fn keep_vault(root: &Path, go_on: impl Fn() -> bool, mut progress: impl FnMu
     // file: asked to remove it, and to index the drive no more.
     #[cfg(target_os = "macos")]
     if mount.join(".Spotlight-V100").exists() {
-        let _ = Command::new("mdutil").args(["-i", "off"]).arg(&mount).output();
-        let _ = Command::new("mdutil").arg("-X").arg(&mount).output();
+        let _ = crate::ops::command("mdutil").args(["-i", "off"]).arg(&mount).output();
+        let _ = crate::ops::command("mdutil").arg("-X").arg(&mount).output();
         if !mount.join(".Spotlight-V100").exists() {
             out.left.retain(|l| !l.starts_with(".Spotlight-V100"));
         }
@@ -402,13 +402,13 @@ fn run(cmd: &mut Command) -> Result<String, String> {
 /// The device the drive's volume is on (its partition): what a format is given.
 #[cfg(target_os = "macos")]
 fn device_of(mount: &Path) -> Result<String, String> {
-    let out = run(Command::new("diskutil").arg("info").arg(mount))?;
+    let out = run(crate::ops::command("diskutil").arg("info").arg(mount))?;
     out.lines().find_map(|l| l.trim().strip_prefix("Device Node:").map(|v| v.trim().to_string())).ok_or_else(|| "macOS didn't say which device the drive is.".into())
 }
 
 #[cfg(target_os = "linux")]
 fn device_of(mount: &Path) -> Result<String, String> {
-    let dev = run(Command::new("findmnt").args(["-no", "SOURCE", "--target"]).arg(mount))?.trim().to_string();
+    let dev = run(crate::ops::command("findmnt").args(["-no", "SOURCE", "--target"]).arg(mount))?.trim().to_string();
     if dev.starts_with("/dev/") { Ok(dev) } else { Err(format!("The drive isn't a device this can format ({dev}).")) }
 }
 
@@ -427,8 +427,8 @@ fn device_of(_mount: &Path) -> Result<String, String> {
 /// Formatted exFAT under `name`; where it is mounted again.
 #[cfg(target_os = "macos")]
 fn format(device: &str, _mount: &Path, name: &str) -> Result<PathBuf, String> {
-    run(Command::new("diskutil").args(["eraseVolume", "ExFAT", name, device]))?;
-    let info = run(Command::new("diskutil").args(["info", device]))?;
+    run(crate::ops::command("diskutil").args(["eraseVolume", "ExFAT", name, device]))?;
+    let info = run(crate::ops::command("diskutil").args(["info", device]))?;
     info.lines().find_map(|l| l.trim().strip_prefix("Mount Point:").map(|v| PathBuf::from(v.trim()))).filter(|p| p.is_dir()).ok_or_else(|| "The drive was formatted but didn't come back: take it out and put it in again.".into())
 }
 
@@ -437,10 +437,10 @@ fn format(device: &str, _mount: &Path, name: &str) -> Result<PathBuf, String> {
     // Through UDisks, as the desktop formats a card: no administrator needed for a removable drive.
     let base = Path::new(device).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let object: String = base.chars().map(|c| if c.is_ascii_alphanumeric() { c.to_string() } else { format!("_{:02x}", c as u32) }).collect();
-    let _ = run(Command::new("udisksctl").args(["unmount", "--no-user-interaction", "-b", device]));
-    run(Command::new("gdbus").args(["call", "--system", "--dest", "org.freedesktop.UDisks2", "--object-path", &format!("/org/freedesktop/UDisks2/block_devices/{object}"), "--method", "org.freedesktop.UDisks2.Block.Format", "exfat", &format!("{{'label': <'{name}'>}}")]))
+    let _ = run(crate::ops::command("udisksctl").args(["unmount", "--no-user-interaction", "-b", device]));
+    run(crate::ops::command("gdbus").args(["call", "--system", "--dest", "org.freedesktop.UDisks2", "--object-path", &format!("/org/freedesktop/UDisks2/block_devices/{object}"), "--method", "org.freedesktop.UDisks2.Block.Format", "exfat", &format!("{{'label': <'{name}'>}}")]))
         .map_err(|e| format!("{e} (formatting as exFAT needs exfatprogs installed)"))?;
-    let said = run(Command::new("udisksctl").args(["mount", "--no-user-interaction", "-b", device]))?;
+    let said = run(crate::ops::command("udisksctl").args(["mount", "--no-user-interaction", "-b", device]))?;
     said.split(" at ").nth(1).map(|p| PathBuf::from(p.trim().trim_end_matches('.'))).filter(|p| p.is_dir()).ok_or_else(|| "The drive was formatted but didn't come back: take it out and put it in again.".into())
 }
 
@@ -452,7 +452,7 @@ fn format(device: &str, mount: &Path, name: &str) -> Result<PathBuf, String> {
     let utf16: Vec<u8> = script.encode_utf16().flat_map(|u| u.to_le_bytes()).collect();
     let encoded = base64::engine::general_purpose::STANDARD.encode(utf16);
     let outer = format!("try {{ $p = Start-Process powershell -Verb RunAs -Wait -PassThru -WindowStyle Hidden -ArgumentList '-NoProfile','-EncodedCommand','{encoded}'; exit $p.ExitCode }} catch {{ exit 2 }}");
-    let status = Command::new("powershell").args(["-NoProfile", "-NonInteractive", "-Command", &outer]).status().map_err(|e| e.to_string())?;
+    let status = crate::ops::command("powershell").args(["-NoProfile", "-NonInteractive", "-Command", &outer]).status().map_err(|e| e.to_string())?;
     match status.code() {
         Some(0) => {}
         Some(2) => return Err("Windows wasn't given permission to format the drive.".into()),

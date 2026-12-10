@@ -6,7 +6,7 @@ import { ActivityButton } from "../components/Activity";
 import { Modal } from "../components/Modal";
 import { useHome } from "../home/store";
 import { haptic } from "../lib/haptics";
-import { HOME_DEVICE } from "../lib/platform";
+import { useShell } from "../lib/platform";
 import { useStore, type Screen } from "../store";
 import { useHere, usePlaces } from "./groups";
 
@@ -41,7 +41,7 @@ export function BarActions({ children, wide = false }: { children: ReactNode; wi
 /** A screen's search field: in the bar on a phone, over the keyboard where the thumb already is; under the screen's head on a tablet. */
 export function BarSearch({ children }: { children: ReactNode }) {
   const el = useSlot((s) => s.search);
-  const phone = HOME_DEVICE === "phone";
+  const phone = useShell() === "phone";
   useCount("searching", phone);
   if (!phone) return <div className="m-search">{children}</div>;
   return el ? createPortal(children, el) : null;

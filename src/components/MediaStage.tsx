@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, type RefObject } from "react";
-import { mediaUrl, rawPreviewUrl } from "../lib/api";
-import { formatTime } from "../lib/format";
+import { api, canThumb, mediaUrl, rawPreviewUrl, thumbUrl } from "../lib/api";
+import { formatTime, readError } from "../lib/format";
 import type { MediaItem } from "../lib/types";
 import { FitImage, useFitSize, type FitMode, type Natural } from "./FitImage";
 import { ScrubPreview } from "./ScrubPreview";
@@ -10,6 +10,8 @@ import { VideoFaceLayer } from "./FacesInPicture";
 import { useVideoSound } from "../lib/otherAudio";
 import { useStopWhenGone } from "../lib/video";
 import { IS_MOBILE } from "../lib/platform";
+import { useLock } from "../mobile/lifecycle";
+import { useStore } from "../store";
 
 export const SPEEDS = [0.25, 0.5, 0.75, 1, 1.25, 1.5, 2, 3];
 
@@ -47,11 +49,65 @@ export function MediaStage({ item, videoRef, fit = "fit", loop = true, onEnded }
   return <ImageStage item={item} fit={fit} />;
 }
 
+/** How long the reader rests on a picture before its original is read in place of the screen-sized copy. */
+const DWELL_MS = 700;
+
+/**
+ * What the viewer draws of a picture: on a phone or tablet a copy as big as the screen (an original
+ * of 12 to 40 megapixels costs far more to decode than the screen can show), else the original.
+ * The preloads use the same, so they are the copies the stage then finds ready.
+ */
+export function screenSrc(root: string | null, item: MediaItem): string {
+  if (!IS_MOBILE || !root || item.kind !== "image" || !canThumb(item)) return mediaUrl(item);
+  return thumbUrl(root, item, Math.max(window.innerWidth, window.innerHeight));
+}
+
+/**
+ * Why an encrypted file failed to load, asked of the backend once it has: a picture's or a video's
+ * error carries no text, and its file may be missing, swapped or damaged on the drive. Null until it
+ * answers, and when nothing is wrong with the file, it isn't in a vault, or the backend can't say.
+ */
+function useVaultProblem(item: MediaItem, failed: boolean): string | null {
+  const root = useStore((s) => s.root);
+  const [said, setSaid] = useState<{ of: string; text: string | null } | null>(null);
+  const { primary, vaultId } = item;
+  useEffect(() => {
+    if (!failed || !root || !vaultId) return;
+    let alive = true;
+    api.vaultProblem(root, primary).then(
+      (text) => alive && setSaid({ of: vaultId, text }),
+      () => {}, // a backend without the command: the webview's reason stands
+    );
+    return () => {
+      alive = false;
+    };
+  }, [failed, root, primary, vaultId]);
+  return failed && said && said.of === vaultId ? said.text : null;
+}
+
 function ImageStage({ item, fit }: { item: MediaItem; fit: FitMode }) {
+  const root = useStore((s) => s.root);
+  // What failed while the vault was locked loads again once it is open (the count of unlocks).
+  const unlocks = useLock((l) => l.generation);
   const [failed, setFailed] = useState(false);
-  useEffect(() => setFailed(false), [item.primary]);
+  const [smallFailed, setSmallFailed] = useState(false);
+  // The original replaces the screen-sized copy when it is zoomed, or looked at for a moment.
+  const [dwelt, setDwelt] = useState(false);
+  const zoomed = useStore((s) => s.zoom.level > 0);
+  useEffect(() => {
+    setFailed(false);
+    setSmallFailed(false);
+    setDwelt(false);
+    const t = setTimeout(() => setDwelt(true), DWELL_MS);
+    return () => clearTimeout(t);
+  }, [item.primary]);
+  useEffect(() => {
+    setFailed(false);
+    setSmallFailed(false);
+  }, [unlocks]);
   // O shows what is underneath: for a version, the picture it was made from.
   const original = useOriginalShown(item);
+  const problem = useVaultProblem(item, failed);
   if (original)
     return (
       <>
@@ -61,8 +117,10 @@ function ImageStage({ item, fit }: { item: MediaItem; fit: FitMode }) {
         </span>
       </>
     );
-  if (failed) return <Unavailable item={item} reason="The webview cannot decode this image format." />;
-  return <FitImage src={mediaUrl(item)} mode={fit} alt={item.name} onError={() => setFailed(true)} zoomable overlayKey={item.key} />;
+  if (failed) return <Unavailable item={item} reason={problem ?? "The webview cannot decode this image format."} />;
+  const whole = mediaUrl(item);
+  const small = smallFailed ? whole : screenSrc(root, item);
+  return <FitImage src={small} full={small === whole ? undefined : whole} upgrade={dwelt || zoomed} mode={fit} alt={item.name} onError={() => (small !== whole ? setSmallFailed(true) : setFailed(true))} zoomable overlayKey={item.key} />;
 }
 
 function RawStage({ item, fit }: { item: MediaItem; fit: FitMode }) {
@@ -74,7 +132,7 @@ function RawStage({ item, fit }: { item: MediaItem; fit: FitMode }) {
     setError(null);
     rawPreviewUrl(item.primary)
       .then((u) => alive && setUrl(u))
-      .catch((e) => alive && setError(String(e)));
+      .catch((e) => alive && setError(readError(e)));
     return () => {
       alive = false;
     };
@@ -101,6 +159,7 @@ function VideoStage({ item, videoRef, fit, loop, onEnded }: { item: MediaItem; v
   // The video it has tried to start already (once each: a seek fires canplay again).
   const startedFor = useRef<string | null>(null);
   const [failed, setFailed] = useState(false);
+  const problem = useVaultProblem(item, failed);
   const [natural, setNatural] = useState<Natural | null>(null);
   const [speed, setSpeed] = useState(1);
   const [hover, setHover] = useState<{ t: number; x: number } | null>(null);
@@ -124,7 +183,6 @@ function VideoStage({ item, videoRef, fit, loop, onEnded }: { item: MediaItem; v
     return () => {
       if (idleTimer.current) clearTimeout(idleTimer.current);
     };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [item.primary]);
   const barRef = useRef<HTMLDivElement>(null);
   const [box, setBox] = useState<HTMLDivElement | null>(null);
@@ -133,8 +191,11 @@ function VideoStage({ item, videoRef, fit, loop, onEnded }: { item: MediaItem; v
   useEffect(() => {
     const v = videoRef.current;
     if (v) v.playbackRate = speed;
-  }, [speed, item.primary]);
+  }, [speed, item.primary, videoRef]);
 
+  // What failed while the vault was locked plays again once it is open.
+  const unlocks = useLock((l) => l.generation);
+  useEffect(() => setFailed(false), [unlocks]);
   useEffect(() => {
     setFailed(false);
     setHasSound(false);
@@ -143,7 +204,7 @@ function VideoStage({ item, videoRef, fit, loop, onEnded }: { item: MediaItem; v
     setNatural(null);
   }, [item.primary]);
 
-  if (failed) return <Unavailable item={item} reason="The webview cannot play this video codec." />;
+  if (failed) return <Unavailable item={item} reason={problem ?? "The webview cannot play this video codec."} />;
 
   const seek = (clientX: number) => {
     const v = videoRef.current;

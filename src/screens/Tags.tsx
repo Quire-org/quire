@@ -11,12 +11,12 @@ import { eachOnce, useStore } from "../store";
 import { dialogOpen, isTypingTarget } from "../lib/hotkeys";
 import { useScrollMemory } from "../lib/scrollMemory";
 import { useEngine } from "../plugins/engine";
-import { albumKeyOf, blockerOf, conflictsOf, descendantsOf, isAlbumTagKey, isTagFilter, nameOf, pathOf, tagsOfType, treeOfType, typeOf, useTags, inOrder, type Suggestion, indexedFresh } from "../tagsStore";
+import { albumKeyOf, blockerOf, conflictsOf, descendantsOf, isAlbumTagKey, isTagFilter, nameOf, pathOf, tagsOfType, treeOfType, typeOf, useTags, inOrder, restoreTags, snapshotTags, type Suggestion, type TagSnapshot, indexedFresh } from "../tagsStore";
 import type { MediaItem } from "../lib/types";
 import { ArrowLeft, CaretDown, CaretRight, Check, Cpu, Folder, GridFour, Info, MagnifyingGlass, Pause, PencilSimple, Play, Plus, RadioButton, SidebarSimple, Sparkle, SquaresFour, Stack, Stop, Tag as TagIcon, Trash, X, Books, Image as ImageIcon } from "@phosphor-icons/react";
-import { askText } from "../components/Confirm";
+import { ask, askText } from "../components/Confirm";
 import { PickOne } from "../components/TagPicker";
-import { Covers, FolderPanel, MergePicker, NewFolderPanel, PlaceSelect, TagCard, TagRow, adoptWord, bundleTogether, makeSubtag, moveTagInto, renameTagTo, useFolderDrop, whyText, type TagNode } from "../components/TagBits";
+import { Covers, FolderPanel, MergePicker, NewFolderPanel, PlaceSelect, TagCard, TagRow, adoptInto, adoptWord, bundleTogether, makeSubtag, mergeTagInto, moveTagInto, renameTagTo, useFolderDrop, whyText, type TagNode } from "../components/TagBits";
 import { ConflictActions, FolderInspector, TagInspector, carriersOf } from "../components/TagSide";
 import { useCoverUrl } from "../scrapbook/pictures";
 import { tileShapes } from "../lib/tileShapes";
@@ -78,6 +78,7 @@ export function Tags() {
 
   useEffect(() => {
     void t.load().then(() => void t.loadNames());
+    // For each library: t's are the store's.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [s.root]);
 
@@ -101,18 +102,21 @@ export function Tags() {
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
+    // Bound once: it calls only the stores' own (the filter read as the key comes).
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   useEffect(() => {
     // Albums are wanted in both modes: an album page is suggested as its whole album.
     if (!s.albums.length) void s.loadAlbums();
+    // As the mode changes: s.loadAlbums is the store's.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [t.mode]);
 
   const d = t.data;
   const items = s.allItems;
   // A translated version is one album with its original: shown, counted and tagged as it.
+  // eachOnce reads the library's albumTranslations.
   const albums = useMemo(() => eachOnce(s.albums), [s.albums, s.library?.albumTranslations]); // eslint-disable-line react-hooks/exhaustive-deps
   const byKey = useMemo(() => new Map(items.map((i) => [i.key, i])), [items]);
   const albumByKey = useMemo(() => new Map(albums.map((a) => [albumKeyOf(a.key), a])), [albums]);
@@ -166,11 +170,13 @@ export function Tags() {
     const own = base.filter((k) => carries(k, t.filter));
     // Albums carry tags whole: in the pictures view they show as an album among the pictures.
     return own;
-  }, [d, t.mode, t.filter, t.found, items, albums, byKey, albumByKey]); // eslint-disable-line react-hooks/exhaustive-deps
+    // t.autoKeys reads the tagger's names, which come after the tags: made again when they do.
+    // foldPages reads t.mode, byKey and albumByKey; t's functions are the store's.
+  }, [d, t.mode, t.filter, t.found, t.names, items, albums, byKey, albumByKey]); // eslint-disable-line react-hooks/exhaustive-deps
   // In a tag's view: what might belong but isn't confirmed, shown after the verified ones with dashed outlines.
   const [showing, setShowing] = useState<"both" | "verified" | "suggested">("both");
   const isTagView = !!d && isTagFilter(t.filter);
-  const showable = (k: string) => (isAlbumTagKey(k) ? !!albumByKey.get(k)?.cover : byKey.has(k));
+  const showable = useCallback((k: string) => (isAlbumTagKey(k) ? !!albumByKey.get(k)?.cover : byKey.has(k)), [albumByKey, byKey]);
   // Worked out in the backend (the embeddings live there).
   const rawSuggested = useAsync(`${t.mode}:${t.filter}`, () => (isTagView && d ? t.suggestedFor(t.filter, t.mode) : NO_SUGGESTIONS), [isTagView, d, t.models, t.names], NO_SUGGESTIONS);
   const allSuggested = useMemo(() => {
@@ -193,7 +199,7 @@ export function Tags() {
       out.push(key === x.key ? x : { ...x, key });
     }
     return out;
-  }, [rawSuggested, isTagView, t.mode, d, byKey, albumByKey, t.suggestOrder]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [rawSuggested, isTagView, t.mode, t.filter, d, byKey, albumByKey, t.suggestOrder, showable]);
   const [suggestLimit, setSuggestLimit] = useState(60);
   useEffect(() => setSuggestLimit(60), [t.filter]);
   const suggestedKeys = useMemo(() => allSuggested.slice(0, suggestLimit), [allSuggested, suggestLimit]);
@@ -204,13 +210,14 @@ export function Tags() {
     const verified = showing === "suggested" ? [] : keys.filter(showable);
     const suggested = showing === "verified" ? [] : suggestedKeys.map((x) => x.key);
     return [...verified, ...suggested];
-  }, [keys, isTagView, showing, suggestedKeys]);
+  }, [keys, isTagView, showing, suggestedKeys, showable]);
 
   const selectedKeys = useMemo(() => {
     const set = new Set(keys);
     return [...t.selected].filter((k) => set.has(k));
   }, [t.selected, keys]);
   const suggestions = useAsync(selectedKeys.join("\n"), () => (selectedKeys.length ? t.suggest(selectedKeys) : NO_TAGS), [d, t.models, t.names], NO_TAGS);
+  // t.autoOf reads d and the names.
   const auto = useMemo(() => (selectedKeys.length === 1 ? t.autoOf(selectedKeys[0]).slice(0, 24) : []), [selectedKeys, d, t.names]); // eslint-disable-line react-hooks/exhaustive-deps
   const pendingCount = useMemo(() => {
     if (!d || t.mode !== "images") return null;
@@ -218,6 +225,7 @@ export function Tags() {
     return items.filter((i) => (i.kind === "image" || i.kind === "video") && !fresh(i)).length;
   }, [d, items, t.mode, t.target]);
   const [autoLimit, setAutoLimit] = useState(40);
+  // t.suggestedAuto reads d, the names and the albums.
   const suggestedTags = useMemo(() => (d && t.names ? t.suggestedAuto(t.mode, autoLimit) : []), [d, t.names, t.mode, autoLimit, s.albums]); // eslint-disable-line react-hooks/exhaustive-deps
   const allTagIds = useMemo(() => (d ? [...new Set(Object.values(d.tags).flat())].sort() : []), [d]);
 
@@ -250,6 +258,7 @@ export function Tags() {
       return { x: c * (colW + GAP), y, w: colW, h };
     });
     return { tiles: out, height: Math.max(0, ...heights) };
+    // shapeOf reads t.layout and the shapes, filled in place (their count says when).
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [shownKeys, cols, colW, t.layout, aspects, aspects.current.size, viewport.w]);
   // The suggestions scrolled past so far (wholly above the bottom of the view): yes to all of them at once.
@@ -258,7 +267,7 @@ export function Tags() {
     const bottom = viewport.top + viewport.h;
     return shownKeys.filter((k, i) => suggestedSet.has(k) && !d.tags[k]?.includes(t.filter) && !!layout.tiles[i] && layout.tiles[i].y + layout.tiles[i].h <= bottom + 1);
   }, [isTagView, showing, d, viewport, shownKeys, suggestedSet, layout, t.filter]);
-  const [accepted, setAccepted] = useState<{ tag: string; keys: string[] } | null>(null);
+  const [accepted, setAccepted] = useState<{ tag: string; keys: string[]; snap: TagSnapshot } | null>(null);
   useEffect(() => setAccepted(null), [t.filter]);
 
   const visible = useMemo(() => {
@@ -354,6 +363,15 @@ export function Tags() {
     setView("tagsCollapsed", [...next]);
   };
 
+  // Asks first, as the tag's side panel does: it comes off everything carrying it, and nothing brings it back.
+  const deleteEverywhere = (id: string) => {
+    const data = useTags.getState().data;
+    if (!data) return;
+    const count = Object.entries(data.tags).filter(([k, list]) => k && list.includes(id)).length;
+    const below = descendantsOf(data, id).size;
+    void ask({ title: "Delete tag", message: <>Delete <b>{id}</b>? It comes off the {count} {count === 1 ? "thing" : "things"} carrying it.{below ? " Its subtags stay, one level up." : ""}</>, confirm: "Delete", danger: true, safeDefault: !!count }).then((ok) => ok && t.removeTag(id));
+  };
+
   // ---- right-click menus ----
   const tagMenu = (e: MouseEvent, id: string) => {
     e.preventDefault();
@@ -367,7 +385,7 @@ export function Tags() {
         { label: <><PencilSimple /> Rename…</>, onClick: () => void askText({ title: "Rename tag", message: <>New name for <b>{name}</b>:</>, initial: name, confirm: "Rename" }).then((to) => void (to && renameTagTo(id, to))) },
         { content: <MergePicker label="Move to subtag of…" tags={allTagIds.filter((x) => x !== id && x !== d?.parents?.[id] && !(d && descendantsOf(d, id).has(x)))} onPick={(to) => { void makeSubtag(id, to); setMenu(null); }} /> },
         ...(d?.parents?.[id] ? [{ label: <><ArrowLeft /> Make it a top tag</>, onClick: () => void moveTagInto(id, type) }] : []),
-        { content: <MergePicker label="Merge into…" tags={allTagIds.filter((x) => x !== id)} onPick={(to) => { t.mergeTags(id, to); setMenu(null); }} /> },
+        { content: <MergePicker label="Merge into…" tags={allTagIds.filter((x) => x !== id)} onPick={(to) => { void mergeTagInto(id, to); setMenu(null); }} /> },
         {
           content: (
             <MergePicker
@@ -393,7 +411,7 @@ export function Tags() {
           ),
         },
         { separator: true },
-        { label: <><Trash /> Delete everywhere</>, danger: true, onClick: () => t.removeTag(id) },
+        { label: <><Trash /> Delete everywhere</>, danger: true, onClick: () => deleteEverywhere(id) },
       ],
     });
   };
@@ -403,7 +421,7 @@ export function Tags() {
       at: { x: e.clientX, y: e.clientY },
       items: [
         { content: <MergePicker label="Add as a subtag of…" tags={allTagIds} onPick={(to) => { adoptWord(name, name.replace(/_/g, " "), `under:${to}`); setMenu(null); }} /> },
-        { content: <MergePicker label="Add into one of your tags (as the same thing)…" tags={allTagIds} onPick={(to) => { t.adoptAuto(name, to); setMenu(null); }} /> },
+        { content: <MergePicker label="Add into one of your tags (as the same thing)…" tags={allTagIds} onPick={(to) => { void adoptInto(name, to); setMenu(null); }} /> },
         { separator: true },
         { label: `Don't offer “${name.replace(/_/g, " ")}” again`, onClick: () => useTags.getState().ignoreWord(name, true) },
       ],
@@ -840,7 +858,7 @@ export function Tags() {
                       <span className="grow">
                         {accepted.keys.length} tagged {label(accepted.tag)}.
                       </span>
-                      <button className="btn sm ghost" onClick={() => (t.setTag(accepted.keys, accepted.tag, false), setAccepted(null))}>
+                      <button className="btn sm ghost" onClick={() => (restoreTags(accepted.snap), setAccepted(null))}>
                         Undo
                       </button>
                     </>
@@ -851,8 +869,9 @@ export function Tags() {
                     <button
                       className="btn sm primary"
                       onClick={() => {
+                        const snap = snapshotTags(seenSuggested, t.filter);
                         t.setTag(seenSuggested, t.filter, true);
-                        setAccepted({ tag: t.filter, keys: seenSuggested });
+                        setAccepted({ tag: t.filter, keys: seenSuggested, snap });
                       }}
                       title="Yes to every suggestion you've scrolled past, down to the bottom of the view"
                     >

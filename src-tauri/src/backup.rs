@@ -38,6 +38,10 @@ pub struct Plan {
     pub bytes_to_copy: u64,
     pub source_files: usize,
     pub source_bytes: u64,
+    /// Folders or files that couldn't be read (where, why): what is under them in the backup is
+    /// neither moved nor counted extra, and a mirror run deletes nothing.
+    #[serde(default)]
+    pub unreadable: Vec<(String, String)>,
 }
 
 fn mtime_secs(m: &fs::Metadata) -> u64 {
@@ -48,26 +52,42 @@ fn same_time(a: u64, b: u64) -> bool {
     a.abs_diff(b) <= 2
 }
 
-fn walk(root: &Path, skip_trash: Option<&Path>) -> Vec<FileEntry> {
-    walkdir::WalkDir::new(root)
+/// The files under `root`, and the relative paths that couldn't be read, with why ("" for `root`).
+fn walk(root: &Path, skip_trash: Option<&Path>) -> (Vec<FileEntry>, Vec<(String, String)>) {
+    let (mut files, mut unreadable) = (vec![], vec![]);
+    let entries = walkdir::WalkDir::new(root)
         .into_iter()
         .filter_entry(|e| {
             let n = e.file_name().to_string_lossy();
-            // The system's own (macOS's index, journal, trash, folder settings and AppleDouble files on
-            // drives it can't tag; Windows' recycle bin and volume information), and half-written saves.
-            const SYSTEM: &[&str] = &[".Spotlight-V100", ".fseventsd", ".Trashes", ".DS_Store", ".TemporaryItems", ".DocumentRevisions-V100", "$RECYCLE.BIN", "System Volume Information"];
-            if e.depth() > 0 && (SYSTEM.contains(&n.as_ref()) || n.starts_with("._") || n.ends_with(".tmp")) {
+            // The system's own (the same list the library's scan skips), AppleDouble files on drives
+            // macOS can't tag, and half-written saves.
+            if e.depth() > 0 && (crate::listing::SYSTEM.contains(&n.as_ref()) || n.starts_with("._") || n.ends_with(".tmp")) {
                 return false;
             }
             !matches!(skip_trash, Some(t) if e.path() == t)
-        })
-        .filter_map(Result::ok)
-        .filter(|e| e.file_type().is_file())
-        .filter_map(|e| {
-            let m = e.metadata().ok()?;
-            Some(FileEntry { rel: crate::media::rel_key(root, e.path()), size: m.len(), mtime: mtime_secs(&m) })
-        })
-        .collect()
+        });
+    for e in entries {
+        let read = e.map_err(|err| (err.path().map(|p| crate::media::rel_key(root, p)).unwrap_or_default(), err.to_string())).and_then(|e| {
+            if !e.file_type().is_file() {
+                return Ok(None);
+            }
+            let rel = crate::media::rel_key(root, e.path());
+            match e.metadata() {
+                Ok(m) => Ok(Some(FileEntry { rel, size: m.len(), mtime: mtime_secs(&m) })),
+                Err(err) => Err((rel, err.to_string())),
+            }
+        });
+        match read {
+            Ok(f) => files.extend(f),
+            Err(u) => unreadable.push(u),
+        }
+    }
+    (files, unreadable)
+}
+
+/// Whether `rel` is one of `unreadable` or under one.
+fn under_any(rel: &str, unreadable: &[(String, String)]) -> bool {
+    unreadable.iter().any(|(u, _)| u.is_empty() || rel == u || rel.strip_prefix(u.as_str()).is_some_and(|r| r.starts_with('/')))
 }
 
 pub fn plan(src: &Path, dest: &Path, skip_trash: Option<&Path>) -> Result<Plan, String> {
@@ -77,8 +97,8 @@ pub fn plan(src: &Path, dest: &Path, skip_trash: Option<&Path>) -> Result<Plan, 
     if dest.starts_with(src) || src.starts_with(dest) {
         return Err("the backup folder must not be inside the source (or the other way round)".into());
     }
-    let source = walk(src, skip_trash);
-    let backup = if dest.is_dir() { walk(dest, None) } else { vec![] };
+    let (source, unread_source) = walk(src, skip_trash);
+    let (backup, unread_backup) = if dest.is_dir() { walk(dest, None) } else { (vec![], vec![]) };
     let mut in_backup: HashMap<&str, &FileEntry> = backup.iter().map(|f| (f.rel.as_str(), f)).collect();
 
     let mut p = Plan { source_files: source.len(), source_bytes: source.iter().map(|f| f.size).sum(), ..Default::default() };
@@ -97,7 +117,8 @@ pub fn plan(src: &Path, dest: &Path, skip_trash: Option<&Path>) -> Result<Plan, 
         }
     }
     // Whatever is left in `in_backup` is not in the source any more: a move candidate or an extra.
-    let mut leftovers: Vec<&FileEntry> = in_backup.into_values().collect();
+    // Unless it is under a folder of the source that couldn't be read: it may well be there still.
+    let mut leftovers: Vec<&FileEntry> = in_backup.into_values().filter(|b| !under_any(&b.rel, &unread_source)).collect();
     for f in missing {
         let name = Path::new(&f.rel).file_name().map(|n| n.to_os_string());
         let found = leftovers.iter().position(|b| b.size == f.size && same_time(b.mtime, f.mtime) && Path::new(&b.rel).file_name().map(|n| n.to_os_string()) == name);
@@ -116,6 +137,8 @@ pub fn plan(src: &Path, dest: &Path, skip_trash: Option<&Path>) -> Result<Plan, 
     p.copy.sort_by(|a, b| a.rel.cmp(&b.rel));
     p.update.sort_by(|a, b| a.rel.cmp(&b.rel));
     p.extra.sort_by(|a, b| a.rel.cmp(&b.rel));
+    let shown = |base: &Path, (rel, why): (String, String)| (base.join(rel).to_string_lossy().into_owned(), why);
+    p.unreadable = unread_source.into_iter().map(|u| shown(src, u)).chain(unread_backup.into_iter().map(|u| shown(dest, u))).collect();
     Ok(p)
 }
 
@@ -161,10 +184,23 @@ fn copy_file(src: &Path, dst: &Path) -> Result<(), String> {
     fs::rename(&tmp, dst).map_err(|e| format!("finish {}: {e}", dst.display()))
 }
 
+/// A path of the plan that stays below the folder it is joined to: relative, with no `..` or `.` part.
+fn plain_rel(rel: &str) -> bool {
+    use std::path::Component;
+    !rel.is_empty() && Path::new(rel).components().all(|c| matches!(c, Component::Normal(_)))
+}
+
 pub fn run(src: &Path, dest: &Path, plan: &Plan, mirror: bool, verify: bool, ctl: &crate::jobctl::Control, mut progress: impl FnMut(Progress)) -> Outcome {
     BACKUP_CANCEL.store(false, Ordering::SeqCst);
     let start = Instant::now();
     let mut out = Outcome { copied: 0, updated: 0, moved: 0, deleted: 0, bytes: 0, millis: 0, verified: 0, errors: vec![], cancelled: false };
+    // The plan comes back from the window: one naming a place outside the library or the backup (an
+    // absolute path, a `..`) is not this library's plan, and nothing of it is done.
+    let rels = plan.moves.iter().flat_map(|(a, b)| [a, b]).chain(plan.copy.iter().chain(&plan.update).chain(&plan.extra).map(|f| &f.rel));
+    if let Some(bad) = rels.into_iter().find(|r| !plain_rel(r)) {
+        out.errors.push((bad.clone(), "not a path inside the folder: nothing was backed up".into()));
+        return out;
+    }
     let total_files = plan.moves.len() + plan.copy.len() + plan.update.len() + if mirror { plan.extra.len() } else { 0 };
     let total_bytes = plan.bytes_to_copy;
     let mut done_files = 0usize;
@@ -211,11 +247,13 @@ pub fn run(src: &Path, dest: &Path, plan: &Plan, mirror: bool, verify: bool, ctl
                         out.copied += 1
                     }
                     out.bytes += f.size;
+                    // Every byte of the copy read back against the source's (a fingerprint samples
+                    // only parts of a large file).
                     if verify {
-                        match (crate::dupes::file_fingerprint(&a), crate::dupes::file_fingerprint(&b)) {
-                            (Ok(x), Ok(y)) if x == y => out.verified += 1,
-                            (Ok(_), Ok(_)) => out.errors.push((f.rel.clone(), "copy does not match the source".into())),
-                            (Err(e), _) | (_, Err(e)) => out.errors.push((f.rel.clone(), format!("verify: {e}"))),
+                        match crate::dupes::same_files(&a, &b) {
+                            Ok(true) => out.verified += 1,
+                            Ok(false) => out.errors.push((f.rel.clone(), "copy does not match the source".into())),
+                            Err(e) => out.errors.push((f.rel.clone(), format!("verify: {e}"))),
                         }
                     }
                 }
@@ -227,7 +265,10 @@ pub fn run(src: &Path, dest: &Path, plan: &Plan, mirror: bool, verify: bool, ctl
             break;
         }
     }
-    if mirror && !out.cancelled {
+    // A folder that couldn't be read: what only seems gone from the source isn't deleted.
+    if mirror && !out.cancelled && !plan.unreadable.is_empty() {
+        out.errors.push((String::new(), "some folders couldn't be read: nothing was deleted from the backup".into()));
+    } else if mirror && !out.cancelled {
         for f in &plan.extra {
             if cancelled() {
                 out.cancelled = true;
@@ -295,7 +336,7 @@ mod tests {
         assert_eq!(p.bytes_to_copy, 2);
 
         // Stopped from Activity before it starts: nothing is touched.
-        let job = crate::jobctl::register("backup-test-stop");
+        let job = crate::jobctl::register("backup-test-stop", None, None);
         crate::jobctl::stop("backup-test-stop");
         let stopped = run(&src, &dst, &p, true, true, &job.ctl, |_| {});
         assert!(stopped.cancelled);
@@ -336,10 +377,60 @@ mod tests {
     }
 
     #[test]
+    fn a_plan_naming_a_place_outside_either_folder_does_nothing() {
+        let base = std::env::temp_dir().join(format!("ms-backup-outside-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let (src, dst) = (base.join("card"), base.join("backup"));
+        write(src.join("a.jpg"), b"aaaa", 1_700_000_000);
+        write(base.join("elsewhere.jpg"), b"keep", 1_700_000_000);
+        let entry = |rel: &str| FileEntry { rel: rel.into(), size: 4, mtime: 1_700_000_000 };
+        for bad in ["../elsewhere.jpg", "/etc/hosts", "a/../../elsewhere.jpg", "./a.jpg", ""] {
+            for p in [
+                Plan { copy: vec![entry("a.jpg"), entry(bad)], ..Plan::default() },
+                Plan { extra: vec![entry(bad)], ..Plan::default() },
+                Plan { moves: vec![("a.jpg".into(), bad.into())], ..Plan::default() },
+            ] {
+                let out = run(&src, &dst, &p, true, false, &crate::jobctl::Control::default(), |_| {});
+                assert_eq!((out.copied, out.moved, out.deleted, out.errors.len()), (0, 0, 0, 1), "{bad:?}");
+            }
+        }
+        assert!(!dst.join("a.jpg").exists());
+        assert_eq!(fs::read(base.join("elsewhere.jpg")).unwrap(), b"keep");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
     fn refuses_nested_destination() {
         let base = std::env::temp_dir().join(format!("ms-backup-nested-{}", std::process::id()));
         fs::create_dir_all(base.join("card/sub")).unwrap();
         assert!(plan(&base.join("card"), &base.join("card/sub"), None).is_err());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_that_cant_be_read_loses_nothing_in_the_backup() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = std::env::temp_dir().join(format!("ms-backup-unreadable-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let (src, dst) = (base.join("card"), base.join("backup"));
+        write(src.join("Shut/a.jpg"), b"aaaa", 1_700_000_000);
+        write(src.join("Open/b.jpg"), b"bb", 1_700_000_000);
+        write(dst.join("Shut/a.jpg"), b"aaaa", 1_700_000_000);
+        write(dst.join("Gone/c.jpg"), b"c", 1_700_000_000);
+        fs::set_permissions(src.join("Shut"), fs::Permissions::from_mode(0o000)).unwrap();
+        let p = plan(&src, &dst, None);
+        fs::set_permissions(src.join("Shut"), fs::Permissions::from_mode(0o755)).unwrap();
+        let p = p.unwrap();
+        assert!(p.unreadable.iter().any(|(at, _)| at.ends_with("Shut")), "{:?}", p.unreadable);
+        // What the unreadable folder holds in the backup is neither extra nor moved away.
+        assert_eq!(p.extra.iter().map(|f| f.rel.as_str()).collect::<Vec<_>>(), ["Gone/c.jpg"]);
+        assert!(p.moves.is_empty());
+        let out = run(&src, &dst, &p, true, false, &crate::jobctl::Control::default(), |_| {});
+        assert_eq!(out.deleted, 0);
+        assert_eq!(out.errors.len(), 1);
+        assert!(dst.join("Gone/c.jpg").exists() && dst.join("Shut/a.jpg").exists());
+        assert!(dst.join("Open/b.jpg").exists());
         let _ = fs::remove_dir_all(&base);
     }
 }

@@ -60,6 +60,7 @@ export function PluginsDialog() {
     if (pending) return;
     const p = plugins.list.find((x) => x.state.enabled && ungranted(x).length);
     if (p) setPending({ kind: "grant", p, perms: ungranted(p) });
+    // As the list changes, not as a question is answered: one said no to would be asked again at once.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [plugins.list]);
 
@@ -91,7 +92,8 @@ export function PluginsDialog() {
     setBusy(true);
     try {
       if (pending.kind === "update") {
-        await api.pluginUpdate(pending.info.id, true);
+        // What the reader saw is what is installed and granted: the update may have changed since.
+        await api.pluginUpdate(pending.info.id, pending.info.commit, pending.info.newPermissions);
         s.toast(
           `${pending.info.manifest.name} updated to ${pending.info.latest}`,
           "ok",
@@ -115,9 +117,25 @@ export function PluginsDialog() {
       setPending(null);
       await plugins.refresh();
     } catch (e) {
-      s.toast(String(e), "error");
+      if (pending.kind === "update" && /changed/i.test(String(e))) {
+        s.toast("It changed again: look once more", "warn");
+        await lookAgain(pending.info.id);
+      } else s.toast(String(e), "error");
     } finally {
       setBusy(false);
+    }
+  };
+
+  /** Check for updates again and show the plugin's, as it is now, to be read afresh. */
+  const lookAgain = async (id: string) => {
+    try {
+      const res = await api.pluginCheckUpdates();
+      usePlugins.setState({ updates: Object.fromEntries(res.map((r) => [r.id, r])) });
+      const info = res.find((r) => r.id === id)?.update;
+      setPending(info ? { kind: "update", info } : null);
+    } catch (e) {
+      setPending(null);
+      s.toast(String(e), "error");
     }
   };
 
@@ -457,6 +475,11 @@ function PluginCard({
           <Warning /> {p.error}
         </div>
       )}
+      {p.clashes?.map((line) => (
+        <div key={line} className="small" style={{ color: "var(--warn)" }}>
+          <Warning /> {line.charAt(0).toUpperCase() + line.slice(1)}.
+        </div>
+      ))}
       {missing.length > 0 && p.state.enabled && (
         <div className="row small" style={{ color: "var(--warn)" }}>
           <Warning /> Asks for {missing.length === 1 ? "a permission" : `${missing.length} permissions`} you haven't allowed yet.
@@ -465,7 +488,7 @@ function PluginCard({
           </button>
         </div>
       )}
-      {m?.permissions.includes("sites") && p.state.granted.includes("sites") && (
+      {s.root && m?.permissions.includes("sites") && p.state.granted.includes("sites") && (
         <div className="row small plugin-sites">
           <span className="dim">Sites you allowed, for this library:</span>
           {(p.sites ?? []).length ? (
@@ -524,7 +547,7 @@ function PluginCard({
             Settings
           </button>
         )}
-        {(m?.models?.length || m?.permissions.includes("engine")) && (
+        {s.root && (m?.models?.length || m?.permissions.includes("engine")) && (
           <button
             className="btn sm ghost"
             onClick={() => useEngine.getState().open()}

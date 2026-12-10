@@ -33,10 +33,6 @@
   background-image: repeating-linear-gradient(135deg, transparent 0 8px, rgba(0, 0, 0, 0.06) 8px 9px);
 }
 
-[data-theme="cp2077"] .btn.danger:hover {
-  box-shadow: 0 0 14px rgba(255, 0, 60, 0.6);
-}
-
 [data-theme="cp2077"] .hud-top,
 [data-theme="cp2077"] .hud-bottom {
   border-color: rgba(252, 238, 10, 0.35);
@@ -83,10 +79,8 @@
   }
 }
 
-[data-theme="cp2077"] .thumb.selected,
 [data-theme="cp2077"] .thumb:hover {
   outline-color: var(--accent);
-  box-shadow: var(--glow);
 }
 
 [data-theme="cp2077"] .modal {

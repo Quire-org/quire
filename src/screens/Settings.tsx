@@ -11,7 +11,7 @@ import { ModePicker, ThemeSwatch } from "../components/ThemeSwatch";
 import { Select } from "../components/Select";
 import { useHome } from "../home/store";
 import type { HomeDoc } from "../home/board";
-import { RESERVED_KEYS } from "../lib/hotkeys";
+import { RESERVED_KEYS, dialogOpen, isEnter, isTypingTarget } from "../lib/hotkeys";
 import { bucketOf } from "../lib/filing";
 import { CAN_FEEL, haptic, useHaptics } from "../lib/haptics";
 import { CUES, cue, useSounds } from "../lib/sounds";
@@ -20,6 +20,7 @@ import { ArrowCircleUp, ArrowsClockwise, CaretLeft, Plugs, SpeakerHigh, BookOpen
 import { kindFromTags, usePeople } from "../peopleStore";
 import { useTags } from "../tagsStore";
 import { useOnline } from "../lib/online";
+import { followApp } from "../lib/librarySettings";
 import { useFinders } from "../plugins/find";
 import type { TrashInfo } from "../lib/types";
 import { Trash } from "./Trash";
@@ -31,7 +32,7 @@ import { PluginsDialog } from "./PluginsDialog";
 import { LocalModels } from "./LocalModels";
 import { Updates } from "./Updates";
 import { useUpdateCount } from "../lib/updates";
-import { HOME_DEVICE, IS_MOBILE } from "../lib/platform";
+import { IS_MOBILE, useShell } from "../lib/platform";
 import { MobileVault } from "../mobile/Vault";
 
 type Page = "folders" | "import" | "trash" | "viewing" | "faces" | "plugins" | "online" | "models" | "backup" | "drive" | "vault" | "updates";
@@ -82,17 +83,28 @@ const GROUPS: { label: string; pages: { id: Page; label: string; icon: ReactNode
 
 /** The pages a phone or tablet has. */
 const MOBILE_PAGES: Page[] = ["viewing", "trash", "vault", "plugins", "online"];
-const PAGES = IS_MOBILE ? GROUPS.map((g) => ({ ...g, pages: g.pages.filter((p) => MOBILE_PAGES.includes(p.id)) })).filter((g) => g.pages.length) : GROUPS;
+/** The pages there are with no library open (from the start card): the app's own settings, and what is this computer's anyway. */
+const NO_LIBRARY: Page[] = ["viewing", "plugins", "updates"];
+const only = (pages: Page[]) => (groups: typeof GROUPS) => groups.map((g) => ({ ...g, pages: g.pages.filter((p) => pages.includes(p.id)) })).filter((g) => g.pages.length);
+const PAGES = IS_MOBILE ? only(MOBILE_PAGES)(GROUPS) : GROUPS;
+const PAGES_NO_LIBRARY = only(NO_LIBRARY)(PAGES);
 
 /**
  * Settings: a screen of its own, the topics listed on the left (found by typing), one page each on
  * the right. Trash, Plugins, Local models, Backup, Drive health, Vault and Updates are pages here too, opened
- * from anywhere in the app by their own flag. Esc closes it.
+ * from anywhere in the app by their own flag. Esc closes it. With no library open it has the pages
+ * that need none, and what is changed there is the app's own (see lib/librarySettings).
  */
 export function Settings() {
   const s = useStore();
-  const flagged = FLAGS.find(([, f]) => s[f])?.[0];
-  const [own, setOwn] = useState<Page>(IS_MOBILE ? "viewing" : "folders");
+  const pages = s.library ? PAGES : PAGES_NO_LIBRARY;
+  // A page opened by its flag that this screen has none of (no library open): its first stands instead.
+  const flaggedPage = FLAGS.find(([, f]) => s[f])?.[0];
+  const flagged = flaggedPage && pages.some((g) => g.pages.some((p) => p.id === flaggedPage)) ? flaggedPage : undefined;
+  const follows = !!s.library?.settings?.follow;
+  const [chosen, setOwn] = useState<Page>(IS_MOBILE || !s.library ? "viewing" : "folders");
+  // A library closing or opening under it: a page it no longer has gives way to its first.
+  const own = pages.some((g) => g.pages.some((p) => p.id === chosen)) ? chosen : pages[0].pages[0].id;
   const page = flagged ?? own;
   // A phone's list of pages is a screen of its own, the one Settings opens on (unless it was opened
   // at a page: Drive health from elsewhere, say); a page goes back to it.
@@ -114,7 +126,8 @@ export function Settings() {
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.key !== "Escape") return;
+      // Esc in a text field ends the typing; a dialog or menu over Settings has its own Esc.
+      if (e.key !== "Escape" || isTypingTarget(e.target) || dialogOpen()) return;
       e.preventDefault();
       useStore.getState().set({ settingsOpen: false, ...NONE });
     };
@@ -123,10 +136,10 @@ export function Settings() {
   }, []);
 
   const needle = q.trim().toLowerCase();
-  const groups = PAGES.map((g) => ({ ...g, pages: g.pages.filter((p) => !needle || `${g.label} ${p.label} ${p.words}`.toLowerCase().includes(needle)) })).filter((g) => g.pages.length);
-  const title = PAGES.flatMap((g) => g.pages).find((p) => p.id === page)?.label ?? "";
+  const groups = pages.map((g) => ({ ...g, pages: g.pages.filter((p) => !needle || `${g.label} ${p.label} ${p.words}`.toLowerCase().includes(needle)) })).filter((g) => g.pages.length);
+  const title = pages.flatMap((g) => g.pages).find((p) => p.id === page)?.label ?? "";
   // A phone's list is a screen of its own, with no page open beside it to mark.
-  const listOnly = HOME_DEVICE === "phone" && navOpen;
+  const listOnly = useShell() === "phone" && navOpen;
 
   return (
     <div className={`settings-screen ${navOpen ? "nav-open" : ""}`} role="dialog" aria-label="Settings">
@@ -153,7 +166,7 @@ export function Settings() {
             onChange={(e) => setQ(e.target.value)}
             onKeyDown={(e) => {
               e.stopPropagation();
-              if (e.key === "Enter" && groups[0]) go(groups[0].pages[0].id);
+              if (isEnter(e) && groups[0]) go(groups[0].pages[0].id);
               if (e.key === "Escape") q ? setQ("") : close();
             }}
           />
@@ -172,19 +185,29 @@ export function Settings() {
           ))}
           {!groups.length && <div className="dim small">No setting is called that.</div>}
         </nav>
-        <div className="settings-folder">
-          <span className="faint mono small ellipsis" title={s.root ?? ""}>
-            {s.root ? tailPath(s.root, 2) : ""}
-          </span>
-          <div className="row">
-            <button className="btn sm" onClick={() => void s.rescan()} title="Read the folder again">
-              <ArrowsClockwise /> Rescan
-            </button>
-            <button className="btn sm ghost" onClick={s.closeRoot}>
-              Close folder
-            </button>
+        {s.root ? (
+          <div className="settings-folder">
+            <span className="faint mono small ellipsis" title={s.root}>
+              {tailPath(s.root, 2)}
+            </span>
+            <label className="check side-row" title="On: this library uses the app's settings (the ones on the start card), and what you change here changes them. Its own are put aside, and come back when this is turned off.">
+              <input type="checkbox" checked={follows} onChange={(e) => followApp(e.target.checked)} /> Use the app's settings
+            </label>
+            <span className="dim small">{follows ? "What you change here changes the app's own, except viewing statistics and where the library opens: those stay the library's." : "What you set here stays with this library. The rest is the app's."}</span>
+            <div className="row">
+              <button className="btn sm" onClick={() => void s.rescan()} title="Read the folder again">
+                <ArrowsClockwise /> Rescan
+              </button>
+              <button className="btn sm ghost" onClick={s.closeRoot}>
+                Close folder
+              </button>
+            </div>
           </div>
-        </div>
+        ) : (
+          <div className="settings-folder">
+            <span className="dim small">No library is open. These are the app's own settings: a library uses them for whatever was never set in it. The rest of Settings comes with a library.</span>
+          </div>
+        )}
       </aside>
       <button className="btn sm ghost settings-close" onClick={close} title="Close (Esc)">
         <X /> <kbd className="kbd">Esc</kbd>
@@ -351,7 +374,7 @@ function TrashPage() {
   );
 }
 
-/** Asking before going online (lib/online.ts): kept with the library (lib/librarySettings), as the other settings are. */
+/** Asking before going online (lib/online.ts): the library's or the app's own (lib/librarySettings), as the other settings are. */
 function OnlinePage() {
   const o = useOnline();
   const finders = useFinders((f) => f.finders);
@@ -363,7 +386,7 @@ function OnlinePage() {
       <section className="settings-options">
         <OptionRow
           title="Ask before going online"
-          info="On, nothing an extension fetches goes out until you press Connect: Find's searches, works and pictures, artists' pages on their platforms, the basket's pictures, saved searches checked for what is new, and extensions' own requests in the background. Where those would show, a Connect button stands instead. For mobile data or a public Wi-Fi. Kept with this library."
+          info="On, nothing an extension fetches goes out until you press Connect (a library can ask first, but cannot stop the app's own asking): Find's searches, works and pictures, artists' pages on their platforms, the basket's pictures, saved searches checked for what is new, and extensions' own requests in the background. Where those would show, a Connect button stands instead. For mobile data or a public Wi-Fi."
           toggle={{ on: o.settings.ask, label: o.settings.ask ? "Asks" : "Off", onChange: (on) => o.set({ ask: on }) }}
         />
         {o.settings.ask && (
@@ -416,7 +439,7 @@ function ViewingPage() {
       </section>
       <hr className="rule" />
       <section className="settings-options">
-        {opensOn && (
+        {s.library && opensOn && (
           <OptionRow
             title="The library opens on"
             info="Where you land when this library opens: its Home, Sort, or the list screen you last left (Browse, Albums, People and the like). Kept with the library, like its Home."
@@ -457,23 +480,27 @@ function ViewingPage() {
           info="A series is a few pictures alike that you keep all of: a burst, glasses on and off, an artist's variations. Together, it is one tile in Browse, comes up whole in Sort and the viewer, and one target key files all of it. Apart, each picture comes on its own. Sort suggests series as you go, and Duplicates can keep a group as one."
           toggle={{ on: s.seriesTogether, label: s.seriesTogether ? "Together" : "Apart", onChange: (on) => s.setSeriesTogether(on) }}
         />
-        <OptionRow
-          title="Viewing statistics"
-          info="What you look at, noted with the library (inside its vault when it has one) and never sent anywhere: which pictures came up in Browse, which you opened and from where, how long each was looked at (only while the window is in front and someone is there), a video's place and how much of it played, how far each album was read. Info shows it for a picture or an album, and the Home's statistic block counts from it."
-          toggle={{ on: stats, label: stats ? "Kept" : "Off", onChange: (on) => s.keepSettings({ stats: on }) }}
-        />
-        <OptionRow
-          title="Clear the viewing statistics"
-          info="Everything noted so far, gone for good: the log (its size is shown here) and what it adds up to. When each picture was last viewed (Recently viewed, Surprise me) is kept: that is apart from it. So are the answers you gave comparing pictures."
-          control={
-            <span className="row">
-              {size !== null && <span className="mono small dim">{formatBytes(size)}</span>}
-              <button className="btn sm" disabled={size === 0} onClick={() => void forget()}>
-                Clear
-              </button>
-            </span>
-          }
-        />
+        {s.library && (
+          <>
+            <OptionRow
+              title="Viewing statistics"
+              info="What you look at, noted with the library (inside its vault when it has one) and never sent anywhere: which pictures came up in Browse, which you opened and from where, how long each was looked at (only while the window is in front and someone is there), a video's place and how much of it played, how far each album was read. Info shows it for a picture or an album, and the Home's statistic block counts from it."
+              toggle={{ on: stats, label: stats ? "Kept" : "Off", onChange: (on) => s.keepSettings({ stats: on }) }}
+            />
+            <OptionRow
+              title="Clear the viewing statistics"
+              info="Everything noted so far, gone for good: the log (its size is shown here) and what it adds up to. When each picture was last viewed (Recently viewed, Surprise me) is kept: that is apart from it. So are the answers you gave comparing pictures."
+              control={
+                <span className="row">
+                  {size !== null && <span className="mono small dim">{formatBytes(size)}</span>}
+                  <button className="btn sm" disabled={size === 0} onClick={() => void forget()}>
+                    Clear
+                  </button>
+                </span>
+              }
+            />
+          </>
+        )}
         <OptionRow
           title="Pictures on boards"
           info="A picture of the library put on a Scrapbook board. A copy stays on the board whatever becomes of the picture, so you can keep only the board; pointing at the picture takes no room, follows it when it moves, and leaves a gap if it goes."

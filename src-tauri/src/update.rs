@@ -101,7 +101,7 @@ pub async fn app_update_check(app: AppHandle, state: State<'_, UpdateState>) -> 
 pub async fn app_update_download(state: State<'_, UpdateState>, job: Option<String>, on_progress: tauri::ipc::Channel<Progress>) -> Result<(), String> {
     let update = lock(&state).update.clone().ok_or("Check for updates first.")?;
     let bytes = crate::blocking(move || {
-        let (_job, ctl) = crate::control(job.as_deref());
+        let (_job, ctl) = crate::jobs::control(job.as_deref(), "Downloading the update", "Updates");
         let task = tauri::async_runtime::spawn(async move {
             let mut done = 0u64;
             update

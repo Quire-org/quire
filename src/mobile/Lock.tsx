@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import { Fingerprint, LockKey } from "@phosphor-icons/react";
 import { api } from "../lib/api";
 import { useStore } from "../store";
-import { resumeJobs, useLock } from "./lifecycle";
+import { opened as vaultOpened, useLock } from "./lifecycle";
 
 /** The vault, opened again after the app came back: everything is as it was left. */
 export function MobileLock() {
@@ -15,8 +15,7 @@ export function MobileLock() {
 
   const opened = async () => {
     if (root) useStore.setState({ vault: await api.vaultStatus(root).catch(() => vault) });
-    useLock.setState({ locked: false });
-    resumeJobs();
+    await vaultOpened();
   };
   const face = async () => {
     if (!root || busy) return;
@@ -50,6 +49,7 @@ export function MobileLock() {
     if (!cameBack) return;
     useLock.setState({ cameBack: false });
     if (quick) void face();
+    // As it comes back only (quick and face are this render's).
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [cameBack]);
 

@@ -268,11 +268,11 @@ function withoutPlugin(shared: Record<string, Record<string, SharedPart>>, id: s
   return out;
 }
 
-function revokeShared(part: SharedPart | undefined) {
+export function revokeShared(part: SharedPart | undefined) {
   for (const i of part?.items ?? []) if (i.image) URL.revokeObjectURL(i.image);
 }
 
-function revokeImages(boxes: OverlayBox[] | undefined) {
+export function revokeImages(boxes: OverlayBox[] | undefined) {
   for (const b of boxes ?? []) if (b.image) URL.revokeObjectURL(b.image);
 }
 

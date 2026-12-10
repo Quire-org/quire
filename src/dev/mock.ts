@@ -1,4 +1,11 @@
 let mockTags: unknown = null;
+/** What the library keeps of where things were and of how each screen was left, while the preview is open. */
+let mockSnapshot: unknown = null;
+let mockViews: unknown = null;
+/** Where the engine's models are kept (null: the app's own folder). */
+let mockEngineStore: string | null = null;
+/** The commands answered by the fallback, each named once in the console. */
+const unhandled = new Set<string>();
 /** A phone's and a tablet's Homes, apart from the computer's. */
 const mockDeviceHomes: Record<string, unknown> = {};
 /**
@@ -364,12 +371,17 @@ async function invoke(cmd: string, args: Record<string, unknown> = {}): Promise<
       return [{ fullName: "someone/reader-tools", private: false, description: null, htmlUrl: "https://github.com/someone/reader-tools" }];
     case "ios_close_folder":
     case "ios_keep_awake":
+    case "ios_flushed":
     case "ios_hold_other_audio":
     case "ios_haptic":
       return null;
     case "library_claim":
     case "library_release":
+    case "quit_now":
+    case "engine_cancel":
       return null;
+    case "scan_pdfs":
+      return [];
     case "library_adopt_names":
       return { renamed: 0, kept: [] };
     case "vault_unsharded":
@@ -378,6 +390,10 @@ async function invoke(cmd: string, args: Record<string, unknown> = {}): Promise<
       return { documents: [], restored: [], aside: [], pictures: 0 };
     case "vault_shard":
       return 0;
+    case "vault_mark":
+      return { marked: 0, missing: 0 };
+    case "vault_problem":
+      return null;
     case "app_build":
       return { version: "0.1.0", cannot: UPDATE ? null : "This is the browser preview: updates come with the released app." };
     case "app_update_check":
@@ -481,6 +497,8 @@ async function invoke(cmd: string, args: Record<string, unknown> = {}): Promise<
       });
       return `${dest}/${name}`;
     }
+    case "drive_kind":
+      return { device: "/dev/disk7", fileSystem: "exfat", removable: true, bus: "sd" };
     case "drive_info":
       return {
         mountPoint: "/Volumes/CANON_64",
@@ -535,7 +553,7 @@ async function invoke(cmd: string, args: Record<string, unknown> = {}): Promise<
     case "cancel_backup":
       return null;
     case "vault_status":
-      return { exists: mockVault.exists, unlocked: mockVault.unlocked, hasRecovery: mockVault.exists, plaintextFiles: mockVault.exists ? items.filter((i) => !i.vaultId).length : 0, plaintextBytes: 0, encryptedFiles: items.filter((i) => i.vaultId).length, quickMethod: "touchid", quickRemembered: mockVault.remembered, format: "apfs" };
+      return { exists: mockVault.exists, unlocked: mockVault.unlocked, hasRecovery: mockVault.exists, plaintextFiles: mockVault.exists ? items.filter((i) => !i.vaultId).length : 0, plaintextBytes: 0, encryptedFiles: items.filter((i) => i.vaultId).length, unmarked: 0, quickMethod: "touchid", quickRemembered: mockVault.remembered, format: "apfs" };
     case "vault_create":
       mockVault = { exists: true, unlocked: true, remembered: false };
       return "ABCD-EFGH-JKMN-PQRS-TVWX-YZ01-2345-6789";
@@ -810,6 +828,60 @@ async function invoke(cmd: string, args: Record<string, unknown> = {}): Promise<
       return { mount: "/Volumes/CANON_64", fileSystem: "exfat", totalBytes: 64e9, freeBytes: 41e9, wholeRefused: null, keepVaultRefused: "Encrypt the library first: there is no vault on this drive to keep.", goneFiles: 0, goneBytes: 0, goneTop: [], goneMore: 0, keptTop: [], journaled: false };
     case "wipe_drive":
       throw "mock: nothing is wiped in the preview";
+    // The preview runs no backend jobs of its own: none to take over.
+    case "job_list":
+      return [];
+    case "scan_unread":
+      return [];
+    case "files_identical":
+      return true;
+    case "snapshot_load":
+      return mockSnapshot;
+    case "snapshot_save":
+      mockSnapshot = args.snapshot;
+      return null;
+    case "views_load":
+      return mockViews;
+    case "views_save":
+      mockViews = args.data;
+      return null;
+    case "albums_suggest":
+    case "pdf_pages":
+      return [];
+    case "pdf_comic":
+      return 0;
+    case "engine_store_get":
+      return { path: mockEngineStore, default: "/mock/appdata/engine" };
+    case "engine_store_set":
+      mockEngineStore = (args.path as string | null) ?? null;
+      return null;
+    // The preview runs no job of the backend's, so there is nothing to pause or stop.
+    case "job_pause":
+    case "job_stop":
+      return null;
+    case "plugin_check":
+      // The reader closed the check window without passing it.
+      return null;
+    case "plugin_browse":
+      return { status: 200, body: "", truncated: false };
+    case "plugin_sites_set":
+      return args.sites;
+    case "plugin_library_forget":
+    case "tags_index_forget":
+    case "tags_index_rename":
+    case "tags_index_restamp":
+    case "versions_follow":
+      return null;
+    case "tags_scores":
+      return (args.keys as string[]).map(() => null);
+    case "scrapbook_cutout":
+      return { width: 0, height: 0, mask_base64: "", seconds: 0 };
+    case "scrapbook_export":
+      return null;
+    case "video_combine":
+      return args.name;
+    case "video_thumbs":
+      return (args.times as number[]).map(() => "");
     case "load_history":
       return history;
     case "save_history":
@@ -828,7 +900,10 @@ async function invoke(cmd: string, args: Record<string, unknown> = {}): Promise<
     case "trash_item":
       return moveTo(args.item as MediaItem, resolve((args.library as Library).trashDir));
     case "restore_files": {
+      // As the backend: files go back only into the library, and never over what is there.
       for (const [orig, cur] of args.moves as [string, string][]) {
+        if (!under(resolve(orig), ROOT)) throw `${orig} is outside the opened folder`;
+        if (items.some((i) => i.files.includes(orig))) throw `cannot restore, ${orig} already exists`;
         items = items.map((i) => {
           if (!i.files.includes(cur)) return i;
           const files = i.files.map((f) => (f === cur ? orig : f));
@@ -1228,7 +1303,11 @@ async function invoke(cmd: string, args: Record<string, unknown> = {}): Promise<
     case "plugin:window|set_fullscreen":
       return null;
     default:
-      console.warn("[mock] unhandled command", cmd, args);
+      // Answered with nothing so the preview keeps running, but named: a command the mock lacks is a test of a different app.
+      if (!unhandled.has(cmd)) {
+        unhandled.add(cmd);
+        console.warn("[mock] no answer for the command", cmd, args);
+      }
       return null;
   }
 }

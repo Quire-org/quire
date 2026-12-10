@@ -1,18 +1,6 @@
 /** Little decorations for the Cozy theme. Hidden by CSS in other themes. */
-export function Deco({ kind, className = "" }: { kind: "plant" | "mug" | "cat"; className?: string }) {
+export function Deco({ kind, className = "" }: { kind: "mug" | "cat"; className?: string }) {
   const common = { className: `deco deco-${kind} ${className}`, "aria-hidden": true, focusable: "false" } as const;
-  if (kind === "plant")
-    return (
-      <svg {...common} viewBox="0 0 120 140" width="96" height="112">
-        <path d="M34 98h52l-6 34H40z" fill="#c9907f" />
-        <path d="M30 92h60v10H30z" fill="#b07b6c" />
-        <path d="M60 96c-2-30-20-40-38-42 2 22 14 36 38 42z" fill="#7fa883" />
-        <path d="M60 96c2-34 20-46 40-48-1 24-14 40-40 48z" fill="#6f9a8a" />
-        <path d="M60 96c-8-24 0-46 10-56 6 16 4 40-10 56z" fill="#9db9a4" />
-        <path d="M60 96c-14-16-32-18-44-14 10 12 26 16 44 14z" fill="#8fb39c" />
-        <circle cx="46" cy="118" r="3" fill="#e6b3a6" />
-      </svg>
-    );
   if (kind === "mug")
     return (
       <svg {...common} viewBox="0 0 120 120" width="72" height="72">

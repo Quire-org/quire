@@ -1,19 +1,14 @@
-import { createContext, useContext, useEffect, useMemo, useRef, useState } from "react";
+import { createContext, lazy, Suspense, useContext, useEffect, useMemo, useRef, useState } from "react";
 import { AppWindow, ArrowRight, Copy, HardDrive, Play, Plus, PushPin, PuzzlePiece, Tray } from "@phosphor-icons/react";
 import { albumPages, useStore } from "../store";
-import { api, canThumb, mediaUrl, thumbUrl } from "../lib/api";
+import { canThumb, mediaUrl, thumbUrl } from "../lib/api";
+import { driveNow } from "../lib/drive";
 import { formatAgo, formatBytes } from "../lib/format";
 import type { Album, DriveInfo, MediaItem } from "../lib/types";
 import { usePeople } from "../peopleStore";
 import { useDupes } from "../dupesStore";
-import { BASKET, showWork, useFind, useFindImage, type BasketItem } from "../findStore";
 import { usePlugins } from "../plugins/store";
-import { sendEvent } from "../plugins/host";
-import { PluginIcon } from "../components/PluginButtons";
-import type { SharedItem } from "../plugins/types";
 import { FitButtons, type FitItem } from "./fit";
-import { mayGoOnline, useOnline } from "../lib/online";
-import { PlatformRows, type RowGroup } from "./rows";
 import { useFinders } from "../plugins/find";
 import { suggestionsFor, useArtists } from "../artistsStore";
 import { nameOf, useTags } from "../tagsStore";
@@ -30,7 +25,7 @@ import { SCREENS } from "../components/TopNav";
 import { IS_MOBILE } from "../lib/platform";
 import { filterPictures, useFilterData } from "../components/PictureFilters";
 import { FaceCrop } from "../components/faces";
-import { BREAKDOWNS, DEFAULT_SHORTCUTS, KINDS, RANDOM_BOARD, SHORTCUT_SCREENS, boardStrip, canMosaic, justify, nearestDay, onThisDay, pickStable, shownOnHome, today, type Block } from "./board";
+import { BREAKDOWNS, DEFAULT_SHORTCUTS, KINDS, RANDOM_BOARD, SHORTCUT_SCREENS, boardStrip, canMosaic, justify, nearestDay, onThisDay, mayShowOnHome, pickStable, shownOnHome, today, type Block } from "./board";
 import { themes } from "../themes";
 import { ModePicker, ThemeSwatch } from "../components/ThemeSwatch";
 import { useHome } from "./store";
@@ -57,6 +52,13 @@ export function usePool(): MediaItem[] {
   }, [all, trash, folders]);
 }
 
+/** Whether a key may show on the Home: in a folder its filter allows, and not in the trash. */
+function useMayShow(): (key: string) => boolean {
+  const trash = useStore((s) => s.library?.trashDir);
+  const folders = useHome((h) => h.doc?.folders);
+  return useMemo(() => (key) => mayShowOnHome(key, folders, trash), [folders, trash]);
+}
+
 /**
  * A block's pictures, narrowed by its filters as Browse narrows them (album pages left out, as there),
  * or one album's pages.
@@ -73,6 +75,8 @@ function useFiltered(block: Block): MediaItem[] {
     if (filter?.artists?.length) void useArtists.getState().load();
   }, [wants, filter?.people?.length, filter?.artists?.length]);
   return useMemo(() => {
+    // What it was narrowed by is gone: nothing until chosen again, not every picture.
+    if (filter?.gone) return [];
     const album = filter?.album;
     const base = album ? pool.filter((i) => i.albumKey === album) : pool.filter((i) => !i.albumKey);
     return filterPictures(base, filter ?? {}, data);
@@ -119,7 +123,7 @@ function Pic({ item, list, label }: { item: MediaItem; list: MediaItem[]; label?
 }
 
 /** The block being drawn, for what its pictures need to know of it (a mosaic, its size). */
-const BlockCtx = createContext<Block | null>(null);
+export const BlockCtx = createContext<Block | null>(null);
 
 /** Pictures' shapes (width over height), learnt from their thumbnails once, for the mosaics. */
 const shapes = new Map<string, number>();
@@ -190,7 +194,6 @@ function Pics({ items, labelOf, side }: { items: MediaItem[]; labelOf?: (i: Medi
     const known = pool.filter((i) => shapeOf(i) !== undefined);
     return justify(known.map((i) => ({ key: i.key, a: shapeOf(i)! })), box.w, box.h, block?.maxRows, GAP, MOSAIC_TRIM);
     // Laid out once it settles (and again if the block's size changes), not as each later shape comes.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [mosaic, settled, pool, box.w, box.h, block?.maxRows]);
   void version;
   if (mosaic && !settled) return <div ref={ref} className="home-pics home-mosaic" aria-busy="true" />;
@@ -220,7 +223,7 @@ function Pics({ items, labelOf, side }: { items: MediaItem[]; labelOf?: (i: Medi
 }
 
 /** A way forward from a block with nothing in it. */
-function Go({ label, to }: { label: string; to: () => void }) {
+export function Go({ label, to }: { label: string; to: () => void }) {
   return (
     <button className="btn sm" onClick={to} title={label}>
       <span className="ellipsis">{label}</span> <ArrowRight />
@@ -231,7 +234,7 @@ function Go({ label, to }: { label: string; to: () => void }) {
 const NoPictures = () => <Quiet action={<Go label="Import" to={() => useStore.getState().set({ importOpen: {} })} />}>No pictures here yet.</Quiet>;
 
 /** Nothing to show, said plainly, with what to do about it. */
-function Quiet({ children, action }: { children: React.ReactNode; action?: React.ReactNode }) {
+export function Quiet({ children, action }: { children: React.ReactNode; action?: React.ReactNode }) {
   return (
     <div className="home-quiet">
       <span className="dim small home-quiet-text">{children}</span>
@@ -377,8 +380,10 @@ function DupesBlock() {
   const root = useStore((s) => s.root);
   const matched = useDupes((d) => d.matched);
   const items = useItemMap();
+  const may = useMayShow();
   useEffect(() => void useDupes.getState().loadCache(), [root]);
-  const groups = matched?.groups ?? [];
+  // Only what the Home may show: a group counts when two of its pictures do.
+  const groups = useMemo(() => (matched?.groups ?? []).map((g) => ({ ...g, members: g.members.filter((m) => may(m.key)) })).filter((g) => g.members.length >= 2), [matched, may]);
   if (!matched)
     return (
       <Quiet
@@ -434,48 +439,6 @@ function SeriesBlock() {
   );
 }
 
-/** A saved search run in Find: its platform chosen, then the search. */
-export const runSaved = (s: { id: string; pluginId: string }) => {
-  useFind.getState().choose(s.pluginId);
-  void useFind.getState().openSaved(s.id);
-  useStore.getState().openFind();
-};
-
-function FindNewBlock() {
-  const root = useStore((s) => s.root);
-  const saved = useFind((f) => f.saved);
-  const finders = useFinders((f) => f.finders);
-  useEffect(() => void useFind.getState().loadBaskets(), [root]);
-  const fresh = saved.filter((s) => (s.fresh ?? 0) > 0).sort((a, b) => (b.fresh ?? 0) - (a.fresh ?? 0));
-  if (!saved.length) return <Quiet action={<Go label="Find" to={() => useStore.getState().openFind()} />}>No saved searches yet: save one in Find to see what it finds here.</Quiet>;
-  if (!fresh.length) return <Quiet action={<Go label="Find" to={() => useStore.getState().openFind()} />}>Nothing new since you last looked.</Quiet>;
-  // Each platform under its logo, its searches with what they found.
-  const platforms = [...new Set(fresh.map((s) => s.pluginId))];
-  return (
-    <div className="home-list">
-      {platforms.map((pid) => (
-        <div key={pid} className="home-list-group">
-          <div className="home-list-head small">
-            <PlatformIcon pluginId={pid} url={finders[pid]?.icon ?? null} />
-            <span className="ellipsis">{finders[pid]?.name ?? pid}</span>
-          </div>
-          {fresh
-            .filter((s) => s.pluginId === pid)
-            .map((s) => (
-              <button key={s.id} className="home-row" onClick={() => runSaved(s)}>
-                <span className="ellipsis grow">{s.name}</span>
-                <span className="mono accent-text">
-                  {s.fresh}
-                  {s.more ? "+" : ""} new
-                </span>
-              </button>
-            ))}
-        </div>
-      ))}
-    </div>
-  );
-}
-
 function ArtistsBlock() {
   const root = useStore((s) => s.root);
   const doc = useArtists((a) => a.doc);
@@ -504,92 +467,10 @@ function ArtistsBlock() {
   );
 }
 
-/** Find on a platform, at its basket. */
-const openBasket = (pluginId: string) => {
-  useFind.getState().choose(pluginId);
-  useFind.getState().open({ section: BASKET });
-  useStore.getState().openFind();
-};
-
-function BasketTile({ pluginId, item }: { pluginId: string; item: BasketItem }) {
-  const img = useFindImage(pluginId, item.thumb);
-  return (
-    <button className="home-pic" onClick={() => openBasket(pluginId)} title={item.title}>
-      {img.src && <img src={img.src} alt="" loading="lazy" decoding="async" draggable={false} />}
-    </button>
-  );
-}
-
-function BasketBlock() {
-  const maxRows = useContext(BlockCtx)?.maxRows;
-  const root = useStore((s) => s.root);
-  const baskets = useFind((f) => f.baskets);
-  const finders = useFinders((f) => f.finders);
-  const online = useOnline();
-  useEffect(() => void useFind.getState().loadBaskets(), [root]);
-  const groups: RowGroup[] = Object.entries(baskets)
-    .filter(([, items]) => items.length)
-    .map(([pid, items]) => ({
-      id: pid,
-      name: finders[pid]?.name ?? pid,
-      icon: <PlatformIcon pluginId={pid} url={finders[pid]?.icon ?? null} />,
-      count: items.length,
-      open: () => openBasket(pid),
-      tiles: items.slice(0, 40).map((item) => ({ key: item.id, node: <BasketTile pluginId={pid} item={item} /> })),
-      connect: mayGoOnline(pid, online) ? undefined : () => useOnline.getState().connect(pid),
-    }));
-  if (!groups.length) return <Quiet action={<Go label="Find" to={() => useStore.getState().openFind()} />}>The basket is empty: put works in it in Find to look at them later.</Quiet>;
-  return <PlatformRows groups={groups} maxRows={maxRows} />;
-}
-
-/** One thing an extension shares: its picture, by address (fetched as the plugin's) or its own. */
-function SharedTile({ pluginId, panel, item }: { pluginId: string; panel: string; item: SharedItem }) {
-  const img = useFindImage(item.image ? null : pluginId, item.thumb ?? null);
-  const src = item.image ?? img.src;
-  const open = () => {
-    const f = useFinders.getState().finders[pluginId];
-    if (item.work && f) void showWork(f.platform, item.work, null);
-    else sendEvent(pluginId, "home", { panel, id: item.id });
-  };
-  return (
-    <button className="home-pic" onClick={open} title={item.title}>
-      {src && <img src={src} alt="" loading="lazy" decoding="async" draggable={false} />}
-    </button>
-  );
-}
-
 /** The shared panels extensions fill, by name, with the title the first gives it. */
 export function useSharedPanels(): { id: string; title: string }[] {
   const shared = usePlugins((p) => p.shared);
   return Object.entries(shared).map(([id, parts]) => ({ id, title: Object.values(parts)[0]?.title ?? id }));
-}
-
-function SharedBlock({ block }: { block: Block }) {
-  const panels = useSharedPanels();
-  const panel = block.panel ?? panels[0]?.id;
-  const parts = usePlugins((p) => (panel ? p.shared[panel] : undefined));
-  const plugins = usePlugins((p) => p.list);
-  const finders = useFinders((f) => f.finders);
-  const online = useOnline();
-  if (!panels.length) return <Quiet>No extension shares anything on the Home yet.</Quiet>;
-  if (!parts) return <Quiet>The extensions sharing this panel aren't running.</Quiet>;
-  const groups: RowGroup[] = Object.entries(parts)
-    .filter(([, part]) => part.items.length)
-    .map(([pid, part]) => {
-      const info = plugins.find((x) => x.id === pid);
-      return {
-        id: pid,
-        name: info?.manifest?.name ?? pid,
-        // A Find platform's logo where the extension is one; else the plugins' own mark.
-        icon: finders[pid] ? <PlatformIcon pluginId={pid} url={finders[pid].icon} /> : <PluginIcon />,
-        count: part.items.length,
-        open: () => sendEvent(pid, "home", { panel, id: null }),
-        tiles: part.items.map((item) => ({ key: item.id, node: <SharedTile pluginId={pid} panel={panel!} item={item} /> })),
-        // Pictures by address wait for Connect; pictures of its own are here already.
-        connect: part.items.some((i) => i.thumb && !i.image) && !mayGoOnline(pid, online) ? () => useOnline.getState().connect(pid) : undefined,
-      };
-    });
-  return groups.length ? <PlatformRows groups={groups} maxRows={block.maxRows} /> : <Quiet>Nothing in it right now.</Quiet>;
 }
 
 /* ---------- pick up ---------- */
@@ -599,18 +480,19 @@ function useReading(): { album: Album; at: string; when: number }[] {
   const albums = useStore((s) => s.albums);
   const loaded = useStore((s) => s.albumsLoaded);
   const viewed = useStore((s) => s.viewed);
+  const may = useMayShow();
   useEffect(() => {
     if (!loaded) void useStore.getState().loadAlbums();
   }, [loaded]);
   return useMemo(() => {
-    const byKey = new Map(albums.map((a) => [a.key, a]));
+    const byKey = new Map(albums.filter((a) => may(a.key)).map((a) => [a.key, a]));
     const best = new Map<string, { at: string; when: number }>();
     for (const [k, when] of Object.entries(viewed)) {
       const a = byKey.get(k.includes("#") ? k.slice(0, k.indexOf("#")) : k.slice(0, k.lastIndexOf("/")));
       if (a && (best.get(a.key)?.when ?? 0) < when) best.set(a.key, { at: k, when });
     }
     return [...best.entries()].sort((x, y) => y[1].when - x[1].when).map(([k, v]) => ({ album: byKey.get(k)!, ...v }));
-  }, [albums, viewed]);
+  }, [albums, viewed, may]);
 }
 
 /** An album's pages in order, read once per album and day of change. */
@@ -675,15 +557,15 @@ function ReadingBlock() {
 function ViewedBlock() {
   const viewed = useStore((s) => s.viewed);
   const items = useItemMap();
-  const folders = useHome((h) => h.doc?.folders);
+  const may = useMayShow();
   const list = useMemo(
     () =>
       Object.entries(viewed)
         .sort((a, b) => b[1] - a[1])
         .map(([k]) => items.get(k))
-        .filter((i): i is MediaItem => !!i && i.kind !== "video" && (!folders || shownOnHome(i.key, folders)))
+        .filter((i): i is MediaItem => !!i && i.kind !== "video" && may(i.key))
         .slice(0, 200),
-    [viewed, items, folders],
+    [viewed, items, may],
   );
   return list.length ? <Pics items={list} /> : <Quiet action={<Go label="Browse" to={() => useStore.getState().openBrowse()} />}>Nothing looked at yet.</Quiet>;
 }
@@ -796,7 +678,9 @@ function PictureBlock({ block, salt }: { block: Block; salt: number }) {
   const base = useFiltered(block);
   const items = useItemMap();
   const root = useStore((s) => s.root);
-  const pinned = block.pinned ? items.get(block.pinned) : undefined;
+  const may = useMayShow();
+  // A pinned picture in a folder the Home keeps off it (or in the trash) is not shown.
+  const pinned = block.pinned && may(block.pinned) ? items.get(block.pinned) : undefined;
   const item = pinned ?? pickStable(base, 1, today() + salt)[0];
   if (!item) return <NoPictures />;
   const src = root && canThumb(item) ? thumbUrl(root, item, 1024) : mediaUrl(item);
@@ -828,10 +712,11 @@ function ScrapbookBlock() {
   const albums = useStore((s) => s.albums);
   const loaded = useStore((s) => s.albumsLoaded);
   const covers = useStore((s) => s.library?.albumCovers);
+  const may = useMayShow();
   useEffect(() => {
     if (!loaded) void useStore.getState().loadAlbums();
   }, [loaded]);
-  const made = albums.filter((a) => covers?.[a.key]);
+  const made = albums.filter((a) => covers?.[a.key] && may(a.key));
   const [ref, box] = useBox<HTMLDivElement>();
   if (!made.length)
     return (
@@ -970,19 +855,14 @@ function ActivityBlock() {
   );
 }
 
-/** The drive, asked once a minute at most. */
-const driveAsked = new Map<string, { at: number; info: Promise<DriveInfo> }>();
 function DriveBlock() {
   const root = useStore((s) => s.root);
   const [info, setInfo] = useState<DriveInfo | null>(null);
   useEffect(() => {
     if (!root) return;
-    const was = driveAsked.get(root);
-    if (!was || Date.now() - was.at > 60_000) driveAsked.set(root, { at: Date.now(), info: api.driveInfo(root) });
     let live = true;
-    void driveAsked
-      .get(root)!
-      .info.then((d) => live && setInfo(d))
+    void driveNow(root)
+      .then((d) => live && setInfo(d))
       .catch(() => {});
     return () => {
       live = false;
@@ -1042,8 +922,7 @@ export function useShortcutOptions(): { id: string; label: string; icon: React.R
       label: f.name,
       icon: <PlatformIcon pluginId={f.pluginId} url={f.icon} />,
       go: () => {
-        useFind.getState().choose(f.pluginId);
-        useStore.getState().openFind();
+        void import("./findBlocks").then((m) => m.openPlatform(f.pluginId));
       },
     })),
     { id: "plugins", label: "Plugins", icon: <PuzzlePiece />, go: () => useStore.getState().set({ pluginsOpen: true }) },
@@ -1070,22 +949,14 @@ export function defaultSearches(saved: { id: string; pluginId: string; openedAt:
   return [...by.values()].flatMap((list) => list.sort((a, b) => b.openedAt - a.openedAt).slice(0, 2).map((s) => s.id));
 }
 
-function JumpInBlock({ block }: { block: Block }) {
-  const root = useStore((s) => s.root);
-  const saved = useFind((f) => f.saved);
-  const finders = useFinders((f) => f.finders);
-  useEffect(() => void useFind.getState().loadBaskets(), [root]);
-  const ids = block.searches ?? defaultSearches(saved);
-  const items: FitItem[] = ids.flatMap((id) => {
-    const s = saved.find((x) => x.id === id);
-    return s ? [{ id: s.id, label: s.name, icon: <PlatformIcon pluginId={s.pluginId} url={finders[s.pluginId]?.icon ?? null} />, badge: s.fresh ? `${s.fresh}${s.more ? "+" : ""}` : undefined, go: () => runSaved(s) }] : [];
-  });
-  if (!saved.length) return <Quiet action={<Go label="Find" to={() => useStore.getState().openFind()} />}>No saved searches yet: save one in Find.</Quiet>;
-  // Several searches share a platform's logo: names, shortened if need be, never logos alone.
-  return items.length ? <FitButtons items={items} icons={false} /> : <Quiet>Pick its saved searches in Arrange.</Quiet>;
-}
-
 /* ---------- the registry ---------- */
+
+// The blocks that read Find's store load it (findBlocks.tsx) when one is shown: the phone's first load goes without.
+const FindNewBlock = lazy(() => import("./findBlocks").then((m) => ({ default: m.FindNewBlock })));
+const BasketBlock = lazy(() => import("./findBlocks").then((m) => ({ default: m.BasketBlock })));
+const SharedBlock = lazy(() => import("./findBlocks").then((m) => ({ default: m.SharedBlock })));
+const JumpInBlock = lazy(() => import("./findBlocks").then((m) => ({ default: m.JumpInBlock })));
+const Later = ({ children }: { children: React.ReactNode }) => <Suspense fallback={null}>{children}</Suspense>;
 
 /** Each kind's body. */
 export function BlockBody({ block, salt }: { block: Block; salt: number }) {
@@ -1111,15 +982,15 @@ function Body({ block, salt }: { block: Block; salt: number }) {
     case "series":
       return <SeriesBlock />;
     case "findnew":
-      return <FindNewBlock />;
+      return <Later><FindNewBlock /></Later>;
     case "artists":
       return <ArtistsBlock />;
     case "basket":
-      return <BasketBlock />;
+      return <Later><BasketBlock /></Later>;
     case "shared":
-      return <SharedBlock block={block} />;
+      return <Later><SharedBlock block={block} /></Later>;
     case "jumpin":
-      return <JumpInBlock block={block} />;
+      return <Later><JumpInBlock block={block} /></Later>;
     case "reading":
       return <ReadingBlock />;
     case "viewed":
@@ -1191,11 +1062,9 @@ export function actionOf(block: Block): (() => void) | null {
       return s.openFind;
     case "artists":
       return () => s.openArtists();
-    case "basket": {
+    case "basket":
       // The platform with the most in its basket.
-      const most = Object.entries(useFind.getState().baskets).sort((a, b) => b[1].length - a[1].length)[0];
-      return most?.[1].length ? () => openBasket(most[0]) : s.openFind;
-    }
+      return () => void import("./findBlocks").then((m) => m.openMostBasket());
     case "scrapbook":
       return s.openAlbums;
     case "board": {

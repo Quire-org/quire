@@ -1,6 +1,6 @@
 # Developing Quire
 
-Requirements: Node 20+, Rust stable, and the
+Requirements: Node 24 (the version the workflows use), Rust stable, and the
 [Tauri prerequisites](https://tauri.app/start/prerequisites/) for your platform.
 
 ```sh
@@ -14,6 +14,7 @@ npm run tauri build                     # bundle (.app on macOS, deb/AppImage, N
 npm run tauri build -- --bundles dmg    # also produce a .dmg (needs Finder automation permission)
 cd src-tauri && cargo test              # backend unit tests
 npm test                                # frontend unit tests (vitest)
+npm run lint                            # the React hooks rules (ESLint)
 npm run e2e                             # end-to-end: every screen in Chrome against the mock
 npm run icon                            # regenerate src-tauri/icons from src/assets/app-icon.svg
 ```
@@ -137,34 +138,84 @@ Remotion is free for individuals and small teams; a larger company needs its com
 ## Project layout
 
 ```
-src-tauri/src/
-  lib.rs       Tauri commands (scan, move, trash, library, preview, hashes, cache)
-  dupes.rs     Content fingerprints and perceptual image hashes (pHash, dHash)
-  albums.rs    Album folders: scan subfolders, decode escaped names, move a folder as a whole
-  drive.rs     Drive info (sysinfo + diskutil + ioreg + smartctl), maker apps, read benchmark, readability check
-  backup.rs    Incremental backup: plan (new/changed/moved/extra), run with progress, mirror
-  vault.rs     Encrypted vault: key slots (passphrase, recovery code), chunked objects, index, meta
-  update.rs    The app updating itself from its GitHub releases
-  fsx.rs       Storage layer treating plain files and vault entries alike (scan, move, read)
-  media.rs     Recursive scan + grouping of RAW/JPEG/sidecar/live-photo pairs
-  library.rs   .quire.json on the volume (targets, ratings, trash dir)
-  ops.rs       Collision-safe names, moves across drives, trash purge
-  preview.rs   Embedded JPEG extraction from RAW files
-  plugins.rs   Plugin registry: GitHub/folder install, updates, storage, network proxy
-src-tauri/crypto/  The vault's cipher and passphrase hashing (optimised in dev builds too)
+src-tauri/src/                The backend: Tauri commands and what they work on
+  lib.rs         The app's setup: the list of commands, the protocols, what every command shares
+  main.rs        Starts the app
+  claim.rs       One copy of the app per library; opening and closing a library
+  documents.rs   Commands for the library file and its documents (history, views, Home, People, …)
+  scan.rs        Commands that scan: Sort's queue, everything for Browse, a folder, the trash, PDFs
+  files.rs       Commands that move files: Sort's moves, trash and undo, the Files tab
+  importing.rs   Commands for Import: what the sources hold, copying them in
+  albumcmds.rs   Commands for albums and PDFs as albums
+  editing.rs     Commands for edits, pictures a plugin writes, saved versions and Revert
+  mediainfo.rs   Commands that say what a file is: hashes, fingerprints, RAW previews, EXIF
+  video.rs       Videos through ffmpeg: length, frames, strips, combining two
+  tagging.rs     Commands for tags and the tag index: views, similarity, learning, the indexing run
+  faces.rs       Commands for People: the face index, scanning, marking, matching
+  vaultcmds.rs   Commands for the vault: status, unlock, keys, and its long jobs (encrypt, remove, mark)
+  disk.rs        Commands for the drive: health, speed, wipe, backup
+  plugincmds.rs  Commands for plugins: list, install, update, settings, storage, GitHub sign-in
+  pluginweb.rs   A plugin's windows onto a site: sign-in, browser check, reading pages
+  downloads.rs   Find's downloads and the pictures fetched for a plugin
+  enginecmds.rs  Commands for the local engine: a plugin's run, hardware, the models
+  protocols.rs   What thumb:// and vault:// answer, and that only the app's own window may ask
+  assets.rs      Which folders the window may load pictures from directly
+  jobs.rs        Backend jobs as Activity sees them: the control a command runs under, batches
+  dpapi.rs       Windows only: sealing a secret to the user's account
+  tests.rs       Tests that cross areas
+  library.rs     .quire.json on the volume (targets, ratings, trash dir)
+  libdocs.rs     The library's own documents, moved into a vault and out of it by name
+  fsx.rs         Storage layer treating plain files and vault entries alike (scan, move, read)
+  listing.rs     The folder tree, remembered between scans
+  media.rs       Recursive scan and grouping of RAW/JPEG/sidecar/live-photo pairs
+  albums.rs      Album folders: scan subfolders, decode escaped names, move a folder as a whole
+  pdf.rs         PDFs as albums, each page a picture
+  ops.rs         Collision-safe names, moves across drives, trash purge
+  dupes.rs       Content fingerprints and perceptual image hashes (pHash, dHash)
+  versions.rs    Versions: a picture made from another keeps a link to it, and replaced originals are kept
+  edit.rs        Edits (rotate, upscale, convert), never in place
+  thumbs.rs      Small copies of pictures for the grids
+  preview.rs     Embedded JPEG extraction from RAW files
+  vault.rs       Encrypted vault: key slots (passphrase, recovery code), chunked objects, index, meta
+  quick.rs       Quick unlock: the vault's key behind the system's own authentication
+  serve.rs       One vault object served to ffmpeg over a private local address
+  staged.rs      Find's downloads, held encrypted until Import has them
+  backup.rs      Incremental backup: plan (new/changed/moved/extra), run with progress, mirror
+  drive.rs       Drive info, maker apps, read benchmark, readability check
+  wipe.rs        Wiping a whole drive, or all of it but the vault and the library's own files
+  jobctl.rs      Pause and stop for long backend jobs (Activity's buttons)
+  engine.rs      Runs the local engine as its own process
+  plugins.rs     Plugin registry: GitHub/folder install, updates, storage, network proxy
+  github.rs      Signing in to GitHub, for plugins in private repositories
+  update.rs      The app updating itself from its GitHub releases
+  ios.rs         The iPhone and iPad app: the library's folder and leaving the screen
+  formerly.rs    What was kept under the app's earlier name, taken over under the current one
+  plugin_frame.html  The page a plugin runs in
+src-tauri/crypto/             The vault's cipher and passphrase hashing (optimised in dev builds too)
+src-tauri/tags/               The tag index, the face index and per-tag learning
+src-tauri/ios-bridge/         The Swift plugin for what only iOS can do
+engine/                       The local engine: models for tags, faces, stickers, text and cut-outs, and plugins' WebAssembly modules (engine/sdk is what those modules build on)
 src/
-  store.ts     App state (zustand): queue, ratings, moves, undo, full item list
-  dupesStore.ts Duplicate scan: fingerprint/hash passes, cache, grouping
-  lib/dupes.ts Hash helpers, canvas/video hashing, group and subset matching
-  screens/     Welcome, Viewer, Browse, Dupes, Albums, Drive, Settings, Trash, Help
-  components/  FolderPicker (include/exclude tree), Activity (long jobs), Thumb, …
-  lib/poster.ts Video poster frames for tiles (WebKit paints nothing until play)
-  components/  MediaStage (image/raw/video), RatingBar, TargetBar, Thumb, Modal, Toasts
-  themes/      base.css (tokens + components), cp2077.css, ghost.css, index.ts (registry)
-  plugins/     Plugin bridge: sdk.js (runs in the plugin frame), host.ts (permission checks)
-  dev/mock.ts  Browser-only Tauri bridge mock
-docs/plugins.md    Plugin API reference
-demo/              Screenshots, the demo video and the web demo (above)
+  main.tsx, App.tsx, app.css  The computer's page: start-up, the frame around the screens, the shared styles
+  look.ts        The fonts, the themes and the stylesheet, shared with the phone's page
+  store.ts       App state (zustand): the open library, queue, ratings, moves, undo, full item list
+  *Store.ts      One store for each feature: artists, duplicates, edit, find (and its source), people, series, similar, tags, versions
+  screens/       One file per screen: Home, Browse, Viewer, Files, Albums, Dupes, Find, People, Tags, Artists, Scrapbook, Drive, Backup, Settings, Trash and the dialogs
+  components/    What screens share: media stage, thumbnails, pickers, popovers, Activity, the plugin host, the sticker book
+  home/          Home's free board of blocks: the blocks, the board, stickers, statistics
+  scrapbook/     Album covers, tag banners, stickers and boards: their model, looks, cut-outs and drawing
+  plugins/       Plugin bridge: sdk.js (runs in the plugin frame), host.ts (permission checks), permissions
+  lib/           Helpers with no screen of their own: api.ts (calls to the backend), jobs.ts (Activity's job types), moves.ts and reconcile.ts (keys follow files), settingsHome.ts (where a setting is kept), hotkeys, dupes, similar and more
+  mobile/        The iPhone and iPad screens, on their own page (mobile.html)
+  themes/        base.css (tokens + components), one CSS file for each theme, index.ts (registry)
+  dev/mock.ts    Browser-only Tauri bridge mock
+  assets/        The app icon, stickers and the themes' sounds
+  test/          Unit tests (vitest)
+e2e/             End-to-end run against the mock, with its file server
+demo/            Screenshots, the demo video and the web demo (above)
+scripts/         Fetching pdfium, building the engine, the example library, the icon
+examples/        The example library
+docs/            The guide, the plugin API reference, the engine, activity, releases, brand
 ```
 
 ## Themes

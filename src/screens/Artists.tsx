@@ -20,7 +20,7 @@ import { albumArtistKey, countsOf, worksOf, foundOnce, linkedArtist, sameArtists
 import { SURE_MATCH } from "../lib/findCheck";
 import { useFind, useFindImage, useHave } from "../findStore";
 import { finder as finders_, useFinders, type Finder, type FindArtist, type FindItem } from "../plugins/find";
-import { dialogOpen, isTypingTarget } from "../lib/hotkeys";
+import { dialogOpen, isEnter, isTypingTarget } from "../lib/hotkeys";
 import type { MediaItem } from "../lib/types";
 import { pageGroups, sameSite, shortUrl } from "../lib/artistPages";
 import { useRunPick } from "../lib/useRunPick";
@@ -112,7 +112,7 @@ function ArtistsSide({ q, setQ, order, setOrder, findRef }: { q: string; setQ: (
       </div>
       <div className="label">New artist</div>
       <div className="side-row">
-        <input className="input" placeholder="Their name" value={name} onChange={(e) => setName(e.target.value)} onKeyDown={(e) => (e.stopPropagation(), e.key === "Enter" && add())} />
+        <input className="input" placeholder="Their name" value={name} onChange={(e) => setName(e.target.value)} onKeyDown={(e) => (e.stopPropagation(), isEnter(e) && add())} />
         <button className="btn sm" disabled={!name.trim()} onClick={add}>
           <Plus /> Add
         </button>
@@ -313,6 +313,7 @@ function ArtistPage({ artist }: { artist: LocalArtist }) {
   const allAlbums = useStore((s) => s.albums);
   const links = useStore((s) => s.library?.albumTranslations);
   useEffect(() => void useStore.getState().loadAlbums(), []);
+  // eachOnce reads the library's albumTranslations (links).
   const albums = useMemo(() => eachOnce(allAlbums).filter((al) => a.doc?.items[albumArtistKey(al.key)]?.includes(artist.id)), [allAlbums, links, a.doc, artist.id]); // eslint-disable-line react-hooks/exhaustive-deps
   const others = Object.values(a.doc?.artists ?? {}).filter((x) => x.id !== artist.id).sort((x, y) => x.name.localeCompare(y.name));
   const say = (e: unknown) => useStore.getState().toast(String(e).replace(/^Error: /, ""), "error");
@@ -401,7 +402,7 @@ function ArtistPage({ artist }: { artist: LocalArtist }) {
             onBlur={() => setRenaming(false)}
             onKeyDown={(e) => {
               e.stopPropagation();
-              if (e.key === "Enter") (a.rename(artist.id, e.currentTarget.value), setRenaming(false));
+              if (isEnter(e)) (a.rename(artist.id, e.currentTarget.value), setRenaming(false));
               if (e.key === "Escape") setRenaming(false);
             }}
           />
@@ -581,7 +582,7 @@ function ArtistPage({ artist }: { artist: LocalArtist }) {
                 onChange={(e) => setAddress(e.target.value)}
                 onKeyDown={(e) => {
                   e.stopPropagation();
-                  if (e.key === "Enter" && address.trim()) void a.linkByAddress(artist.id, address).then(() => (setLinking(false), setAddress("")), say);
+                  if (isEnter(e) && address.trim()) void a.linkByAddress(artist.id, address).then(() => (setLinking(false), setAddress("")), say);
                   if (e.key === "Escape") setLinking(false);
                 }}
               />
@@ -924,7 +925,7 @@ function MoreWork({ artist, link, finder }: { artist: LocalArtist; link: ArtistL
         (e) => asking.current === whose && setGot({ items: had, next: null, total: null, error: String(e).replace(/^Error: /, "") }),
       )
       .finally(() => asking.current === whose && setLoading(false));
-  }, [got, want, pagesLeft, loading, fresh.length, finder.pluginId, link.id]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [got, want, pagesLeft, loading, fresh.length, finder.pluginId, link.id]);
   const more = () => {
     setWant(Math.max(want, fresh.length) + MORE_SCREEN);
     setPagesLeft(MORE_PAGES);

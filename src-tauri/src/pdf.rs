@@ -25,11 +25,15 @@ pub fn bundled_in(dir: PathBuf) {
 }
 
 /// An empty file is no pdfium: the bundler wants the resource to exist, so a checkout without it
-/// stands an empty one in (scripts/sidecar.mjs) until `npm run pdfium`.
+/// stands an empty one in (scripts/sidecar.mjs) until `npm run pdfium`. Only development builds look
+/// outside the app (`QUIRE_PDFIUM` first, `src-tauri/binaries` last): the app people use loads the
+/// pdfium it came with, never one a variable names.
 #[cfg(not(target_os = "ios"))]
 fn library_path() -> Option<PathBuf> {
     let real = |p: PathBuf| std::fs::metadata(&p).map(|m| m.is_file() && m.len() > 0).unwrap_or(false).then_some(p);
-    if let Some(p) = std::env::var_os("QUIRE_PDFIUM") {
+    if cfg!(debug_assertions)
+        && let Some(p) = std::env::var_os("QUIRE_PDFIUM")
+    {
         return real(PathBuf::from(p));
     }
     let name = Pdfium::pdfium_platform_library_name();
@@ -42,6 +46,9 @@ fn library_path() -> Option<PathBuf> {
                 return Some(p);
             }
         }
+    }
+    if !cfg!(debug_assertions) {
+        return None;
     }
     real(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("binaries").join(&name))
 }

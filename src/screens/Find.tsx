@@ -20,7 +20,8 @@ import { finder as askFinder, useFinders, type FindArtist, type FindItem, type F
 import { justify, ratioOf, type JustifiedRow } from "../lib/justify";
 import { newer, sameView, saveable } from "../lib/savedSearches";
 import { SavedSearches } from "../components/SavedSearches";
-import { dialogOpen, isTypingTarget } from "../lib/hotkeys";
+import { useLayer } from "../components/layers";
+import { dialogOpen, isEnter, isTypingTarget } from "../lib/hotkeys";
 import { FollowButton } from "../components/FollowButton";
 import { FitImage } from "../components/FitImage";
 import { Flag } from "../components/Flag";
@@ -31,7 +32,7 @@ import { bare, flipped, isLeftOut, queryOf, termsOf, withTerms } from "../lib/qu
 import { countsOf, linkedArtist, useArtists, type LocalArtist } from "../artistsStore";
 import { ArtistLinkPicker } from "../components/ArtistLinkPicker";
 import { ArtistIcon } from "../components/ArtistIcon";
-import { HOME_DEVICE, IS_MOBILE } from "../lib/platform";
+import { IS_MOBILE, useShell } from "../lib/platform";
 import { haptic } from "../lib/haptics";
 import { swipeOf, TURN_ZONE } from "../mobile/gestures";
 
@@ -284,10 +285,11 @@ function FindBody() {
   }, [looking]);
 
   const sideHidden = useStore((s) => s.sideCollapsed);
+  const phone = useShell() === "phone";
   return (
     <div className={`find-layout ${sideHidden ? "side-hidden" : ""}`}>
       <FindSide />
-      {HOME_DEVICE === "phone" && !sideHidden && <div className="m-scrim" onClick={() => useStore.setState({ sideCollapsed: true })} />}
+      {phone && !sideHidden && <div className="m-scrim" onClick={() => useStore.setState({ sideCollapsed: true })} />}
       <main className={`find-main ${look ? "previewing" : ""}`}>
         {f.account === null ? (
           <div className="find-note dim">Asking {finder.name}…</div>
@@ -339,6 +341,7 @@ function FindSide() {
   const signedIn = canBrowse(f.account, f.pluginId);
   const basket = f.baskets[f.pluginId!] ?? [];
   const tile = useFind((s) => s.tile);
+  const phone = useShell() === "phone";
 
   const view = f.view;
   const current = view.section === "artist" ? null : finder.sections.find((s) => s.id === view.section);
@@ -346,7 +349,7 @@ function FindSide() {
 
   return (
     <aside className="browse-side panel find-side">
-      {HOME_DEVICE === "phone" && (
+      {phone && (
         <div className="m-sheet-head">
           <button className="m-icon" aria-label="Close" onClick={() => useStore.setState({ sideCollapsed: true })}>
             <X />
@@ -638,7 +641,7 @@ function useMarks(): Marks {
     const basket = (f.baskets[f.pluginId!] ?? []) as BasketItem[];
     const asOf = (b: BasketItem) => importAsOf(b, finder.albums);
     return { picked: new Set(f.picks.map((p) => p.id)), kept: new Set(basket.map((b) => b.id)), album: new Set(basket.filter((b) => asOf(b) === "album").map((b) => b.id)), series: new Set(basket.filter((b) => asOf(b) === "series").map((b) => b.id)), have, fresh, since };
-  }, [f.picks, f.baskets, f.pluginId, f.checks, imported, f.visit, f.items, f.seenBefore]);
+  }, [f.picks, f.baskets, f.pluginId, f.checks, imported, f.visit, f.items, f.seenBefore, finder.albums]);
 }
 
 /** The width of an element, as it changes. */
@@ -665,13 +668,14 @@ function Results({ shown, focus, setFocus, keyed, setKeyed, onOpen, onContext, s
   const kind = basket ? "works" : (finder.sections.find((s) => s.id === f.view.section)?.kind ?? "works");
 
   // The next page as the end comes near.
+  const more = f.more;
   useEffect(() => {
     const el = end.current;
     if (!el || !f.next || basket) return;
-    const io = new IntersectionObserver((es) => es.some((e) => e.isIntersecting) && void f.more(), { root: scroller.current, rootMargin: "800px" });
+    const io = new IntersectionObserver((es) => es.some((e) => e.isIntersecting) && void more(), { root: scroller.current, rootMargin: "800px" });
     io.observe(el);
     return () => io.disconnect();
-  }, [f.next, f.more, shown.length, f.items.length, f.artists.length, basket, scroller]);
+  }, [f.next, more, shown.length, f.items.length, f.artists.length, basket, scroller]);
 
   const tile = useFind((s) => s.tile);
   const rows = useMemo(() => justify(shown.map((i) => ratioOf(i.width, i.height)), width - 32, tile, GAP), [shown, width, tile]);
@@ -836,7 +840,7 @@ function SearchBar({ searchRef }: { searchRef: React.RefObject<HTMLInputElement 
             e.stopPropagation();
             if (e.key === "ArrowDown" && hints.length) (e.preventDefault(), setHint((hint + 1) % hints.length));
             else if (e.key === "ArrowUp" && hints.length) (e.preventDefault(), setHint(hint <= 0 ? hints.length - 1 : hint - 1));
-            else if (e.key === "Enter") {
+            else if (isEnter(e)) {
               const typed = hint >= 0 && hints[hint] ? hints[hint].value : text;
               if (typed.trim() || terms.length) runSearch(withTerms(terms, typed));
             } else if (e.key === "Backspace" && !text && terms.length) runSearch(terms.slice(0, -1));
@@ -1056,6 +1060,7 @@ function ArtistTags({ authorId }: { authorId: string }) {
     return () => {
       live = false;
     };
+    // key is the plugin and the artist.
   }, [key]); // eslint-disable-line react-hooks/exhaustive-deps
   if (!tags?.length) return null;
   // The tag picked stays in view when the list is folded.
@@ -1495,6 +1500,8 @@ function AlbumPages({ pages, marks, picking, error, children }: { pages: FindWor
   // All its pages: opened where the reading was.
   useEffect(() => {
     if (grid) gridRef.current?.querySelector(`[data-page="${at}"]`)?.scrollIntoView({ block: "center" });
+    // As the grid opens only: scrolled there once, it is then the reader's to scroll.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [grid]);
   const keptCount = pages.reduce((n, _, i) => n + (marks(i).keep ? 1 : 0), 0);
   const [turn, setTurn] = useState<{ id: number; src: string; forward: boolean; ms: number } | null>(null);
@@ -1752,6 +1759,7 @@ function Related({ item, root, marks, onOpen, onContext }: { item: FindItem; roo
   };
   useEffect(() => {
     void load();
+    // For each work (a preview is made anew for each, see its key).
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [item.id]);
   useEffect(() => {
@@ -1760,6 +1768,7 @@ function Related({ item, root, marks, onOpen, onContext }: { item: FindItem; roo
     const io = new IntersectionObserver((es) => es.some((e) => e.isIntersecting) && void load(state.next!), { root: root.current, rootMargin: "600px" });
     io.observe(el);
     return () => io.disconnect();
+    // Watched again as each page comes: load reads the work, which a preview keeps (see its key).
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [state.next, state.items.length]);
 
@@ -1904,16 +1913,27 @@ function CheckArtist({ id, artist }: { id: string; artist: HaveArtist }) {
 
 function CheckPopover({ at, onClose }: { at: CheckAt; onClose: () => void }) {
   const ref = useRef<HTMLDivElement>(null);
+  const isTop = useLayer(true);
   useEffect(() => {
     const onDown = (e: Event) => ref.current && !ref.current.contains(e.target as Node) && onClose();
+    // Esc closes it and goes no further, so the screen behind it keeps what it had.
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== "Escape" || !isTop()) return;
+      e.stopImmediatePropagation();
+      onClose();
+    };
     window.addEventListener("pointerdown", onDown, true);
-    return () => window.removeEventListener("pointerdown", onDown, true);
-  }, [onClose]);
+    window.addEventListener("keydown", onKey, true);
+    return () => {
+      window.removeEventListener("pointerdown", onDown, true);
+      window.removeEventListener("keydown", onKey, true);
+    };
+  }, [onClose, isTop]);
   // At the pointer, moved in from the window's edges by its own size, however much it has found.
   const where = useMemo(() => ({ x: at.x - 170, y: at.y + 8 }), [at.x, at.y]);
   const place = usePlaceAt(ref, where);
   return (
-    <div className="find-check-pop panel" ref={ref} style={{ left: Math.max(FLOAT_EDGE, place?.left ?? where.x), top: place?.top ?? where.y, maxHeight: `calc(100vh - ${FLOAT_EDGE * 2}px)` }} role="dialog" aria-label="Do I have this?">
+    <div className="find-check-pop panel" data-layer ref={ref} style={{ left: Math.max(FLOAT_EDGE, place?.left ?? where.x), top: place?.top ?? where.y, maxHeight: `calc(100vh - ${FLOAT_EDGE * 2}px)` }} role="dialog" aria-label="Do I have this?">
       <div className="row">
         <span className="label grow ellipsis">{at.item.title || "This work"}</span>
         <button className="btn sm ghost" onClick={onClose} title="Close (Esc)">

@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type PointerEvent, type ReactNode } from "react";
+import { useEffect, useRef, useState, type PointerEvent, type ReactNode, type Ref } from "react";
 import { createPortal } from "react-dom";
 import { ArrowCounterClockwise, ArrowUp, Check, X } from "@phosphor-icons/react";
 import { canThumb, faceUrl, mediaUrl, thumbUrl } from "../lib/api";
@@ -81,21 +81,44 @@ export function SwipeDeck({
 }) {
   const [deck, setDeck] = useState(cards);
   const [at, setAt] = useState(0);
-  const [dx, setDx] = useState(0);
-  // How far up, when the finger went up rather than across: a skip.
-  const [dy, setDy] = useState(0);
   /** The last answer, to take back. */
   const [last, setLast] = useState<Way | null>(null);
   const [bare, setBare] = useState(false);
   // The card just answered, on its way off the screen.
   const [off, setOff] = useState<{ card: SwipeCard; way: Way; from: number } | null>(null);
   const start = useRef<{ x: number; y: number; id: number; up: boolean | null } | null>(null);
-  // As far as the finger has gone, known at once: a quick flick is let go before the card has been drawn there.
+  // As far as the finger has gone (across, or up when it went up rather than across: a skip), known
+  // at once: a quick flick is let go before the card has been drawn there.
   const gone = useRef({ x: 0, y: 0 });
-  const drag = (x: number, y = 0) => ((gone.current = { x, y }), setDx(x), setDy(y));
   const card = deck[at];
+  // The card under the finger is moved by writing to it, once a frame: a render per pointer move would be one per touch sample.
+  const cardEl = useRef<HTMLDivElement>(null);
+  const asks = useRef(false);
+  asks.current = !!card && !card.start;
+  const frame = useRef(0);
+  const paint = () => {
+    frame.current = 0;
+    const el = cardEl.current;
+    if (!el) return;
+    const { x, y } = gone.current;
+    const lean = Math.max(-1, Math.min(1, x / ANSWER));
+    el.style.transform = `translate(${x}px, ${y}px) rotate(${lean * 6}deg)`;
+    // A card that asks nothing has no stamps.
+    el.style.setProperty("--yes", String(asks.current ? Math.max(0, lean) : 0));
+    el.style.setProperty("--no", String(asks.current ? Math.max(0, -lean) : 0));
+    el.style.setProperty("--up", String(asks.current ? Math.min(1, -y / ANSWER) : 0));
+  };
+  const drag = (x: number, y = 0) => {
+    gone.current = { x, y };
+    if (!frame.current) frame.current = requestAnimationFrame(paint);
+  };
+  useEffect(() => () => cancelAnimationFrame(frame.current), []);
+  const held = (on: boolean) => cardEl.current?.classList.toggle("held", on);
+  // The card answered: a second answer (a key, a button, another finger) before it has gone can't go to it again.
+  const answered = useRef<string | null>(null);
   const answer = (said: Way, from = 0) => {
-    if (!card) return;
+    if (!card || answered.current === card.id) return;
+    answered.current = card.id;
     // Of a card that asks nothing, any way is just on to the next.
     const way = card.start ? "on" : said;
     if (way === "yes" || way === "no") onAnswer(card.id, way === "yes");
@@ -115,18 +138,22 @@ export function SwipeDeck({
     if (!last || at === 0) return;
     if (last === "yes" || last === "no") onUndo(deck[at - 1].id, last === "yes");
     else if (last === "up") upSays?.onUndo(deck[at - 1].id);
+    answered.current = null;
     setLast(null);
     setOff(null);
     setAt(at - 1);
   };
   const down = (e: PointerEvent) => {
+    // A second finger is not another card: the first one's drag goes on.
+    if (start.current) return;
     start.current = { x: e.clientX, y: e.clientY, id: e.pointerId, up: null };
+    held(true);
     e.currentTarget.setPointerCapture?.(e.pointerId);
   };
   // Up or across is settled by where the finger first goes, and the card then keeps to it.
   const move = (e: PointerEvent) => {
     const from = start.current;
-    if (!from) return;
+    if (!from || e.pointerId !== from.id) return;
     const x = e.clientX - from.x;
     const y = e.clientY - from.y;
     if (from.up === null && Math.hypot(x, y) >= TAP) from.up = y < 0 && -y > Math.abs(x);
@@ -135,29 +162,32 @@ export function SwipeDeck({
   };
   const up = (e: PointerEvent) => {
     const from = start.current;
-    if (!from) return;
+    if (!from || e.pointerId !== from.id) return;
     start.current = null;
+    held(false);
     const { x, y } = gone.current;
     if (-y >= ANSWER) return answer("up", y);
     if (Math.abs(x) >= ANSWER) return answer(x > 0 ? "yes" : "no", x);
     drag(0);
     if (Math.hypot(e.clientX - from.x, e.clientY - from.y) < TAP) setBare((b) => !b);
   };
+  // Bound once; what the keys do is read from the latest render, so the card they answer is the one on show.
+  const keys = useRef({ answer, onClose });
+  keys.current = { answer, onClose };
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
-      else if (e.key === "ArrowRight") answer("yes");
-      else if (e.key === "ArrowLeft") answer("no");
-      else if (e.key === "ArrowUp") answer("up");
-      else return;
+      if (e.key === "Escape") keys.current.onClose();
+      // A key held down repeats: one press is one answer.
+      else if (e.key === "ArrowRight" && !e.repeat) keys.current.answer("yes");
+      else if (e.key === "ArrowLeft" && !e.repeat) keys.current.answer("no");
+      else if (e.key === "ArrowUp" && !e.repeat) keys.current.answer("up");
+      else if (e.key !== "ArrowRight" && e.key !== "ArrowLeft" && e.key !== "ArrowUp") return;
       e.preventDefault();
       e.stopImmediatePropagation();
     };
     window.addEventListener("keydown", onKey, true);
     return () => window.removeEventListener("keydown", onKey, true);
-  });
-  const lean = Math.max(-1, Math.min(1, dx / ANSWER));
-  const lift = Math.min(1, -dy / ANSWER);
+  }, []);
   const upStamp = upSays?.stamp ?? "Skip";
   const count = total ?? deck.length;
   return createPortal(
@@ -168,17 +198,14 @@ export function SwipeDeck({
           <Card
             key={card.id}
             card={card}
-            className={start.current ? "held" : ""}
-            style={{ transform: `translate(${dx}px, ${dy}px) rotate(${lean * 6}deg)` }}
+            elRef={cardEl}
             live
             words={words}
-            stamp={card.start ? 0 : lean}
-            up={card.start ? 0 : lift}
             upStamp={upStamp}
             onPointerDown={down}
             onPointerMove={move}
             onPointerUp={up}
-            onPointerCancel={() => ((start.current = null), drag(0))}
+            onPointerCancel={(e) => start.current?.id === e.pointerId && ((start.current = null), held(false), drag(0))}
           />
         ) : (
           <div className="swipe-done">
@@ -246,7 +273,7 @@ export function SwipeDeck({
   );
 }
 
-function Card({ card, className = "", live = false, words, stamp = 0, up = 0, upStamp = "Skip", ...rest }: { card: SwipeCard; className?: string; live?: boolean; words?: SwipeWords; stamp?: number; up?: number; upStamp?: string } & React.HTMLAttributes<HTMLDivElement>) {
+function Card({ card, className = "", live = false, elRef, words, stamp = 0, up = 0, upStamp = "Skip", ...rest }: { card: SwipeCard; className?: string; live?: boolean; elRef?: Ref<HTMLDivElement>; words?: SwipeWords; stamp?: number; up?: number; upStamp?: string } & React.HTMLAttributes<HTMLDivElement>) {
   const root = useStore((s) => s.root);
   const [shape, setShape] = useState<number | null>(null);
   if (!root) return null;
@@ -257,7 +284,7 @@ function Card({ card, className = "", live = false, words, stamp = 0, up = 0, up
   // A video that is the thing asked about (not a face from one) plays, without its sound, while it is the one on show.
   const plays = live && card.item.kind === "video" && !card.mark;
   return (
-    <div className={`swipe-card ${className}`} {...rest}>
+    <div ref={elRef} className={`swipe-card ${className}`} {...rest}>
       {/* Sized to the picture once it has come, so the outline sits on the face. */}
       <div className="swipe-pic" style={shape ? { aspectRatio: String(shape), width: `min(100%, calc(var(--swipe-pic) * ${shape}))` } : undefined}>
         {plays ? (
@@ -267,13 +294,19 @@ function Card({ card, className = "", live = false, words, stamp = 0, up = 0, up
         )}
         {m && shape && <span className="compare-one-mark" style={{ left: `${m[0] * 100}%`, top: `${m[1] * 100}%`, width: `${(m[2] - m[0]) * 100}%`, height: `${(m[3] - m[1]) * 100}%` }} />}
       </div>
-      {stamp !== 0 && (
-        <span className={`swipe-stamp ${stamp > 0 ? "yes" : "no"}`} style={{ opacity: Math.min(1, Math.abs(stamp)) }}>
-          {stamp > 0 ? (words?.yes ?? "Yes") : (words?.no ?? "No")}
+      {/* The card on show has all three, as strong as the finger has gone that way (written to its --yes, --no and --up as it moves); the others the one they were answered with. */}
+      {(live || stamp > 0) && (
+        <span className="swipe-stamp yes" style={{ opacity: live ? "var(--yes, 0)" : Math.min(1, stamp) }}>
+          {words?.yes ?? "Yes"}
         </span>
       )}
-      {up > 0 && (
-        <span className="swipe-stamp skip" style={{ opacity: up }}>
+      {(live || stamp < 0) && (
+        <span className="swipe-stamp no" style={{ opacity: live ? "var(--no, 0)" : Math.min(1, -stamp) }}>
+          {words?.no ?? "No"}
+        </span>
+      )}
+      {(live || up > 0) && (
+        <span className="swipe-stamp skip" style={{ opacity: live ? "var(--up, 0)" : up }}>
           {upStamp}
         </span>
       )}

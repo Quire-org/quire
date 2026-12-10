@@ -77,7 +77,6 @@ export function Viewer() {
   const artistOf = artistKey ? artistsDoc?.artists[artistsDoc?.items[artistKey]?.[0] ?? ""] : undefined;
   useEffect(() => {
     void useTags.getState().load();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [s.root]);
   const targets = s.library?.targets ?? [];
   const album = current?.albumKey ? s.albums.find((a) => a.key === current.albumKey) : undefined;
@@ -87,6 +86,7 @@ export function Viewer() {
 
   useEffect(() => {
     if (albumKey && !s.albumsLoaded) void s.loadAlbums();
+    // As another album's page comes: s.loadAlbums is the store's.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [albumKey]);
 
@@ -96,6 +96,8 @@ export function Viewer() {
     if (!current) return;
     const t = setTimeout(() => useStore.getState().recordView(current), 700);
     return () => clearTimeout(t);
+    // Once for each item come to (a view is noted by its key): the same one changing (rated, tagged) isn't looked at again.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [current?.key]);
 
   // Immersive mode hides the cursor after a second of stillness.
@@ -125,6 +127,8 @@ export function Viewer() {
     if (current.kind === "video") return; // handled by onEnded
     const t = setTimeout(() => useStore.getState().next(), show.interval * 1000);
     return () => clearTimeout(t);
+    // Timed from when the item came: the same one changing (rated, tagged) doesn't start its time over.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [show.playing, show.interval, current?.key, modalOpen, s.index]);
 
   const rate = (r: number | null) => {
@@ -136,16 +140,19 @@ export function Viewer() {
   usePlugins((ps) => ps.directions); // re-render when a plugin changes reading direction
   const rtl = directionFor(current?.albumKey) === "rtl";
   const [videoDuration, setVideoDuration] = useState(0);
+  const videoSrc = current?.kind === "video" ? mediaUrl(current) : null;
+  const videoModified = current?.modified;
   useEffect(() => {
-    // Duration for the trim sliders: read it from the media element when a video is current.
+    // Duration for the trim sliders: read it from the media element when a video is current, and
+    // again when the file changes (an edit saved over it: trimmed, it is shorter).
     setVideoDuration(0);
-    if (!current || current.kind !== "video") return;
+    if (!videoSrc) return;
     const v = document.createElement("video");
     v.preload = "metadata";
-    v.src = mediaUrl(current);
+    v.src = videoSrc;
     v.onloadedmetadata = () => setVideoDuration(isFinite(v.duration) ? v.duration : 0);
     return () => releaseVideo(v);
-  }, [current?.key]);
+  }, [videoSrc, videoModified]);
 
   // Keep the stage clear of the HUD bars whatever their height (target buttons may wrap).
   useEffect(() => {
@@ -197,8 +204,8 @@ export function Viewer() {
         return;
       }
       if (anyModal || dialogOpen()) return;
-      // A key held down repeats; filing or trashing must not.
-      if (e.repeat && (key === "backspace" || key === "delete" || st.library?.targets.some((t) => t.hotkey.toLowerCase() === key))) return;
+      // A key held down repeats; filing, trashing, rating and undoing must not (each would take an undo step).
+      if (e.repeat && (key === "backspace" || key === "delete" || key === "u" || /^[0-9]$/.test(key) || ((e.metaKey || e.ctrlKey) && key === "z") || st.library?.targets.some((t) => t.hotkey.toLowerCase() === key))) return;
       if (st.editMode) {
         // In edit mode only a few keys act: T leaves, arrows are ignored (the edit targets this item).
         if (key === "t") st.leaveEdit();

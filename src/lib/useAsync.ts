@@ -15,6 +15,7 @@ export function useAsync<T>(key: string, fn: () => Promise<T> | T, deps: unknown
     return () => {
       live = false;
     };
+    // Run again for the key and what the caller says fn reads (fn itself is made anew each render).
   }, [key, ...deps]); // eslint-disable-line react-hooks/exhaustive-deps
   return got && got.key === key ? got.value : initial;
 }

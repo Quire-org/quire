@@ -9,6 +9,8 @@ import type { DownloadProgress, EngineCatalog, StoreInfo } from "./types";
  */
 interface EngineStore {
   catalog: EngineCatalog | null;
+  /** Why the catalogue couldn't be read (the folder for the models isn't there, say): Local models says it and still offers the folder choices. */
+  catalogError: string | null;
   /** Where the models are kept. */
   store: StoreInfo | null;
   /** The model downloading, and how far it has got. */
@@ -28,16 +30,18 @@ interface EngineStore {
 
 export const useEngine = create<EngineStore>((set, get) => ({
   catalog: null,
+  catalogError: null,
   store: null,
   download: null,
   needed: [],
 
   async refresh() {
-    try {
-      const [catalog, store] = await Promise.all([api.engineModels(), api.engineStoreGet().catch(() => null)]);
-      set({ catalog, store });
-    } catch (e) {
-      useStore.getState().toast(String(e), "error");
+    // Where the models are kept is asked apart: it is still known when the catalogue can't be read.
+    const [catalog, store] = await Promise.all([Promise.resolve().then(() => api.engineModels()).then((c) => ({ c }), (e: unknown) => ({ e })), Promise.resolve().then(() => api.engineStoreGet()).catch(() => null)]);
+    if ("c" in catalog) set({ catalog: catalog.c, catalogError: null, store });
+    else {
+      set({ catalog: null, catalogError: String(catalog.e).replace(/^Error: /, ""), store });
+      useStore.getState().toast(String(catalog.e), "error");
     }
   },
 

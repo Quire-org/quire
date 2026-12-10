@@ -6,6 +6,7 @@ import { useActivity, overall, type Job } from "../lib/activity";
 import { can } from "../lib/jobs";
 import { fmtEta, useCountdown } from "../lib/eta";
 import { useFloating } from "./floating";
+import { useLayer } from "./layers";
 import { Thumb } from "./Thumb";
 import { TopNav } from "./TopNav";
 import type { MediaItem } from "../lib/types";
@@ -75,21 +76,27 @@ function ActivityPopover({ jobs, anchor, onClose }: { jobs: Job[]; anchor: React
   }, [jobs]);
   // Under its button, or over it where the button is at the foot (a phone's bar, a tablet's sidebar).
   useFloating(anchor, pop, true, { gap: 6 });
+  const isTop = useLayer(true);
   useEffect(() => {
     const away = (e: Event) => {
       const t = e.target as Node;
       if (!pop.current?.contains(t) && !anchor.current?.contains(t)) onClose();
     };
-    const key = (e: KeyboardEvent) => e.key === "Escape" && onClose();
+    // Esc closes the list and goes no further: the screen behind must not leave too.
+    const key = (e: KeyboardEvent) => {
+      if (e.key !== "Escape" || !isTop()) return;
+      e.stopImmediatePropagation();
+      onClose();
+    };
     window.addEventListener("pointerdown", away, true);
-    window.addEventListener("keydown", key);
+    window.addEventListener("keydown", key, true);
     return () => {
       window.removeEventListener("pointerdown", away, true);
-      window.removeEventListener("keydown", key);
+      window.removeEventListener("keydown", key, true);
     };
-  }, [anchor, onClose]);
+  }, [anchor, onClose, isTop]);
   return createPortal(
-    <div ref={pop} className="activity-pop panel">
+    <div ref={pop} className="activity-pop panel" data-layer>
       <div className="activity-pop-head">
         <span className="label">{jobs.length ? "Running" : "Nothing running now"}</span>
         <span className="mono dim small">{jobs.length || ""}</span>

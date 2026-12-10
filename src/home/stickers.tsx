@@ -8,7 +8,7 @@ import { ORIGINAL } from "../scrapbook/looks";
 import { STICKERS } from "../scrapbook/stickers";
 import { filterPictures, useFilterData } from "../components/PictureFilters";
 import { HOME_DEVICE } from "../lib/platform";
-import { MINE, pick, type HomeSticker } from "./board";
+import { MINE, mayShowOnHome, pick, type HomeSticker } from "./board";
 import { useHome } from "./store";
 
 /** Where the board's rows are: its padding, and a row with its gap (Home.tsx lays the grid out so). */
@@ -45,11 +45,25 @@ function StickerArt({ src, aspect, look, outline, flip, w }: { src: StickerSourc
 
 type Art = { src: StickerSource; aspect: number };
 
+/**
+ * The reader's cut-outs a random sticker may take: those cut from a picture the Home may show (a
+ * cut-out keeps the picture it was cut from), and from those its own filter lets through (`ok`,
+ * null without one). A filter whose choice is gone allows none.
+ */
+export function cutoutsFor<T extends { source?: string }>(cutouts: T[], may: (key: string) => boolean, gone: boolean, ok: Set<string> | null): T[] {
+  if (gone) return [];
+  const shown = cutouts.filter((s) => !s.source || may(s.source));
+  return ok ? shown.filter((s) => s.source && ok.has(s.source)) : shown;
+}
+
 /** The stickers each random one picks from: built-in ones of its categories, and cut-outs of pictures its filter lets through. */
 function useRandomPools(stickers: HomeSticker[]): Map<string, Art[]> {
   const mine = useScrapbook((x) => x.lib?.stickers);
   const all = useStore((s) => s.allItems);
   const data = useFilterData();
+  const trash = useStore((s) => s.library?.trashDir);
+  const folders = useHome((h) => h.doc?.folders);
+  const may = useMemo(() => (key: string) => mayShowOnHome(key, folders, trash), [folders, trash]);
   return useMemo(() => {
     const pools = new Map<string, Art[]>();
     for (const st of stickers) {
@@ -61,18 +75,18 @@ function useRandomPools(stickers: HomeSticker[]): Map<string, Art[]> {
         pools.set(st.id, builtins);
         continue;
       }
-      let own = mine ?? [];
       const filter = random.filter;
-      if (filter && Object.keys(filter).length) {
+      let ok: Set<string> | null = null;
+      if (filter && !filter.gone && Object.keys(filter).length) {
         // Cut from one album's pages, or from any picture, pages included (a cut-out's page counts, unlike in Browse).
         const base = filter.album ? all.filter((i) => i.albumKey === filter.album) : all;
-        const ok = new Set(filterPictures(base, filter, data).map((i) => i.key));
-        own = own.filter((s) => s.source && ok.has(s.source));
+        ok = new Set(filterPictures(base, filter, data).map((i) => i.key));
       }
+      const own = cutoutsFor(mine ?? [], may, !!filter?.gone, ok);
       pools.set(st.id, [...builtins, ...own.map((s) => ({ src: { blob: s.blob } as StickerSource, aspect: s.h / Math.max(1, s.w) }))]);
     }
     return pools;
-  }, [stickers, mine, all, data]);
+  }, [stickers, mine, all, data, may]);
 }
 
 /** One sticker's picture, as a key: the same sticker (built-in or cut-out) twice has the same one. */

@@ -1,8 +1,10 @@
 import { useEffect, useMemo, useState } from "react";
 import { Minus, Plus } from "@phosphor-icons/react";
-import { useArtists } from "../artistsStore";
+import { artistNamed, useArtists } from "../artistsStore";
+import { fold } from "../lib/names";
 import { IS_MOBILE } from "../lib/platform";
 import { ArtistIcon } from "./ArtistIcon";
+import { isEnter } from "../lib/hotkeys";
 
 /**
  * The artist of a selection of pictures (one a picture, so picked like a radio button): picked when
@@ -17,9 +19,9 @@ export function ArtistPicker({ keys }: { keys: string[] }) {
     void a.load();
   }, [a]);
   const artists = useMemo(() => Object.values(a.doc?.artists ?? {}).sort((x, y) => x.name.localeCompare(y.name)), [a.doc]);
-  const needle = q.trim().toLowerCase();
-  const shown = artists.filter((x) => !needle || x.name.toLowerCase().includes(needle) || x.links.some((l) => l.account.toLowerCase().includes(needle)));
-  const exact = artists.some((x) => x.name.toLowerCase() === needle);
+  const needle = fold(q);
+  const shown = artists.filter((x) => !needle || fold(x.name).includes(needle) || x.links.some((l) => fold(l.account).includes(needle)));
+  const exact = !!artistNamed(artists, q);
   const have = (id: string) => keys.filter((k) => a.doc?.items[k]?.includes(id)).length;
 
   const toggle = (id: string) => (have(id) === keys.length ? a.unassign(keys, id) : a.assign(keys, id));
@@ -38,9 +40,9 @@ export function ArtistPicker({ keys }: { keys: string[] }) {
         onChange={(e) => setQ(e.target.value)}
         onKeyDown={(e) => {
           e.stopPropagation();
-          if (e.key !== "Enter") return;
+          if (!isEnter(e)) return;
           // The artist named, or the only one left; a name matching no one is a new artist.
-          const target = artists.find((x) => x.name.toLowerCase() === needle) ?? (shown.length === 1 ? shown[0] : null);
+          const target = artistNamed(artists, q) ?? (shown.length === 1 ? shown[0] : null);
           if (target) toggle(target.id);
           else if (needle && !shown.length) make();
         }}

@@ -40,7 +40,10 @@ export function FitButtons({ items, icons = true }: { items: FitItem[]; icons?: 
     setStage(0);
     setShown(items.length);
   }, [sig, size.w, size.h, items.length]);
-  // After each render: still spilling, the next way of giving way.
+  // After each render: still spilling, the next way of giving way. Measured after every render on
+  // purpose (what spills can change with any of it), and it ends: each step gives way further, until
+  // it fits or one button is left.
+  // eslint-disable-next-line react-hooks/exhaustive-deps
   useLayoutEffect(() => {
     const el = ref.current;
     if (!el || !el.clientHeight) return;

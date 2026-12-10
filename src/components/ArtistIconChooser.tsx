@@ -5,6 +5,7 @@ import { api, canThumb, mediaUrl, thumbUrl } from "../lib/api";
 import { useArtists, type LocalArtist } from "../artistsStore";
 import { useStore } from "../store";
 import type { MediaItem } from "../lib/types";
+import { isEnter } from "../lib/hotkeys";
 
 /** The crop: the stage, and the circle cut from it (the icon), in CSS pixels. */
 const STAGE = 340;
@@ -72,12 +73,14 @@ function CircleCrop({ artist, item, onBack, onDone }: { artist: LocalArtist; ite
     if (!root) return;
     let alive = true;
     let url = "";
+    let held: ImageBitmap | null = null;
     void api
       .readMediaImage(root, item.primary)
       .then(async (bytes) => {
         const blob = new Blob([bytes]);
         const bmp = await createImageBitmap(blob);
-        if (!alive) return;
+        if (!alive) return bmp.close();
+        held = bmp;
         url = URL.createObjectURL(blob);
         setPic({ url, bmp });
         // Filling the circle, its middle across and its upper part down (where a face mostly is).
@@ -88,6 +91,8 @@ function CircleCrop({ artist, item, onBack, onDone }: { artist: LocalArtist; ite
     return () => {
       alive = false;
       if (url) URL.revokeObjectURL(url);
+      // A decoded picture is held by the browser until closed.
+      held?.close();
     };
   }, [item.primary]);
 
@@ -118,7 +123,7 @@ function CircleCrop({ artist, item, onBack, onDone }: { artist: LocalArtist; ite
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "+" || e.key === "=") zoomRef.current(1.15);
       else if (e.key === "-") zoomRef.current(1 / 1.15);
-      else if (e.key === "Enter") void keep();
+      else if (isEnter(e)) void keep();
       else return;
       e.preventDefault();
       e.stopPropagation();

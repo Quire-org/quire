@@ -19,13 +19,14 @@ import { showSimilar } from "../similarStore";
 import { openSeriesAdd, seriesActionFor } from "../seriesStore";
 import { SimilarBar } from "../components/SimilarBar";
 import { FiltersButton, FiltersPanel } from "../components/Filters";
-import { FILTERS_OFF, useBrowseItems, type SortSel } from "./browseItems";
+import { FILTERS_OFF, moveMany, rateMany, trashMany, useBrowseItems, type SortSel } from "./browseItems";
 import { Thumb } from "../components/Thumb";
 import { Deco } from "../components/Deco";
 import { dialogOpen, isTypingTarget } from "../lib/hotkeys";
 import { formatBytes } from "../lib/format";
 import type { MediaItem } from "../lib/types";
 import { tileShapes } from "../lib/tileShapes";
+import { visibleSpan } from "../lib/justify";
 
 type Layout = "masonry" | "grid";
 
@@ -40,7 +41,7 @@ const OVERSCAN = 900;
  * and name. Album folders are kept out; they have their own screen.
  */
 export function Browse() {
-  const s = useStore(useShallow((x) => ({ allItems: x.allItems, allStale: x.allStale, backupOpen: x.backupOpen, browseFilters: x.browseFilters, busy: x.busy, driveOpen: x.driveOpen, library: x.library, loadAll: x.loadAll, leaveSeries: x.leaveSeries, loading: x.loading, makeSeries: x.makeSeries, moveItem: x.moveItem, openAlbums: x.openAlbums, openDupes: x.openDupes, openEdit: x.openEdit, openFiles: x.openFiles, openSortQueue: x.openSortQueue, openTags: x.openTags, openViewer: x.openViewer, pluginsOpen: x.pluginsOpen, root: x.root, seriesTogether: x.seriesTogether, set: x.set, setBrowseFilters: x.setBrowseFilters, setRating: x.setRating, settingsOpen: x.settingsOpen, sideCollapsed: x.sideCollapsed, surprise: x.surprise, toast: x.toast, toggleChrome: x.toggleChrome, trashItem: x.trashItem, trashOpen: x.trashOpen, undo: x.undo, vault: x.vault, vaultOpen: x.vaultOpen, viewed: x.viewed })));
+  const s = useStore(useShallow((x) => ({ allItems: x.allItems, allStale: x.allStale, backupOpen: x.backupOpen, browseFilters: x.browseFilters, busy: x.busy, driveOpen: x.driveOpen, library: x.library, loadAll: x.loadAll, leaveSeries: x.leaveSeries, loading: x.loading, makeSeries: x.makeSeries, moveItem: x.moveItem, openAlbums: x.openAlbums, openDupes: x.openDupes, openEdit: x.openEdit, openFiles: x.openFiles, openSortQueue: x.openSortQueue, openTags: x.openTags, openViewer: x.openViewer, pluginsOpen: x.pluginsOpen, root: x.root, seriesTogether: x.seriesTogether, set: x.set, setBrowseFilters: x.setBrowseFilters, settingsOpen: x.settingsOpen, sideCollapsed: x.sideCollapsed, surprise: x.surprise, toast: x.toast, toggleChrome: x.toggleChrome, trashItem: x.trashItem, trashOpen: x.trashOpen, undo: x.undo, vault: x.vault, vaultOpen: x.vaultOpen, viewed: x.viewed })));
   const targets = s.library?.targets ?? [];
   const f = s.browseFilters;
   const setF = s.setBrowseFilters;
@@ -48,7 +49,6 @@ export function Browse() {
   const [filtersOpen, setFiltersOpen] = useState(false);
   useEffect(() => {
     void useTags.getState().load();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [s.root]);
   const folders = useMemo(() => (f.folders ? new Set(f.folders) : null), [f.folders]);
   const setQuery = (v: string) => setF({ query: v });
@@ -92,18 +92,23 @@ export function Browse() {
 
   useEffect(() => {
     void s.loadAll();
+    // s.loadAll is the store's.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [s.root, s.allStale]);
 
   const { all, items, tiles, filters, similar, seedKey, seedItem, seriesOf, ratings, targetName } = useBrowseItems();
 
   // Drop selections that are no longer in the list (moved, trashed, filtered out).
+  // Only when the list changes, not on each tap that selects a tile.
   useEffect(() => {
-    if (selected.size === 0) return;
-    const keys = new Set(items.map((i) => i.key));
-    const next = new Set([...selected].filter((k) => keys.has(k)));
-    if (next.size !== selected.size) setSelected(next);
-  }, [items, selected]);
+    setSelected((sel) => {
+      if (sel.size === 0) return sel;
+      const keys = new Set(items.map((i) => i.key));
+      const next = new Set([...sel].filter((k) => keys.has(k)));
+      return next.size === sel.size ? sel : next;
+    });
+  }, [items]);
+  const byKey = useMemo(() => new Map(items.map((i) => [i.key, i])), [items]);
 
   const totalBytes = useMemo(() => items.reduce((a, i) => a + i.size, 0), [items]);
 
@@ -162,7 +167,10 @@ export function Browse() {
       heights[c] = y + h + GAP;
       return { x: c * (colW + GAP), y, w: colW, h, ratio };
     });
-    return { pos, total: Math.max(0, ...heights), colW };
+    // Tops only go down, so the tiles in view are found by bisection (visibleSpan).
+    const tops = Float64Array.from(pos, (p) => p.y);
+    return { pos, tops, tallest: pos.reduce((m, p) => Math.max(m, p.h), 0), total: Math.max(0, ...heights), colW };
+    // The shapes are filled in place: aspectVersion says when.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [tiles, gridW, zoom, layout, aspectVersion, aspects]);
 
@@ -200,24 +208,21 @@ export function Browse() {
     anchor.current = i;
     open(i);
   };
-  const selectedItems = useMemo(() => items.filter((i) => selected.has(i.key)), [items, selected]);
+  const selectedItems = useMemo(() => [...selected].flatMap((k) => byKey.get(k) ?? []), [byKey, selected]);
   // A few pictures alike made a series, or a series' pictures taken out of it.
   const seriesAction = useMemo(() => seriesActionFor(selectedItems, seriesOf), [selectedItems, seriesOf]);
   // Revert shows once anything here has been overwritten by an edit or a plugin.
   const hasVersions = useVersions((v) => Object.keys(v.links).length > 0);
-  const rateSelected = (r: number | null) => {
-    for (const it of selectedItems) s.setRating(it, r);
-    s.toast(r == null ? `Cleared ${selectedItems.length} ratings` : `Rated ${selectedItems.length} items ${r}`, "ok");
-  };
+  const rateSelected = (r: number | null) => void rateMany(selectedItems, r);
   const moveSelected = async (targetId: string) => {
     const list = selectedItems;
     setSelected(new Set());
-    for (const it of list) await s.moveItem(it, targetId);
+    await moveMany(list, targetId);
   };
   const trashSelected = async () => {
     const list = selectedItems;
     setSelected(new Set());
-    for (const it of list) await s.trashItem(it);
+    await trashMany(list);
   };
 
   useEffect(() => {
@@ -265,13 +270,20 @@ export function Browse() {
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
+    // The helpers it calls (open, rateSelected…) read only what is listed here, and the store.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [items, s, selected, selectedItems, targets]);
+  }, [items, tiles, s, selected, selectedItems, targets]);
 
   const chip = (active: boolean) => `btn sm ${active ? "active" : ""}`;
-  const { pos, total, colW } = positions;
+  const { pos, tops, tallest, total, colW } = positions;
   const minY = viewport.top - OVERSCAN;
   const maxY = viewport.top + viewport.h + OVERSCAN;
+  const inView = useMemo(() => {
+    const { start, end } = visibleSpan(tops, tallest, minY, maxY);
+    const out: number[] = [];
+    for (let i = start; i < end; i++) if (pos[i].y + pos[i].h >= minY && pos[i].y <= maxY) out.push(i);
+    return out;
+  }, [pos, tops, tallest, minY, maxY]);
 
   return (
     <div className={`screen ${s.sideCollapsed ? "chrome-hidden" : ""}`}>
@@ -442,9 +454,9 @@ export function Browse() {
         <div className="scroller" ref={scrollerRef} onScroll={onScroll}>
           <div className="masonry" style={{ height: total }}>
             {gridW > 0 &&
-              tiles.map(({ item: it, members }, i) => {
+              inView.map((i) => {
+                const { item: it, members } = tiles[i];
                 const p = pos[i];
-                if (p.y + p.h < minY || p.y > maxY) return null;
                 return (
                   <div key={it.primary} className={`mtile ${members.length > 1 ? "stacked" : ""}`} style={{ transform: `translate(${p.x}px, ${p.y}px)`, width: colW }} onContextMenu={(e) => tileMenu(e, it)}>
                     {members.length > 1 && (

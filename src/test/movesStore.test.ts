@@ -32,6 +32,7 @@ const { useStore } = await import("../store");
 const { useTags } = await import("../tagsStore");
 const { useDupes } = await import("../dupesStore");
 const { nextSnapshot } = await import("../lib/reconcile");
+const { flushAll } = await import("../lib/pending");
 
 const item = (key: string, size: number, modified: number, targetId?: string): MediaItem => ({ key, name: key.split("/").pop()!.replace(/\.[^.]+$/, ""), dir: key.slice(0, key.lastIndexOf("/")), primary: `/vol/${key}`, files: [`/vol/${key}`], kind: "image", size, modified, hasRaw: false, hasVideo: false, targetId });
 const settle = async () => {
@@ -122,7 +123,10 @@ describe("a folder tidied by hand, as the app finds it", () => {
     await useStore.getState().reconcileKeys(without);
     await settle();
     expect(useStore.getState().library!.ratings["Phone/Trip/a.jpg"]).toBe(9);
-    expect((be.snapshot as { gone: Record<string, unknown> }).gone["Phone/Trip/a.jpg"]).toEqual([100, 1, 1000]);
+    // Missing since this look (its month counted from now), last seen at the look before.
+    const gone = (be.snapshot as { gone: Record<string, number[]> }).gone["Phone/Trip/a.jpg"];
+    expect([gone[0], gone[1], gone[3]]).toEqual([100, 1, 1]);
+    expect(gone[2]).toBeGreaterThan(Date.now() - 60_000);
     // Put back somewhere else (from a backup, say): found.
     const back = [...without, item("Restored/a.jpg", 100, 1)];
     await useStore.getState().reconcileKeys(back);
@@ -161,6 +165,7 @@ describe("a folder tidied by hand, as the app finds it", () => {
     await useTags.getState().load();
     await useStore.getState().reconcileKeys(now);
     await settle();
+    await flushAll();
     const sigs = (be.saved.cache as { sigs: Record<string, { video?: unknown; size: number; modified: number }> }).sigs;
     expect(sigs["Videos/clip.mp4"]?.video).toBeTruthy();
     expect(sigs["Phone/Trip/clip.mp4"]).toBeUndefined();

@@ -1,8 +1,9 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { CaretDown, Check, CircleNotch, Plus } from "@phosphor-icons/react";
 import { Popover } from "./Popover";
 import { finder, useFinders } from "../plugins/find";
 import { useStore } from "../store";
+import { useMayGoOnline } from "../lib/online";
 
 /**
  * Follow an artist on their platform, or stop: Follow follows publicly, its menu privately (only you
@@ -12,12 +13,17 @@ import { useStore } from "../store";
  */
 export function FollowButton({ pluginId, artistId, name, followed, onChange, site }: { pluginId: string; artistId: string; name: string; followed?: boolean; onChange?: (followed: boolean) => void; site?: string }) {
   const can = useFinders((s) => !!s.finders[pluginId]?.follows);
+  // Asking the platform goes online, so it waits for Connect, and asks again once that is given.
+  const may = useMayGoOnline(pluginId);
   const [now, setNow] = useState<boolean | null>(followed ?? null);
   const [busy, setBusy] = useState(false);
   const [menu, setMenu] = useState(false);
   useEffect(() => {
+    // Another artist or platform: what was known of the last is dropped.
+    setMenu(false);
     if (followed !== undefined) return setNow(followed);
-    if (!can) return;
+    setNow(null);
+    if (!can || !may) return;
     let live = true;
     finder.artist(pluginId, { id: artistId, ...(site ? { site } : {}) }).then(
       (a) => live && setNow(a.followed),
@@ -26,15 +32,19 @@ export function FollowButton({ pluginId, artistId, name, followed, onChange, sit
     return () => {
       live = false;
     };
-  }, [pluginId, artistId, followed, can, site]);
+  }, [pluginId, artistId, followed, can, may, site]);
+  // The artist an answer was asked for: it is dropped when the button has moved on to another.
+  const who = useRef("");
+  who.current = `${pluginId}\n${site ?? ""}\n${artistId}`;
   if (!can || now === null) return null;
 
   const set = async (follow: boolean, only = false) => {
+    const asked = who.current;
     setMenu(false);
     setBusy(true);
     try {
       const is = await finder.follow(pluginId, { id: artistId, follow, private: only, ...(site ? { site } : {}) });
-      setNow(is);
+      if (who.current === asked) setNow(is);
       onChange?.(is);
       useStore.getState().toast(is ? `Following ${name}${only ? " privately" : ""}` : `Not following ${name} any more`, "ok");
     } catch (e) {

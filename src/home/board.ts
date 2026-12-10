@@ -111,7 +111,11 @@ export const DEFAULT_CHART: StatChart = { of: "types", as: "pie" };
  * where, words), or one album's pages (`album`, its key; otherwise album pages are left out, as in
  * Browse).
  */
-export type BlockFilter = Partial<PictureFilter> & { album?: string };
+export type BlockFilter = Partial<PictureFilter> & {
+  album?: string;
+  /** What it was narrowed by (a tag, a person, an artist, an album or folders) is gone: it shows nothing until chosen again, not everything. */
+  gone?: true;
+};
 
 /** How a block chose its pictures before it had filters: one tag, person, artist, album or folder. */
 type OldSource = { kind: "everything" | "tag" | "person" | "artist" | "album" | "folder"; id?: string };
@@ -197,11 +201,8 @@ export interface HomeDoc {
 }
 
 export const COLS = 12;
-/** A window too narrow for twelve: half as many, the blocks following in reading order. */
+/** A window too narrow for twelve (and the phone's board): half as many, the blocks following in reading order. A tablet's has all twelve. */
 export const NARROW_COLS = 6;
-
-/** The phone's board is six columns wide, as narrow screens are; a tablet's has all twelve. */
-export const phoneCols = NARROW_COLS;
 
 /** The kinds of block that can be on a phone's or a tablet's Home: what shows what it can do there. */
 export const MOBILE_KINDS: BlockType[] = ["sort", "findnew", "basket", "shared", "reading", "viewed", "last", "jumpin", "onthisday", "source", "slideshow", "picture", "activity", "shortcuts", "theme", "stat"];
@@ -453,22 +454,38 @@ export function narrow(blocks: Block[], cols = NARROW_COLS): Block[] {
 /** The blocks in reading order: top to bottom, left to right (their number keys go so). */
 export const readingOrder = (blocks: Block[]): Block[] => [...blocks].sort((a, b) => a.y - b.y || a.x - b.x);
 
+// Both in NFC: a folder macOS names decomposed must still be the one a typed (composed) name hides.
 const under = (key: string, folder: string) => {
-  const f = folder.replace(/\/+$/, "");
-  return !f || key === f || key.startsWith(`${f}/`);
+  const f = folder.normalize("NFC").replace(/\/+$/, "");
+  const k = key.normalize("NFC");
+  return !f || k === f || k.startsWith(`${f}/`);
 };
 
-/** Whether a picture may show on the Home, as its folders say. */
+/** Whether a picture may show on the Home, as its folders say; "only these folders" with none listed shows nothing. */
 export function shownOnHome(key: string, folders: FolderFilter): boolean {
-  if (folders.mode === "all" || !folders.list.length) return true;
+  if (folders.mode === "all") return true;
+  if (!folders.list.length) return folders.mode === "hide";
   const inList = folders.list.some((f) => under(key, f));
   return folders.mode === "only" ? inList : !inList;
 }
 
+/** Whether a picture may show on the Home: in a folder its filter allows, and not in the trash. */
+export function mayShowOnHome(key: string, folders: FolderFilter | undefined, trashDir: string | undefined): boolean {
+  const t = trashDir?.replace(/\/+$/, "");
+  if (t && under(key, t)) return false;
+  return !folders || shownOnHome(key, folders);
+}
+
+/** Whether a key is `from` or inside it: a folder's file, or a page of a PDF (`book.pdf#3`). */
+export const keyUnder = (key: string, from: string) => key === from || key.startsWith(`${from}/`) || key.startsWith(`${from}#`);
+
+/** A key that is gone: itself, or the PDF its page (`book.pdf#3`) belongs to. */
+export const goneKey = (gone: (key: string) => boolean, key: string) => gone(key) || (key.includes("#") && gone(key.slice(0, key.indexOf("#"))));
+
 /** The doc with every key and folder it holds following pictures and folders moved (`pairs`: from, to). */
 export function followMoves(doc: HomeDoc, pairs: [string, string][]): HomeDoc {
   const moved = (k: string) => {
-    const p = pairs.find(([from]) => k === from || k.startsWith(`${from}/`));
+    const p = pairs.find(([from]) => keyUnder(k, from));
     return p ? p[1] + k.slice(p[0].length) : k;
   };
   const keyed = (f: BlockFilter | undefined) => f && { ...f, ...(f.folders ? { folders: f.folders.map(moved) } : {}), ...(f.album ? { album: moved(f.album) } : {}) };
@@ -487,10 +504,20 @@ export function followMoves(doc: HomeDoc, pairs: [string, string][]): HomeDoc {
  */
 export function followIds(doc: HomeDoc, of: "tags" | "people" | "artists", to: (id: string) => string | null, folder: (type: string) => string | null = (t) => t): HomeDoc {
   const list = (ids: string[] | undefined) => ids && [...new Set(ids.flatMap((id) => to(id) ?? []))];
+  // A list whose every id is gone is not "no filter" (that would show every picture): the filter shows nothing until chosen again.
+  const emptied = (before: string[] | undefined, after: string[] | undefined) => !!before?.length && !after?.length;
   const keyed = (f: BlockFilter | undefined): BlockFilter | undefined => {
     if (!f) return f;
-    if (of !== "tags") return f[of] ? { ...f, [of]: list(f[of]) } : f;
-    return f.tags || f.tagsOut ? { ...f, ...(f.tags ? { tags: list(f.tags) } : {}), ...(f.tagsOut ? { tagsOut: list(f.tagsOut) } : {}) } : f;
+    if (of !== "tags") {
+      if (!f[of]) return f;
+      const after = list(f[of]);
+      return { ...f, [of]: after, ...(emptied(f[of], after) ? { gone: true as const } : {}) };
+    }
+    if (!f.tags && !f.tagsOut) return f;
+    const tags = list(f.tags);
+    const tagsOut = list(f.tagsOut);
+    // Only the tags wanted going empty widens the pick; tags left out going empty narrows nothing.
+    return { ...f, ...(f.tags ? { tags } : {}), ...(f.tagsOut ? { tagsOut } : {}), ...(emptied(f.tags, tags) ? { gone: true as const } : {}) };
   };
   return {
     ...doc,
@@ -502,19 +529,55 @@ export function followIds(doc: HomeDoc, of: "tags" | "people" | "artists", to: (
   };
 }
 
-/** A board with what is gone for good taken out: folders in its filters, an album filtered on, a pinned picture. */
+/**
+ * A board with what is gone for good taken out: folders in its filters, an album filtered on, a
+ * pinned picture (a PDF's page goes with its PDF). A filter left with nothing of what it was
+ * narrowed by shows nothing, not everything.
+ */
 export function forgetGone(doc: HomeDoc, gone: (key: string) => boolean): HomeDoc {
   const keep = (f: BlockFilter | undefined) => {
     if (!f) return f;
     const { album, ...rest } = f;
-    return { ...rest, ...(f.folders ? { folders: f.folders.filter((x) => !gone(x)) } : {}), ...(album && !gone(album) ? { album } : {}) };
+    const folders = f.folders?.filter((x) => !gone(x));
+    const lost = (!!album && gone(album)) || (!!f.folders?.length && !folders?.length);
+    return { ...rest, ...(folders ? { folders } : {}), ...(album && !gone(album) ? { album } : {}), ...(lost ? { gone: true as const } : {}) };
   };
   return {
     ...doc,
     folders: { ...doc.folders, list: doc.folders.list.filter((x) => !gone(x)) },
-    blocks: doc.blocks.map((b) => ({ ...b, filter: keep(b.filter), pinned: b.pinned && !gone(b.pinned) ? b.pinned : undefined, ...(b.numbers ? { numbers: b.numbers.map((n) => (n.filter ? { ...n, filter: keep(n.filter) } : n)) } : {}) })),
+    blocks: doc.blocks.map((b) => ({ ...b, filter: keep(b.filter), pinned: b.pinned && !goneKey(gone, b.pinned) ? b.pinned : undefined, ...(b.numbers ? { numbers: b.numbers.map((n) => (n.filter ? { ...n, filter: keep(n.filter) } : n)) } : {}) })),
     ...(doc.stickers ? { stickers: doc.stickers.map((s) => (s.random?.filter ? { ...s, random: { ...s.random, filter: keep(s.random.filter) } } : s)) } : {}),
   };
+}
+
+/**
+ * A board with the filters (and charts' tag folders) of the blocks and stickers `was` had put back
+ * (by id): taking back a `followIds`, the rest of the board as it is now.
+ */
+export function restoreRefs(doc: HomeDoc, was: HomeDoc): HomeDoc {
+  const block = new Map(was.blocks.map((b) => [b.id, b]));
+  const sticker = new Map((was.stickers ?? []).map((x) => [x.id, x]));
+  return {
+    ...doc,
+    blocks: doc.blocks.map((b) => {
+      const o = block.get(b.id);
+      return o ? { ...b, filter: o.filter, chart: o.chart, numbers: o.numbers } : b;
+    }),
+    ...(doc.stickers ? { stickers: doc.stickers.map((x) => (sticker.get(x.id)?.random ? { ...x, random: sticker.get(x.id)!.random } : x)) } : {}),
+  };
+}
+
+/**
+ * A filter edited after one went `gone`: a real change of what it narrows by is a new choice, so
+ * it shows pictures again; touching nothing else keeps it empty.
+ */
+export function chosenAgain(before: BlockFilter | undefined, after: BlockFilter | undefined): BlockFilter | undefined {
+  if (!after?.gone) return after;
+  const { gone: _a, ...was } = before ?? {};
+  const { gone: _b, ...now } = after;
+  void _a;
+  void _b;
+  return JSON.stringify(was) === JSON.stringify(now) ? after : now;
 }
 
 /** A board as kept, made current: a block's one source (before filters) becomes its filter. */

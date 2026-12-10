@@ -4,6 +4,20 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
+/// A child process to start (ffmpeg, the engine, the system's own tools). On Windows it gets no console
+/// window of its own: without the flag each run (every engine request, every ffmpeg) flashes one open.
+pub fn command(program: impl AsRef<std::ffi::OsStr>) -> std::process::Command {
+    #[allow(unused_mut)]
+    let mut cmd = std::process::Command::new(program);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        // CREATE_NO_WINDOW
+        cmd.creation_flags(0x0800_0000);
+    }
+    cmd
+}
+
 pub fn with_suffix(file: &Path, n: u32) -> PathBuf {
     let name = file.file_name().map(|s| s.to_os_string()).unwrap_or_default();
     if n == 0 {

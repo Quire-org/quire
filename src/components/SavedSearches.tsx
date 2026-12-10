@@ -4,6 +4,7 @@ import { ArrowsClockwise } from "@phosphor-icons/react";
 import { useFind } from "../findStore";
 import { ofSite } from "../lib/savedSearches";
 import { useFinders } from "../plugins/find";
+import { useMayGoOnline } from "../lib/online";
 import { ContextMenu, type MenuItem } from "./ContextMenu";
 import { askText } from "./Confirm";
 
@@ -15,6 +16,7 @@ import { askText } from "./Confirm";
 export function SavedSearches() {
   const f = useFind(useShallow((s) => ({ pluginId: s.pluginId, saved: s.saved, visit: s.visit, checking: s.checking, openSaved: s.openSaved, checkSaved: s.checkSaved, forgetSearch: s.forgetSearch, renameSearch: s.renameSearch })));
   const finder = useFinders((s) => s.finders[f.pluginId!]);
+  const connected = useMayGoOnline(f.pluginId);
   const [menu, setMenu] = useState<{ at: { x: number; y: number }; items: MenuItem[] } | null>(null);
   const mine = f.saved.filter((s) => s.pluginId === f.pluginId && ofSite(s, finder?.sites?.current ?? null));
   if (!finder || !mine.length) return null;
@@ -22,7 +24,7 @@ export function SavedSearches() {
     <>
       <div className="row find-saved-head">
         <span className="label grow">Saved searches</span>
-        <button className="btn sm ghost" disabled={f.checking} onClick={() => void f.checkSaved(finder.pluginId, true)} title="Ask each again what is new">
+        <button className="btn sm ghost" disabled={f.checking || !connected} onClick={() => void f.checkSaved(finder.pluginId, true)} title={connected ? "Ask each again what is new" : "Connect this platform first: Quire asks before going online"}>
           <ArrowsClockwise className={f.checking ? "spin" : ""} />
         </button>
       </div>

@@ -10,6 +10,9 @@ on:
     paths: ["engine/**", ".github/workflows/engine.yml"]
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 env:
   CARGO_NET_GIT_FETCH_WITH_CLI: "true"
 
@@ -24,7 +27,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 120
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: Build tools (Linux)
         if: runner.os == 'Linux'
         run: |
@@ -32,19 +35,21 @@ jobs:
           sudo apt-get install -y cmake nasm libclang-dev libssl-dev libfontconfig-dev pkg-config
       - name: Build tools (Windows)
         if: runner.os == 'Windows'
-        uses: ilammy/setup-nasm@v1
+        uses: ilammy/setup-nasm@72793074d3c8cdda771dba85f6deafe00623038b # v1.5.2
       - name: libclang for bindgen
         shell: bash
         run: |
           if [ "$RUNNER_OS" = "macOS" ]; then echo "LIBCLANG_PATH=/Library/Developer/CommandLineTools/usr/lib" >> "$GITHUB_ENV"; fi
           if [ "$RUNNER_OS" = "Windows" ]; then echo "LIBCLANG_PATH=C:\\Program Files\\LLVM\\bin" >> "$GITHUB_ENV"; fi
-      - uses: dtolnay/rust-toolchain@stable
+      # The action is pinned; the toolchain it installs is still the current stable (a pin by name would freeze it).
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable branch
         with:
+          toolchain: stable
           components: clippy
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: engine -> target
-      - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo clippy --locked --all-targets -- -D warnings
         working-directory: engine
-      - run: cargo test
+      - run: cargo test --locked
         working-directory: engine

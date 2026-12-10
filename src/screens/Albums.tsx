@@ -30,11 +30,13 @@ import { notForAlbums, pickLibraryFolder } from "../components/FolderBrowser";
 import { videoPoster } from "../lib/poster";
 import { dialogOpen, isTypingTarget } from "../lib/hotkeys";
 import { formatBytes, formatDate, shuffled, naturalCompare } from "../lib/format";
-import type { Album, AlbumRename, ItemSource } from "../lib/types";
-import { versionPairs } from "../lib/versions";
+import type { Album, AlbumRename, ItemSource, MediaItem } from "../lib/types";
+import { versionPairs, type PageLooks } from "../lib/versions";
+import { cacheValid } from "../lib/dupes";
+import { lookAt, useDupes } from "../dupesStore";
 import { VersionsReview } from "../components/VersionsReview";
 import { FitImage } from "../components/FitImage";
-import { steppedJob } from "../lib/jobs";
+import { steppedJob, wasStopped } from "../lib/jobs";
 import { ask } from "../components/Confirm";
 import { IS_MOBILE } from "../lib/platform";
 
@@ -186,7 +188,8 @@ export function Albums() {
     });
     if (!sure) return;
     try {
-      const [moved] = await api.fsMove(s.root, [a.path], resolveDir(s.library.trashDir));
+      const [moved] = await api.fsMove(s.root, [a.path], resolveDir(s.library.trashDir), "Albums");
+      if (!moved) return void s.toast(`Stopped: ${a.name} stays where it was`, "warn");
       // The album's rating, tags, language, cover and translation link go with it into the trash, and
       // where it came from is noted, so Restore brings the album back whole.
       const trashKey = storedPath(s.root, moved);
@@ -197,7 +200,8 @@ export function Albums() {
       s.toast(`${a.name} moved to the trash`, "warn");
       s.set({ allStale: true, albumsLoaded: false });
     } catch (e) {
-      s.toast(String(e), "error");
+      if (wasStopped(e)) s.toast(`Stopped: ${a.name} stays where it was`, "warn");
+      else s.toast(String(e), "error");
     }
   };
   const setTranslation = (a: Album, other: Album | null) => {
@@ -291,14 +295,16 @@ export function Albums() {
     if (!s.root) return;
     const dest = resolveDir(guessRoot || roots[0]);
     try {
-      const went = await api.fsMove(s.root, [g.path], dest);
+      const went = await api.fsMove(s.root, [g.path], dest, "Albums");
+      if (!went[0]) return void s.toast(`Stopped: ${g.name} stays where it was`, "warn");
       // What is kept of its pictures (ratings, tags, faces…) goes with the folder.
       useStore.getState().relocatePaths([[g.path, went[0]]]);
       setGuesses((list) => (list ?? []).filter((x) => x.path !== g.path));
       s.set({ allStale: true, albumsLoaded: false });
       s.toast(`${g.name} is an album now`, "ok");
     } catch (e) {
-      s.toast(String(e), "error");
+      if (wasStopped(e)) s.toast(`Stopped: ${g.name} stays where it was`, "warn");
+      else s.toast(String(e), "error");
     }
   };
   const f = s.albumFilters;
@@ -319,13 +325,14 @@ export function Albums() {
         if (a) out.set(a, (out.get(a) ?? new Set()).add(p));
       }
     return out;
+    // originalOf reads the library's albumTranslations.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [s.allItems, peopleKeys, s.library?.albumTranslations]);
   const [seed, setSeed] = useState(0);
-  const toggleRandom = () => {
+  const toggleRandom = useCallback(() => {
     setF({ random: !useStore.getState().albumFilters.random });
     setSeed((x) => x + 1);
-  };
+  }, [setF]);
 
   const checkNames = async () => {
     setChecking(true);
@@ -338,6 +345,7 @@ export function Albums() {
 
   useEffect(() => {
     void s.loadAlbums();
+    // s.loadAlbums is the store's.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [s.root, s.albumsLoaded]);
 
@@ -379,6 +387,7 @@ export function Albums() {
     };
     const out = list.slice().sort(cmp[sortBy]);
     return desc ? out.reverse() : out;
+    // seed: Shuffle pressed again; originalOf reads the library's albumTranslations.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [s.albums, s.allItems, rootSel, kind, query, albumRatings, minRating, unratedOnly, random, seed, sortBy, desc, tags, tagsMode, tagsOut, tagsOutMode, tagData, s.library?.albumTranslations, artistsSel, peopleSel, artistsDoc, albumPeople]);
 
@@ -427,6 +436,7 @@ export function Albums() {
     if (measured.current.at === at && Math.abs(h - measured.current.before) <= 1) return;
     measured.current = { at, before: rowH };
     setRowH(h);
+    // Not as rowH changes: measuring again on its own result is what fed itself (above).
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [hasCards, cols, zoom, gridView.w]);
 
@@ -449,21 +459,51 @@ export function Albums() {
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [s, albums]);
+  }, [s, albums, toggleRandom]);
 
   const addRoot = async () => {
     const dir = await pickLibraryFolder({ title: "Choose a folder whose subfolders are albums", outside: true, why: notForAlbums(s.library, s.root ?? "") });
     if (dir) s.addAlbumRoot(dir);
   };
-  // One work in two languages, by where they came from: offered to be linked.
-  const versions = useMemo(() => {
-    const lib = s.library;
-    if (!lib?.sources) return [];
+  // One work in two languages: by where they came from, and by their pages being the same pictures
+  // (as the duplicate check sees them). Offered to be linked.
+  const sigs = useDupes((d) => d.cache);
+  const looked = useDupes((d) => d.looked);
+  const scanning = useDupes((d) => d.running);
+  // Albums whose pages were all tried: one still not looked at there can't be read.
+  const [tried, setTried] = useState<ReadonlySet<string>>(new Set());
+  const [sources, translations, languages, notVersions] = [s.library?.sources, s.library?.albumTranslations, s.library?.albumLanguages, s.library?.albumNotVersions];
+  const maybe = useMemo(() => {
+    const none = { pairs: [], unseen: [], pages: new Map<string, MediaItem[]>() };
+    if (!sources) return none;
     const sourceOf = new Map<string, ItemSource>();
-    for (const it of s.allItems) if (it.albumKey && lib.sources[it.key] && !sourceOf.has(it.albumKey)) sourceOf.set(it.albumKey, lib.sources[it.key]);
-    const linked = new Set(Object.entries(lib.albumTranslations ?? {}).flat());
-    return versionPairs(s.albums, (k) => sourceOf.get(k), (k) => lib.albumLanguages?.[k], linked, new Set(lib.albumNotVersions ?? []));
-  }, [s.albums, s.allItems, s.library]);
+    const pages = new Map<string, MediaItem[]>();
+    for (const it of s.allItems) {
+      if (!it.albumKey) continue;
+      if (sources[it.key] && !sourceOf.has(it.albumKey)) sourceOf.set(it.albumKey, sources[it.key]);
+      if (it.kind !== "video") pages.set(it.albumKey, [...(pages.get(it.albumKey) ?? []), it]);
+    }
+    if (!sourceOf.size) return none;
+    const looks = (album: string): PageLooks[] =>
+      (pages.get(album) ?? []).map((it) => {
+        const c = sigs[it.key];
+        return cacheValid(c, it) ? (c.image ?? false) : tried.has(album) ? false : null;
+      });
+    const linked = new Set(Object.entries(translations ?? {}).flat());
+    return { ...versionPairs(s.albums, (k) => sourceOf.get(k), (k) => languages?.[k], linked, new Set(notVersions ?? []), looks), pages };
+    // `looked`: the cache is filled in place as pages are looked at.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [s.albums, s.allItems, sources, translations, languages, notVersions, sigs, looked, tried]);
+  const versions = maybe.pairs;
+  // Pages not looked at yet are, in Activity; the pairs among them are offered after.
+  useEffect(() => {
+    if (!maybe.unseen.length || scanning) return;
+    const albumsToSee = maybe.unseen;
+    void lookAt(
+      albumsToSee.flatMap((k) => maybe.pages.get(k) ?? []),
+      { title: `Looking at ${albumsToSee.length} albums that may be one work in two languages`, source: "Albums" },
+    ).then((all) => all && setTried((t) => new Set([...t, ...albumsToSee])));
+  }, [maybe, scanning]);
   const [reviewing, setReviewing] = useState(false);
   useEffect(() => {
     if (!versions.length) setReviewing(false);

@@ -5,7 +5,10 @@
 //! Keys: Argon2id(passphrase, salt) -> key-encryption key; a random data key
 //! is wrapped with it, so the passphrase can change without re-encrypting.
 //! Objects: XChaCha20-Poly1305 per 64 KiB chunk, nonce = 20 random bytes ||
-//! chunk index, so any byte range can be decrypted without the rest.
+//! chunk index, so any byte range can be decrypted without the rest. The index
+//! notes the first of those random bytes of each object (`Entry::head`), so an
+//! object put in another's place (two of one size swapped on the drive) is
+//! refused rather than read as the other.
 
 use quire_crypto::Cipher;
 use rand::RngCore;
@@ -14,7 +17,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use zeroize::{Zeroize, ZeroizeOnDrop};
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 pub const VAULT_DIR: &str = ".vault";
 pub const CHUNK: usize = 64 * 1024;
@@ -23,6 +26,10 @@ const MAGIC: &[u8; 4] = b"MSV1";
 const OBJ_HEADER: usize = 4 + 20 + 8;
 /// The metadata log of objects sealed but not yet named by the index (see `Vault::note_pending`).
 const PENDING: &str = "pending";
+/// How many of an object's random header bytes its entry notes (`Entry::head`).
+const HEAD_NOTED: usize = 8;
+/// An object whose header isn't the one its entry noted: another object put in its place, or damaged.
+pub const NOT_ITS_OBJECT: &str = "this encrypted file is not the one the vault put here (swapped or damaged)";
 
 #[derive(Debug, Serialize, Deserialize)]
 struct Header {
@@ -74,6 +81,11 @@ pub struct Entry {
     pub size: u64,
     /// Modified, ms since epoch.
     pub mtime: u64,
+    /// The first random bytes of its object's header, in hex (`HEAD_NOTED` of them): an object read
+    /// through this entry must start with them (`NOT_ITS_OBJECT`). Missing on entries from before
+    /// (and on an index 1.0.0 wrote again): those read as before, until `Vault::mark` notes them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head: Option<String>,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -100,6 +112,8 @@ pub struct Sealed {
     id: String,
     size: u64,
     mtime: u64,
+    /// What its entry notes of its header (`Entry::head`).
+    head: String,
 }
 
 impl Sealed {
@@ -123,13 +137,13 @@ impl Keys {
         let id = hex::encode(random(16));
         let out_path = shard(&self.objects, &id);
         let tmp = out_path.with_extension("part");
+        let base = random(20);
         let written = (|| -> Result<u64, String> {
             let mut out = {
                 let _turn = crate::fsx::one_at_a_time(&self.objects);
                 fs::create_dir_all(out_path.parent().unwrap_or(&self.objects)).map_err(|e| e.to_string())?;
                 fs::File::create(&tmp).map_err(|e| e.to_string())?
             };
-            let base = random(20);
             out.write_all(MAGIC).map_err(|e| e.to_string())?;
             out.write_all(&base).map_err(|e| e.to_string())?;
             out.write_all(&0u64.to_le_bytes()).map_err(|e| e.to_string())?;
@@ -173,7 +187,7 @@ impl Keys {
             let _ = fs::remove_file(&tmp);
             return Err(e.to_string());
         }
-        Ok(Sealed { id, size, mtime })
+        Ok(Sealed { id, size, mtime, head: hex::encode(&base[..HEAD_NOTED]) })
     }
 
     /// An object written but never put in the index (a failed edit, say): removed.
@@ -181,9 +195,9 @@ impl Keys {
         remove_either(&self.objects, &s.id);
     }
 
-    /// Decrypt `[start, end)` of object `id` (`size` long).
-    pub fn read_range(&self, id: &str, size: u64, start: u64, end: u64) -> Result<Vec<u8>, String> {
-        read_object(&self.key.0, &self.objects, id, size, start, end)
+    /// Decrypt `[start, end)` of the object an entry names (one taken from the vault while it was held).
+    pub fn read_range(&self, e: &Entry, start: u64, end: u64) -> Result<Vec<u8>, String> {
+        read_object(&self.key.0, &self.objects, e, start, end)
     }
 }
 
@@ -232,8 +246,10 @@ pub fn remove_either(dir: &Path, name: &str) {
     let _ = fs::remove_file(dir.join(name));
 }
 
-/// Decrypt `[start, end)` of object `id` in `objects`, `size` bytes long in the clear.
-fn read_object(key: &[u8; 32], objects: &Path, id: &str, size: u64, start: u64, end: u64) -> Result<Vec<u8>, String> {
+/// Decrypt `[start, end)` of the object entry `e` names in `objects`: refused when the entry noted its
+/// header and the file there has another (`NOT_ITS_OBJECT`).
+fn read_object(key: &[u8; 32], objects: &Path, e: &Entry, start: u64, end: u64) -> Result<Vec<u8>, String> {
+    let (id, size) = (e.id.as_str(), e.size);
     let end = end.min(size);
     if start >= end {
         return Ok(vec![]);
@@ -243,6 +259,9 @@ fn read_object(key: &[u8; 32], objects: &Path, id: &str, size: u64, start: u64, 
     f.read_exact(&mut head).map_err(|e| e.to_string())?;
     if &head[..4] != MAGIC {
         return Err("not a vault object".into());
+    }
+    if e.head.as_ref().is_some_and(|want| *want != hex::encode(&head[4..4 + HEAD_NOTED])) {
+        return Err(NOT_ITS_OBJECT.into());
     }
     let base = &head[4..24];
     let c = cipher(key);
@@ -285,8 +304,20 @@ fn now_ms() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
 }
 
-fn derive_kek(passphrase: &str, salt: &[u8], m: u32, t: u32, p: u32) -> Result<[u8; 32], String> {
-    quire_crypto::derive_key(passphrase.as_bytes(), salt, m, t, p)
+/// The key that wraps the data key, wiped when dropped.
+fn derive_kek(passphrase: &str, salt: &[u8], m: u32, t: u32, p: u32) -> Result<Zeroizing<[u8; 32]>, String> {
+    quire_crypto::derive_key(passphrase.as_bytes(), salt, m, t, p).map(Zeroizing::new)
+}
+
+/// The data key unwrapped (a copy that is wiped when dropped), into the array a vault keeps.
+fn unwrapped(kek: &[u8; 32], nonce: &[u8], wrapped: &[u8], wrong: &str) -> Result<DataKey, String> {
+    let plain = Zeroizing::new(cipher(kek).decrypt(nonce, wrapped, &[]).map_err(|_| wrong.to_string())?);
+    let mut key = DataKey([0u8; 32]);
+    if plain.len() != key.0.len() {
+        return Err(wrong.to_string());
+    }
+    key.0.copy_from_slice(&plain);
+    Ok(key)
 }
 
 /// Encrypt a small blob (index, library): nonce || ciphertext.
@@ -350,13 +381,20 @@ impl Vault {
         let wrapped = cipher(&kek).encrypt(&wrap_nonce, key.as_slice(), &[]).map_err(|e| e.to_string())?;
         let header = Header { version: 1, salt: hex::encode(&salt), m_cost: m, t_cost: t, p_cost: p, wrap_nonce: hex::encode(&wrap_nonce), wrapped_key: hex::encode(&wrapped), created: now_ms(), recovery_salt: None, recovery_nonce: None, recovery_wrapped: None };
         fs::write(dir.join("vault.json"), serde_json::to_vec_pretty(&header).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
-        let mut v = Vault { root: root.to_path_buf(), key: DataKey(key), index: Index::default(), by_rel: BTreeMap::new(), by_id: BTreeMap::new(), unsaved: false };
-        v.save_index()?;
+        let v = Vault { root: root.to_path_buf(), key: DataKey(key), index: Index::default(), by_rel: BTreeMap::new(), by_id: BTreeMap::new(), unsaved: false };
+        // Brand new: nothing on the drive for another device to have changed.
+        v.write_index()?;
         Ok(v)
     }
 
+    /// The header, its costs checked: it comes from the drive, unauthenticated, and costs beyond what
+    /// this app ever writes (a tampered file) would ask for terabytes of memory and kill the app.
     fn read_header(root: &Path) -> Result<Header, String> {
-        serde_json::from_slice(&fs::read(Self::dir(root).join("vault.json")).map_err(|_| "no vault in this folder".to_string())?).map_err(|e| e.to_string())
+        let header: Header = serde_json::from_slice(&fs::read(Self::dir(root).join("vault.json")).map_err(|_| "no vault in this folder".to_string())?).map_err(|e| e.to_string())?;
+        if header.m_cost > 1 << 20 || header.t_cost > 64 || header.p_cost > 16 {
+            return Err("the vault's header isn't one Quire wrote".into());
+        }
+        Ok(header)
     }
 
     fn write_header(root: &Path, header: &Header) -> Result<(), String> {
@@ -390,12 +428,8 @@ impl Vault {
             return Err("this vault has no recovery code".into());
         };
         let kek = derive_kek(&normalize_code(code), &hex::decode(salt).map_err(|e| e.to_string())?, header.m_cost, header.t_cost, header.p_cost)?;
-        let key_vec = cipher(&kek)
-            .decrypt(&hex::decode(nonce).map_err(|e| e.to_string())?, hex::decode(wrapped).map_err(|e| e.to_string())?.as_slice(), &[])
-            .map_err(|_| "recovery code is wrong".to_string())?;
-        let mut key = [0u8; 32];
-        key.copy_from_slice(&key_vec);
-        let mut v = Vault { root: root.to_path_buf(), key: DataKey(key), index: Index::default(), by_rel: BTreeMap::new(), by_id: BTreeMap::new(), unsaved: false };
+        let key = unwrapped(&kek, &hex::decode(nonce).map_err(|e| e.to_string())?, &hex::decode(wrapped).map_err(|e| e.to_string())?, "recovery code is wrong")?;
+        let mut v = Vault { root: root.to_path_buf(), key, index: Index::default(), by_rel: BTreeMap::new(), by_id: BTreeMap::new(), unsaved: false };
         v.load_index()?;
         Ok(v)
     }
@@ -417,23 +451,30 @@ impl Vault {
     }
 
     pub fn unlock(root: &Path, passphrase: &str) -> Result<Vault, String> {
-        let dir = Self::dir(root);
-        let header: Header = serde_json::from_slice(&fs::read(dir.join("vault.json")).map_err(|_| "no vault in this folder".to_string())?).map_err(|e| e.to_string())?;
+        let key = Self::passphrase_key(root, passphrase, "wrong passphrase")?;
+        let mut v = Vault { root: root.to_path_buf(), key, index: Index::default(), by_rel: BTreeMap::new(), by_id: BTreeMap::new(), unsaved: false };
+        v.load_index()?;
+        Ok(v)
+    }
+
+    /// The data key the passphrase unwraps from the header, or `wrong`.
+    fn passphrase_key(root: &Path, passphrase: &str, wrong: &str) -> Result<DataKey, String> {
+        let header = Self::read_header(root)?;
         let salt = hex::decode(&header.salt).map_err(|e| e.to_string())?;
-        // The header comes from the drive, unauthenticated: costs beyond what this app ever writes
-        // (a tampered file) would ask for terabytes of memory and kill the app.
-        if header.m_cost > 1 << 20 || header.t_cost > 64 || header.p_cost > 16 {
-            return Err("the vault's header isn't one Quire wrote".into());
-        }
         let kek = derive_kek(passphrase, &salt, header.m_cost, header.t_cost, header.p_cost)?;
         let wrap_nonce = hex::decode(&header.wrap_nonce).map_err(|e| e.to_string())?;
         let wrapped = hex::decode(&header.wrapped_key).map_err(|e| e.to_string())?;
-        let key_vec = cipher(&kek).decrypt(&wrap_nonce, wrapped.as_slice(), &[]).map_err(|_| "wrong passphrase".to_string())?;
-        let mut key = [0u8; 32];
-        key.copy_from_slice(&key_vec);
-        let mut v = Vault { root: root.to_path_buf(), key: DataKey(key), index: Index::default(), by_rel: BTreeMap::new(), by_id: BTreeMap::new(), unsaved: false };
-        v.load_index()?;
-        Ok(v)
+        unwrapped(&kek, &wrap_nonce, &wrapped, wrong)
+    }
+
+    /// Whether the passphrase is this vault's, asked of the header alone: the vault open here is not
+    /// opened a second time (that sweeps away objects a running Encrypt has not named yet).
+    pub fn check_passphrase(&self, passphrase: &str, wrong: &str) -> Result<(), String> {
+        let key = Self::passphrase_key(&self.root, passphrase, wrong)?;
+        if key.0 != self.key.0 {
+            return Err(wrong.to_string());
+        }
+        Ok(())
     }
 
     /// The raw data key, for the quick-unlock store on this machine.
@@ -453,12 +494,8 @@ impl Vault {
         if new.chars().count() < 12 {
             return Err("use a passphrase of at least 12 characters".into());
         }
+        self.check_passphrase(old, "current passphrase is wrong")?;
         let mut header = Self::read_header(&self.root)?;
-        let salt = hex::decode(&header.salt).map_err(|e| e.to_string())?;
-        let kek_old = derive_kek(old, &salt, header.m_cost, header.t_cost, header.p_cost)?;
-        let wrap_nonce = hex::decode(&header.wrap_nonce).map_err(|e| e.to_string())?;
-        let wrapped = hex::decode(&header.wrapped_key).map_err(|e| e.to_string())?;
-        cipher(&kek_old).decrypt(&wrap_nonce, wrapped.as_slice(), &[]).map_err(|_| "current passphrase is wrong".to_string())?;
         let new_salt = random(16);
         let kek_new = derive_kek(new, &new_salt, header.m_cost, header.t_cost, header.p_cost)?;
         let new_nonce = random(24);
@@ -512,7 +549,15 @@ impl Vault {
         Ok(())
     }
 
+    /// The index written, once the library is still the one this copy of the app opened (see
+    /// `fsx::session_check`): an index from memory written over one another device changed would
+    /// leave that device's files unnamed.
     fn save_index(&mut self) -> Result<(), String> {
+        crate::fsx::session_check(&self.root, || self.read_meta(crate::fsx::SESSION_DOC))?;
+        self.write_index()
+    }
+
+    fn write_index(&self) -> Result<(), String> {
         let dir = Self::dir(&self.root);
         let plain = serde_json::to_vec(&self.index).map_err(|e| e.to_string())?;
         let data = seal_small(&self.key.0, &plain, b"index");
@@ -647,7 +692,7 @@ impl Vault {
             remove_either(&self.objects_dir(), &s.id);
             return Err(format!("{rel} is already in the vault"));
         }
-        let e = Entry { id: s.id, rel: rel.to_string(), size: s.size, mtime: s.mtime };
+        let e = Entry { id: s.id, rel: rel.to_string(), size: s.size, mtime: s.mtime, head: Some(s.head) };
         let i = self.index.entries.len();
         self.by_rel.insert(e.rel.clone(), i);
         self.by_id.insert(e.id.clone(), i);
@@ -687,7 +732,45 @@ impl Vault {
     /// Decrypt `[start, end)` of an object. `end` is clamped to the size.
     pub fn read_range(&self, id: &str, start: u64, end: u64) -> Result<Vec<u8>, String> {
         let e = self.entry_by_id(id).ok_or("unknown object")?;
-        read_object(&self.key.0, &self.objects_dir(), id, e.size, start, end)
+        read_object(&self.key.0, &self.objects_dir(), e, start, end)
+    }
+
+    /// How many entries don't note their object's header yet (see `mark`).
+    pub fn unmarked(&self) -> usize {
+        self.index.entries.iter().filter(|e| e.head.is_none()).count()
+    }
+
+    /// The entries as an index 1.0.0 wrote them, their objects' headers not noted (for tests).
+    #[cfg(test)]
+    pub fn forget_marks(&mut self) {
+        for e in &mut self.index.entries {
+            e.head = None;
+        }
+        self.unsaved = true;
+    }
+
+    /// The ids of the entries that don't note their object's header yet.
+    pub fn unmarked_ids(&self) -> Vec<String> {
+        self.index.entries.iter().filter(|e| e.head.is_none()).map(|e| e.id.clone()).collect()
+    }
+
+    /// An entry from before entries noted their object's header (`Entry::head`) given it, read from the
+    /// object as it is now (written with `flush`). `Ok(false)`: nothing to do (noted already, or the
+    /// entry is gone); an error: its object can't be read (missing, or not an object).
+    pub fn mark(&mut self, id: &str) -> Result<bool, String> {
+        let Some(&i) = self.by_id.get(id) else { return Ok(false) };
+        if self.index.entries[i].head.is_some() {
+            return Ok(false);
+        }
+        let mut f = open_either(&self.objects_dir(), id).map_err(|e| e.to_string())?;
+        let mut head = [0u8; 4 + HEAD_NOTED];
+        f.read_exact(&mut head).map_err(|e| e.to_string())?;
+        if &head[..4] != MAGIC {
+            return Err("not a vault object".into());
+        }
+        self.index.entries[i].head = Some(hex::encode(&head[4..]));
+        self.unsaved = true;
+        Ok(true)
     }
 
     pub fn read_all(&self, id: &str) -> Result<Vec<u8>, String> {
@@ -695,29 +778,36 @@ impl Vault {
         self.read_range(id, 0, size)
     }
 
-    /// Decrypt an object to a plaintext file (export, or leaving vault mode).
+    /// Decrypt an object to a plaintext file (export, or leaving vault mode). Written as a .part file,
+    /// brought to the disk and then renamed: a failure leaves no part behind, and a file whose vault is
+    /// deleted next is on the disk by then.
     pub fn export(&self, id: &str, dest: &Path) -> Result<(), String> {
         let e = self.entry_by_id(id).ok_or("unknown object")?.clone();
         if let Some(p) = dest.parent() {
             fs::create_dir_all(p).map_err(|e| e.to_string())?;
         }
         let tmp = dest.with_extension(format!("{}.part", dest.extension().map(|x| x.to_string_lossy().into_owned()).unwrap_or_default()));
-        let mut out = fs::File::create(&tmp).map_err(|e| e.to_string())?;
-        let mut pos = 0u64;
-        while pos < e.size {
-            let chunk = self.read_range(&e.id, pos, pos + 8 * CHUNK as u64)?;
-            if chunk.is_empty() {
-                break;
+        let written = (|| -> Result<(), String> {
+            let mut out = fs::File::create(&tmp).map_err(|e| e.to_string())?;
+            let mut pos = 0u64;
+            while pos < e.size {
+                let chunk = self.read_range(&e.id, pos, pos + 8 * CHUNK as u64)?;
+                if chunk.is_empty() {
+                    break;
+                }
+                out.write_all(&chunk).map_err(|e| e.to_string())?;
+                pos += chunk.len() as u64;
             }
-            out.write_all(&chunk).map_err(|e| e.to_string())?;
-            pos += chunk.len() as u64;
+            out.flush().map_err(|e| e.to_string())?;
+            let _ = out.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_millis(e.mtime));
+            out.sync_all().map_err(|e| e.to_string())
+        })();
+        if let Err(err) = written.and_then(|_| fs::rename(&tmp, dest).map_err(|e| e.to_string())) {
+            let _ = fs::remove_file(&tmp);
+            return Err(err);
         }
-        out.flush().map_err(|e| e.to_string())?;
-        drop(out);
-        if let Ok(f) = fs::File::options().write(true).open(&tmp) {
-            let _ = f.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_millis(e.mtime));
-        }
-        fs::rename(&tmp, dest).map_err(|e| e.to_string())
+        crate::fsx::sync_dir(dest);
+        Ok(())
     }
 
     /* ---------- encrypted metadata (library, history, cache) ---------- */
@@ -982,7 +1072,7 @@ mod tests {
             let e = v.commit(s, &format!("s{n}.bin")).unwrap();
             assert_eq!(e.size, len as u64);
             assert_eq!(v.read_all(&e.id).unwrap(), data, "length {len}");
-            assert_eq!(keys.read_range(&e.id, e.size, 0, e.size).unwrap(), data);
+            assert_eq!(keys.read_range(&e, 0, e.size).unwrap(), data);
             if len > 10 {
                 assert_eq!(v.read_range(&e.id, 3, 9).unwrap(), &data[3..9]);
             }
@@ -1152,6 +1242,38 @@ mod tests {
         assert!(!v.object_path(&stray).exists(), "an object never named goes");
         assert_eq!(v.read_all(&named).unwrap(), b"named");
         assert!(v.read_meta_records(PENDING).unwrap().is_empty(), "the note is cleared");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn the_passphrase_is_checked_without_opening_the_vault_again() {
+        let root = tmp("check");
+        let pass = "a long enough passphrase";
+        let v = Vault::create(&root, pass).unwrap();
+        // An object Encrypt has sealed and not named yet: opening the vault again would sweep it.
+        let s = v.keys().seal_stream(&mut &b"waiting"[..], 1).unwrap();
+        v.note_pending(s.id()).unwrap();
+        assert_eq!(v.check_passphrase("not the passphrase", "wrong").unwrap_err(), "wrong");
+        v.check_passphrase(pass, "wrong").unwrap();
+        v.change_passphrase(pass, "another long passphrase").unwrap();
+        assert!(v.object_path(s.id()).exists(), "the waiting object is still there");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_header_asking_for_more_than_quire_ever_writes_is_refused() {
+        let root = tmp("costs");
+        let pass = "a long enough passphrase";
+        let v = Vault::create(&root, pass).unwrap();
+        let code = v.set_recovery_code().unwrap();
+        drop(v);
+        let file = Vault::dir(&root).join("vault.json");
+        let mut header: serde_json::Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+        header["m_cost"] = serde_json::json!(1u64 << 30);
+        fs::write(&file, serde_json::to_vec(&header).unwrap()).unwrap();
+        for e in [Vault::unlock(&root, pass).err().unwrap(), Vault::unlock_with_recovery(&root, &code).err().unwrap()] {
+            assert!(e.contains("isn't one Quire wrote"), "{e}");
+        }
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -1328,5 +1450,117 @@ mod fixture {
             std::fs::remove_file(&f.path).unwrap();
         }
         eprintln!("fixture vault with {} entries at {}", v.entries().len(), root.display());
+    }
+}
+
+#[cfg(test)]
+mod binding_tests {
+    use super::*;
+
+    fn tmp(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("ms-vault-bind-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    /// Two files of one size, in the vault.
+    fn two(root: &Path, v: &mut Vault) -> (Entry, Entry) {
+        fs::write(root.join("a.bin"), [1u8; 1000]).unwrap();
+        fs::write(root.join("b.bin"), [2u8; 1000]).unwrap();
+        (v.add_file(&root.join("a.bin"), "a.bin").unwrap(), v.add_file(&root.join("b.bin"), "b.bin").unwrap())
+    }
+
+    /// Each object's file put in the other's place on the drive.
+    fn swap(v: &Vault, a: &Entry, b: &Entry) {
+        let (pa, pb) = (v.object_path(&a.id), v.object_path(&b.id));
+        let t = pa.with_extension("swap");
+        fs::rename(&pa, &t).unwrap();
+        fs::rename(&pb, &pa).unwrap();
+        fs::rename(&t, &pb).unwrap();
+    }
+
+    /// The entries as an index 1.0.0 wrote them: no `head`.
+    fn as_released(v: &mut Vault) {
+        v.forget_marks();
+        v.flush().unwrap();
+        let plain = open_small(&v.key.0, &fs::read(Vault::dir(&v.root).join("index.enc")).unwrap(), b"index").unwrap();
+        assert!(!String::from_utf8(plain).unwrap().contains("head"), "written without the field");
+    }
+
+    #[test]
+    fn two_objects_of_one_size_swapped_on_the_drive_are_both_refused() {
+        let root = tmp("swap");
+        let mut v = Vault::create(&root, "a long enough passphrase").unwrap();
+        let (a, b) = two(&root, &mut v);
+        assert!(a.head.as_ref().is_some_and(|h| h.len() == 2 * HEAD_NOTED) && a.head != b.head, "noted as each is sealed");
+        swap(&v, &a, &b);
+        for e in [&a, &b] {
+            assert_eq!(v.read_all(&e.id).unwrap_err(), NOT_ITS_OBJECT);
+            assert_eq!(v.keys().read_range(e, 0, 10).unwrap_err(), NOT_ITS_OBJECT);
+            assert_eq!(v.export(&e.id, &root.join("out").join(&e.rel)).unwrap_err(), NOT_ITS_OBJECT);
+        }
+        // Put back, both read again; a damaged chunk is still "corrupted".
+        swap(&v, &a, &b);
+        assert_eq!(v.read_all(&a.id).unwrap(), [1u8; 1000]);
+        let p = v.object_path(&b.id);
+        let mut raw = fs::read(&p).unwrap();
+        raw[OBJ_HEADER + 5] ^= 1;
+        fs::write(&p, raw).unwrap();
+        assert_eq!(v.read_all(&b.id).unwrap_err(), "object is corrupted");
+        drop(v);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn an_unmarked_entry_reads_as_before_until_it_is_marked() {
+        let root = tmp("unmarked");
+        let pass = "a long enough passphrase";
+        let mut v = Vault::create(&root, pass).unwrap();
+        let (a, b) = two(&root, &mut v);
+        as_released(&mut v);
+        drop(v);
+        // An index as 1.0.0 writes it loads, and is saved again as it is.
+        let mut v = Vault::unlock(&root, pass).unwrap();
+        assert_eq!(v.unmarked(), 2);
+        v.rename("a.bin", "x/a.bin").unwrap();
+        v.flush().unwrap();
+        drop(v);
+        let mut v = Vault::unlock(&root, pass).unwrap();
+        assert_eq!((v.unmarked(), v.entry_by_rel("x/a.bin").map(|e| e.id.clone())), (2, Some(a.id.clone())));
+        assert_eq!(v.read_all(&a.id).unwrap(), [1u8; 1000]);
+        // Marked: noted from the objects as they are, then kept.
+        assert_eq!((v.mark(&a.id), v.mark(&b.id), v.mark(&a.id), v.mark("gone")), (Ok(true), Ok(true), Ok(false), Ok(false)));
+        assert_eq!(v.unmarked(), 0);
+        assert_eq!(v.entry_by_id(&a.id).unwrap().head, a.head);
+        v.flush().unwrap();
+        drop(v);
+        let v = Vault::unlock(&root, pass).unwrap();
+        assert_eq!(v.unmarked(), 0);
+        swap(&v, &a, &b);
+        assert_eq!(v.read_all(&a.id).unwrap_err(), NOT_ITS_OBJECT);
+        drop(v);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn the_mark_survives_a_rename_and_a_folder_move() {
+        let root = tmp("follows");
+        let pass = "a long enough passphrase";
+        let mut v = Vault::create(&root, pass).unwrap();
+        let (a, b) = two(&root, &mut v);
+        v.rename("a.bin", "Trip/a.bin").unwrap();
+        v.rename("b.bin", "Trip/b.bin").unwrap();
+        assert_eq!(v.rename_prefix("Trip", "Trips/2026").unwrap(), 2);
+        v.flush().unwrap();
+        drop(v);
+        let v = Vault::unlock(&root, pass).unwrap();
+        assert_eq!(v.entry_by_rel("Trips/2026/a.bin").unwrap().head, a.head);
+        assert_eq!(v.entry_by_rel("Trips/2026/b.bin").unwrap().head, b.head);
+        assert_eq!(v.unmarked(), 0);
+        swap(&v, &a, &b);
+        assert_eq!(v.read_all(&b.id).unwrap_err(), NOT_ITS_OBJECT);
+        drop(v);
+        let _ = fs::remove_dir_all(&root);
     }
 }

@@ -1,7 +1,7 @@
 {
   "name": "quire",
   "private": true,
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Sort, rate and browse photos and videos on an external volume",
   "type": "module",
   "scripts": {
@@ -10,6 +10,7 @@
     "preview": "vite preview",
     "tauri": "tauri",
     "test": "vitest run",
+    "lint": "eslint src",
     "icon": "node scripts/app-icon.mjs",
     "engine": "node scripts/engine.mjs",
     "sidecar": "node scripts/sidecar.mjs",
@@ -42,9 +43,12 @@
     "@types/react": "^19.1.8",
     "@types/react-dom": "^19.1.6",
     "@vitejs/plugin-react": "^4.5.0",
+    "eslint": "^10.16.0",
+    "eslint-plugin-react-hooks": "^7.1.1",
     "jsdom": "^25.0.1",
     "playwright-core": "1.64.1",
     "typescript": "~5.8.3",
+    "typescript-eslint": "^8.75.0",
     "vite": "^6.3.5",
     "vitest": "^5.0.5"
   }

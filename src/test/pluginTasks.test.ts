@@ -2,7 +2,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { Album, MediaItem } from "../lib/types";
 import type { PluginInfo } from "../plugins/types";
 
-const calls = vi.hoisted(() => ({ scan: [] as string[], read: [] as string[] }));
+const calls = vi.hoisted(() => ({ scan: [] as string[], read: [] as string[], cancels: 0, finishRun: null as null | (() => void) }));
 
 const page = (name: string): MediaItem =>
   ({ key: `Albums/Book/${name}.png`, primary: `/vol/Albums/Book/${name}.png`, files: [`/vol/Albums/Book/${name}.png`], kind: "image", name, dir: "Albums/Book", size: 1, modified: 0, hasRaw: false, hasVideo: false }) as MediaItem;
@@ -13,6 +13,8 @@ vi.mock("../lib/api", () => ({
       calls.scan.push(dir);
       return [page("10"), page("2"), page("1")];
     }),
+    pluginEngineRun: vi.fn(() => new Promise((resolve) => (calls.finishRun = () => resolve({ pngBase64: null, width: 0, height: 0, result: null, seconds: 0 })))),
+    engineCancel: vi.fn(async () => void (calls.cancels += 1)),
     readMediaImage: vi.fn(async (_root: string, path: string) => {
       calls.read.push(path);
       return new ArrayBuffer(4);
@@ -112,6 +114,22 @@ describe("tasks", () => {
     usePlugins.getState().clearRuntime("demo");
     expect(usePlugins.getState().tasks).toEqual([]);
     registerFrame("demo", null);
+  });
+
+  it("stops a plugin's own engine run on Cancel, and only while it runs", async () => {
+    const p = plugin(["media:read", "engine"]);
+    useStore.setState({ allItems: [page("run")] } as never);
+    await dispatch(p, "ui.progress", { id: "job", task: { label: "Cleaning", done: 0, total: 1 } });
+    // Nothing of its own running: Cancel only tells the plugin.
+    cancelTask("demo", "job");
+    expect(calls.cancels).toBe(0);
+    const run = dispatch(p, "engine.run", { itemKey: "Albums/Book/run.png" });
+    cancelTask("demo", "job");
+    expect(calls.cancels).toBe(1);
+    calls.finishRun!();
+    await run;
+    cancelTask("demo", "job");
+    expect(calls.cancels).toBe(1);
   });
 
   it("pauses a job the plugin says can pause, and says why for one that can't", async () => {

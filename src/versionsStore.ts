@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { create } from "zustand";
 import { api } from "./lib/api";
+import { onLibrary } from "./lib/libraryEvents";
 import { steppedJob } from "./lib/jobs";
 import { useStore } from "./store";
 import { usePlugins } from "./plugins/store";
@@ -31,6 +32,13 @@ export const useVersions = create<VersionsStore>((set, get) => ({
     set({ links: doc?.links ?? {}, linksFor: root });
   },
 }));
+
+// Where a version and its original are, for Info: the backend follows them; gone for good, read again.
+onLibrary({
+  name: "Versions",
+  moved: ({ pairs, root }) => root && api.versionsFollow(root, pairs),
+  forgotten: () => useVersions.getState().load(true),
+});
 
 /** Each version with the picture it was made from, by fingerprint, as the duplicate check pairs them. */
 export function versionPairs(links: Record<string, VersionLink>): { made: string; from: string; note: string }[] {

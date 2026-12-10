@@ -2,6 +2,7 @@ import { create } from "zustand";
 import { debounced } from "../lib/pending";
 import { api, canThumb, mediaUrl, thumbUrl } from "../lib/api";
 import { base64 } from "../lib/base64";
+import { onLibrary } from "../lib/libraryEvents";
 import { useStore, type Screen } from "../store";
 import { useTags } from "../tagsStore";
 import { usePeople } from "../peopleStore";
@@ -9,6 +10,7 @@ import { useArtists } from "../artistsStore";
 import { AssetCache, drawPage, fontsReady } from "./render";
 import { BOARD_MAX, DEFAULT_BACKGROUND, EMPTY_LIBRARY, PIN_BOARD, blobsOf, blobsOfBanner, migrated, newId, pageOf, type Banner, type BannerSticker, type CustomSticker, type Layer, type ScrapDoc, type ScrapLibrary, type StickerSource, type Target } from "./model";
 import { steppedJob } from "../lib/jobs";
+import { goneKey } from "../home/board";
 import type { MediaItem } from "../lib/types";
 
 /**
@@ -89,10 +91,23 @@ interface ScrapState {
   removeBoard(id: string): Promise<void>;
   /** Pictures moved (`move` gives where a key went, else null): stickers' sources and the pictures boards point at follow. */
   follow(move: (key: string) => string | null): void;
+  /**
+   * Pictures gone for good: a board's layer pointing at one goes (a copy of it on the board stays,
+   * as its own picture), and a cut-out no longer names it as where it was cut from.
+   */
+  forget(gone: (key: string) => boolean): void;
 }
 
 let loadedFor: string | null = null;
+/** The library whose scrapbooks could not be read was already said so. */
+let toldFor: string | null = null;
 const urls = new Map<string, string>();
+
+/** The object URLs let go: the pictures were another library's. */
+function dropUrls() {
+  for (const u of urls.values()) URL.revokeObjectURL(u);
+  urls.clear();
+}
 
 /** Object URLs of the scrapbooks' pictures, read once. */
 export async function blobUrl(name: string): Promise<string> {
@@ -113,7 +128,9 @@ export const knownUrl = (name: string): string | null => urls.get(name) ?? null;
 async function itemUrl(key: string): Promise<string | null> {
   const s = useStore.getState();
   const it = s.allItems.find((i) => i.key === key);
-  if (!it || !s.root) return null;
+  // In the trash it is not shown (it comes back when it is restored).
+  const trash = s.library?.trashDir.replace(/\/+$/, "");
+  if (!it || !s.root || (trash && (key === trash || key.startsWith(`${trash}/`)))) return null;
   return canThumb(it) ? thumbUrl(s.root, it, 1600) : mediaUrl(it);
 }
 
@@ -162,16 +179,30 @@ export async function exportCover(doc: ScrapDoc, target: Target): Promise<void> 
 const scrapSave = debounced("scrapbook", 300, async (root) => {
   // The scrapbooks of the library they were loaded for: never written into one opened since.
   const lib = useScrapbook.getState().lib;
-  if (lib && loadedFor === root) await api.scrapbookSave(root, lib).catch((e) => useStore.getState().toast(`Could not save the scrapbooks: ${String(e)}`, "error"));
-});
+  if (lib && loadedFor === root) await api.scrapbookSave(root, lib);
+}, "The scrapbooks");
 function persist(_lib: ScrapLibrary) {
   if (loadedFor) scrapSave.schedule(loadedFor);
 }
+
+// A sticker remembers the picture it was cut from, and a board the library's pictures it points at:
+// they follow them, and a board lets go of pictures gone for good.
+onLibrary({
+  name: "The scrapbook",
+  async moved({ move, here }) {
+    await useScrapbook.getState().load();
+    if (here()) useScrapbook.getState().follow(move);
+  },
+  forgotten: ({ gone }) => useScrapbook.getState().forget(gone),
+});
+
 // Another library: its own scrapbooks, read when asked for.
 useStore.subscribe((s, prev) => {
   if (s.root !== prev.root && loadedFor !== s.root) {
     scrapSave.cancel();
     loadedFor = null;
+    toldFor = null;
+    dropUrls();
     useScrapbook.setState({ lib: null });
   }
 });
@@ -192,7 +223,7 @@ const boardKeep = debounced("board", 400, async (root) => {
   scrapSave.schedule(root);
   await scrapSave.flush();
   void import("@tauri-apps/api/event").then(({ emit }) => emit("board-saved", doc)).catch(() => {});
-});
+}, "The board");
 function keepBoard(doc: ScrapDoc) {
   if (doc.kind === "board" && loadedFor) boardKeep.schedule(loadedFor);
 }
@@ -274,7 +305,15 @@ export const useScrapbook = create<ScrapState>((set, get) => ({
     const root = useStore.getState().root;
     if (!root) return EMPTY_LIBRARY;
     if (loadedFor === root && get().lib) return get().lib!;
-    const raw = (await api.scrapbookLoad(root).catch(() => null)) as Partial<ScrapLibrary> | null;
+    let failed: unknown = null;
+    const raw = (await api.scrapbookLoad(root).catch((e) => ((failed = e ?? new Error("unreadable")), null))) as Partial<ScrapLibrary> | null;
+    if (useStore.getState().root !== root) return EMPTY_LIBRARY;
+    // Unread stays unread (`loadedFor` unset, so nothing is saved): an empty one would be written over it.
+    if (failed) {
+      if (toldFor !== root) useStore.getState().toast(`The scrapbooks couldn't be read: ${String(failed)}`, "error");
+      toldFor = root;
+      return EMPTY_LIBRARY;
+    }
     // Each page as it is kept now (see `migrated`).
     const books = Object.fromEntries(Object.entries(raw?.books ?? {}).map(([id, doc]) => [id, migrated(doc)]));
     const lib: ScrapLibrary = { ...EMPTY_LIBRARY, ...(raw ?? {}), books, stickers: raw?.stickers ?? [], banners: raw?.banners ?? {} };
@@ -287,6 +326,9 @@ export const useScrapbook = create<ScrapState>((set, get) => ({
     const root = useStore.getState().root;
     if (!root) throw new Error("no folder is open");
     await api.scrapbookBlobPut(root, name, await base64(blob));
+    // A picture put again under a name: the URL made before is let go.
+    const old = urls.get(name);
+    if (old) URL.revokeObjectURL(old);
     urls.set(name, URL.createObjectURL(blob));
     const e = get().editing;
     if (e) set({ editing: { ...e, added: [...e.added, name] } });
@@ -532,6 +574,36 @@ export const useScrapbook = create<ScrapState>((set, get) => ({
     // The board being made follows too.
     const e = get().editing;
     if (e) set({ editing: { ...e, doc: photos(e.doc) } });
+  },
+
+  forget(gone) {
+    const lib = get().lib;
+    if (!lib) return;
+    // A link to a picture that is gone has nothing to show: its layer goes. A copy kept on the board stays, as the copy.
+    const linked = (l: Layer) => l.type === "photo" && !!l.item && goneKey(gone, l.item);
+    const photos = (doc: ScrapDoc): ScrapDoc => {
+      if (!doc.layers.some(linked)) return doc;
+      return { ...doc, layers: doc.layers.flatMap((l): Layer[] => (!linked(l) ? [l] : l.type === "photo" && l.blob ? [{ ...l, item: undefined }] : [])) };
+    };
+    const books = Object.fromEntries(Object.entries(lib.books).map(([id, doc]) => [id, photos(doc)]));
+    const stickers = lib.stickers.map((st) => {
+      if (!st.source || !goneKey(gone, st.source)) return st;
+      const { source: _gone, ...rest } = st;
+      void _gone;
+      return rest;
+    });
+    const same = Object.keys(books).every((id) => books[id] === lib.books[id]) && stickers.every((st, i) => st === lib.stickers[i]);
+    if (!same) {
+      const next = { ...lib, books, stickers };
+      set({ lib: next });
+      persist(next);
+    }
+    // The board being made too.
+    const e = get().editing;
+    if (e) {
+      const doc = photos(e.doc);
+      if (doc !== e.doc) set({ editing: { ...e, doc, selected: doc.layers.some((l) => l.id === e.selected) ? e.selected : null, many: e.many.filter((id) => doc.layers.some((l) => l.id === id)) } });
+    }
   },
 
   removeSticker(id) {

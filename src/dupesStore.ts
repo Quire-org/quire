@@ -1,5 +1,5 @@
 import { create } from "zustand";
-import { startJob } from "./lib/jobs";
+import { startJob, steppedJob } from "./lib/jobs";
 import { api, mediaUrl, rawPreviewUrl } from "./lib/api";
 import {
   cacheValid,
@@ -25,6 +25,10 @@ import { setView, view } from "./lib/views";
 import { useVersions, versionPairs } from "./versionsStore";
 import { seriesIndex } from "./lib/series";
 import { inTarget } from "./lib/filing";
+import { identityOf } from "./lib/reconcile";
+import { debounced } from "./lib/pending";
+import { onLibrary } from "./lib/libraryEvents";
+import { has } from "./lib/moves";
 
 type Scope = "all" | "unsorted" | string;
 export type Sensitivity = keyof typeof SENSITIVITY;
@@ -76,6 +80,8 @@ interface DupesState {
   ignored: IgnoredGroup[];
   /** Fingerprint cache from .quire.cache.json (also tells which files are known unique). */
   cache: SigCache;
+  /** Bumped as pictures are looked at outside a scan (`lookAt`): what is worked out from the cache, which is filled in place, is made again. */
+  looked: number;
   cacheRoot: string | null;
   /** Items the scan would cover, kept for the estimate. */
   candidates: MediaItem[];
@@ -112,7 +118,7 @@ interface DupesState {
  * A picture's (or video's) fingerprint and, for a picture, its looks, into `cache` unless it has
  * them for the file as it is: what the duplicate check, and the series Sort suggests, compare.
  */
-export async function signItem(item: MediaItem, cache: SigCache): Promise<void> {
+async function signItem(item: MediaItem, cache: SigCache): Promise<void> {
   const c: SigCache[string] = cacheValid(cache[item.key], item) ? cache[item.key] : { size: item.size, modified: item.modified };
   if (!c.fp) {
     try {
@@ -159,6 +165,51 @@ export function versionHints(): VersionHint[] {
 }
 
 /** The items that are versions linked to their pictures, by what they are called, as hints for their badge. */
+let looking = false;
+
+/**
+ * The pictures among `items` the duplicate check hasn't looked at, looked at (their looks into its
+ * cache, once each): for what suggests from how pictures look outside a scan (series in Sort, an
+ * album in two languages). A job in Activity (pause, stop); one at a time, and not while the
+ * duplicate check runs: `looked` is bumped as it goes and when it ends, so whoever waits asks again.
+ * A picture that couldn't be read is not tried again until its file changes. True when every one of
+ * them has been looked at; false when it didn't start, or was stopped.
+ */
+export async function lookAt(items: MediaItem[], what: { title: string; source: string }): Promise<boolean> {
+  const root = useStore.getState().root;
+  if (looking || !root) return false;
+  await useDupes.getState().loadCache();
+  const ds = useDupes.getState();
+  if (looking || ds.running || ds.cacheRoot !== root) return false;
+  const cache = ds.cache;
+  const todo = items.filter((i) => i.kind !== "video" && !(cacheValid(cache[i.key], i) && (cache[i.key].image || cache[i.key].error)));
+  if (!todo.length) return true;
+  looking = true;
+  let done = 0;
+  const bump = () => useDupes.setState({ looked: useDupes.getState().looked + 1 });
+  const { job, gate } = steppedJob({ title: what.title, source: what.source, total: todo.length });
+  const save = () => api.saveCache(root, { version: CACHE_VERSION, sigs: cache, ignored: useDupes.getState().ignored, matched: useDupes.getState().matched }).catch(() => {});
+  try {
+    for (let k = 0; k < todo.length; k++) {
+      if (!(await gate.pass()) || useStore.getState().root !== root || useDupes.getState().running) break;
+      const it = todo[k];
+      job.update({ done: k, detail: `${k + 1} of ${todo.length}: ${it.name}`, items: [{ key: it.key, name: it.name }] });
+      await signItem(it, cache);
+      done = k + 1;
+      if (k % 25 === 24) {
+        bump();
+        await save();
+      }
+    }
+    await save();
+  } finally {
+    job.finish();
+    looking = false;
+    bump();
+  }
+  return done === todo.length;
+}
+
 export function linkedHints(links: Record<string, VersionLink>, cache: SigCache): VersionHint[] {
   if (!Object.keys(links).length) return [];
   const byNote = new Map<string, string[]>();
@@ -199,7 +250,23 @@ function savedVersionChecks(): string[] {
   }
 }
 
-export const CACHE_VERSION = 1;
+const CACHE_VERSION = 1;
+
+/**
+ * The cache written a moment after the last change (a bulk move writes it once, not once a file),
+ * and kept to be tried again when it can't be: the fingerprints could be made again, but pairs said
+ * not to be duplicates (`ignored`) couldn't.
+ */
+const cacheSave = debounced(
+  "cache",
+  1000,
+  async (root) => {
+    const ds = useDupes.getState();
+    if (ds.cacheRoot !== root) return;
+    await api.saveCache(root, { version: CACHE_VERSION, sigs: ds.cache, ignored: ds.ignored, matched: ds.matched });
+  },
+  "The duplicate check's cache",
+);
 
 /**
  * The groups of the last match, by item key, and what they were matched from: shown again at once
@@ -272,6 +339,88 @@ export interface IgnoredGroup {
  */
 const gone = new Set<string>();
 const alive = (entries: DupeEntry[]) => (gone.size ? entries.filter((e) => !gone.has(e.item.key)) : entries);
+
+/** Files back where they were (Undo, Restore from the trash), or moved onto a key trashed from here: matched again. */
+function backAgain(keys: string[]) {
+  if (!gone.size) return;
+  for (const to of keys) {
+    gone.delete(to);
+    // A folder brought back (an album restored): what was trashed from under it too.
+    for (const k of gone) if (k.startsWith(`${to}/`)) gone.delete(k);
+  }
+}
+
+/**
+ * Of copies said to be exact (by a fingerprint of parts of each file), those the same as `keep` byte
+ * for byte, read whole. A backend without the check (or a file that can't be read) confirms none.
+ */
+export async function sameBytes(keep: MediaItem, copies: MediaItem[]): Promise<MediaItem[]> {
+  const out: MediaItem[] = [];
+  for (const c of copies)
+    if (
+      (await Promise.resolve()
+        .then(() => api.filesIdentical(keep.primary, c.primary))
+        .catch(() => false)) === true
+    )
+      out.push(c);
+  return out;
+}
+
+/**
+ * Copies about to be trashed for the one kept: what they carry is taken over by it, else it goes
+ * when the trash is emptied. The highest rating; the source, the artist and a place in a series
+ * when it has none; whoever is said to be in them; the tags it lacks (not a bucket's, which says
+ * where a file is). What was carried, for the line that says so.
+ */
+export async function carryOnto(keeper: MediaItem, copies: MediaItem[]): Promise<string[]> {
+  const lib = useStore.getState().library;
+  if (!lib || !copies.length) return [];
+  const keys = copies.map((c) => c.key);
+  const carried: string[] = [];
+  const rated = [keeper, ...copies].map((i) => lib.ratings[i.key]).filter((r): r is number => r != null);
+  if (rated.length && Math.max(...rated) !== lib.ratings[keeper.key]) {
+    useStore.getState().setRating(keeper, Math.max(...rated));
+    carried.push("rating");
+  }
+  // Its source and series place, in one change to the library.
+  const now = useStore.getState().library!;
+  const source = now.sources?.[keeper.key] ? undefined : keys.map((k) => now.sources?.[k]).find((x) => x != null);
+  const placed = (k: string) => !!now.series?.some((list) => list.includes(k));
+  const place = placed(keeper.key) ? undefined : keys.find(placed);
+  if (source || place) {
+    useStore.setState({
+      library: {
+        ...now,
+        // Kept with its identity, as a source given in the app is, so it follows a move.
+        ...(source ? { sources: { ...now.sources, [keeper.key]: source }, ids: { ...now.ids, [keeper.key]: now.ids?.[keeper.key] ?? identityOf(keeper) } } : {}),
+        ...(place ? { series: now.series!.map((list) => list.map((k) => (k === place ? keeper.key : k))) } : {}),
+      },
+    });
+    void useStore.getState().saveLibrary();
+    if (source) carried.push("source");
+    if (place) carried.push("place in a series");
+  }
+  const [{ useArtists }, { usePeople }, { useTags, tagKeysFor, typeOf }] = await Promise.all([import("./artistsStore"), import("./peopleStore"), import("./tagsStore")]);
+  const doc = await useArtists.getState().load().catch(() => null);
+  const artist = doc && !doc.items[keeper.key]?.length ? keys.map((k) => doc.items[k]?.[0]).find((x) => x != null) : undefined;
+  if (artist) {
+    useArtists.getState().assign([keeper.key], artist);
+    carried.push("artist");
+  }
+  await usePeople.getState().load().catch(() => null);
+  if (usePeople.getState().carryPeople(keys, keeper.key)) carried.push("people");
+  await useTags.getState().load();
+  const d = useTags.getState().data;
+  if (d) {
+    const places = new Set(d.places ?? []);
+    const tagsOf = (k: string) => d.tags[tagKeysFor([k])[0]] ?? [];
+    const have = new Set(tagsOf(keeper.key));
+    const add = [...new Set(keys.flatMap(tagsOf))].filter((t) => !have.has(t) && !places.has(typeOf(t)));
+    for (const t of add) useTags.getState().setTag([keeper.key], t, true);
+    if (add.length) carried.push("tags");
+  }
+  return carried;
+}
 
 export function withoutIgnored(groups: DupeGroup[], ignored: IgnoredGroup[] | undefined, fpOf: (key: string) => string | undefined): DupeGroup[] {
   // A series is kept whole on purpose: a group that is one is no duplicate.
@@ -447,6 +596,7 @@ export const useDupes = create<DupesState>((set, get) => ({
   paused: false,
   ignored: [],
   cache: {},
+  looked: 0,
   cacheRoot: null,
   matchingCache: null,
   matched: null,
@@ -582,7 +732,7 @@ export const useDupes = create<DupesState>((set, get) => ({
       .filter((g) => g.keys.length > 1);
     if (!dropped && JSON.stringify(ignored) === JSON.stringify(ds.ignored)) return;
     set({ ignored, matched: null });
-    await api.saveCache(root, { version: CACHE_VERSION, sigs: cache, ignored, matched: null }).catch(() => {});
+    cacheSave.schedule(root);
   },
 
   cancel() {
@@ -600,7 +750,7 @@ export const useDupes = create<DupesState>((set, get) => ({
     const ignored = [...get().ignored, entry];
     set({ ignored, groups: get().groups.filter((g) => g.id !== group.id) });
     const root = useStore.getState().root;
-    if (root) void api.saveCache(root, { version: CACHE_VERSION, sigs: get().cache, ignored, matched: get().matched }).catch(() => {});
+    if (root) cacheSave.schedule(root);
   },
 
   unignore(group) {
@@ -608,14 +758,14 @@ export const useDupes = create<DupesState>((set, get) => ({
     set({ ignored });
     get().rematch();
     const root = useStore.getState().root;
-    if (root) void api.saveCache(root, { version: CACHE_VERSION, sigs: get().cache, ignored, matched: get().matched }).catch(() => {});
+    if (root) cacheSave.schedule(root);
   },
 
   clearIgnored() {
     set({ ignored: [] });
     get().rematch();
     const root = useStore.getState().root;
-    if (root) void api.saveCache(root, { version: CACHE_VERSION, sigs: get().cache, ignored: [], matched: get().matched }).catch(() => {});
+    if (root) cacheSave.schedule(root);
   },
 
   rematch() {
@@ -865,4 +1015,43 @@ useStore.subscribe((s, p) => {
   const d = useDupes.getState();
   if (d.running) d.cancel();
   useDupes.setState({ groups: [], entries: [], candidates: [], estimate: emptyEstimate, scanned: 0, cache: {}, cacheRoot: null, ignored: [], matched: null, matchingCache: null });
+});
+
+// Files moved: their fingerprints, the pairs said not to be duplicates and the folders looked in go
+// with them. Gone for good: their fingerprints go.
+onLibrary({
+  name: "Duplicates",
+  async moved({ pairs, move, root, here }) {
+    // Trashed from the Duplicates screen and back now (Undo, Restore): looked at again.
+    backAgain(pairs.map(([, to]) => to));
+    await useDupes.getState().loadCache();
+    const ds = useDupes.getState();
+    if (!root || ds.cacheRoot !== root || !here()) return;
+    // In place: a running scan keeps adding to the same cache and saves it.
+    const cache = ds.cache;
+    let moved = 0;
+    for (const k of move.keys ?? Object.keys(cache)) {
+      if (!has(cache, k)) continue;
+      const to = move(k);
+      if (to == null) continue;
+      if (!has(cache, to)) cache[to] = cache[k];
+      delete cache[k];
+      moved++;
+    }
+    const ignoredMoved = ds.ignored.some((g) => g.keys.some((k) => move(k) != null));
+    if (moved || ignoredMoved) {
+      const ignored = ignoredMoved ? ds.ignored.map((g) => ({ ...g, keys: g.keys.map((k) => move(k) ?? k) })) : ds.ignored;
+      // The kept match was of the old keys: made again when next looked at.
+      useDupes.setState({ ignored, matched: null });
+      cacheSave.schedule(root);
+      // Matched again when the Duplicates screen is next looked at, not now.
+      if (useStore.getState().screen === "dupes") void useDupes.getState().refreshCandidates();
+    }
+    // The folders it was asked to look in follow theirs.
+    const moveAll = (set: Set<string> | null) => (set && [...set].some((k) => move(k) != null) ? new Set([...set].map((k) => move(k) ?? k)) : set);
+    const folders = move.keys ? ds.folders : moveAll(ds.folders);
+    const foldersKnown = move.keys ? ds.foldersKnown : moveAll(ds.foldersKnown);
+    if (folders !== ds.folders || foldersKnown !== ds.foldersKnown) ds.set({ folders, foldersKnown });
+  },
+  forgotten: ({ gone }) => useDupes.getState().forget(gone),
 });

@@ -34,7 +34,7 @@ vi.mock("../lib/api", () => ({
 vi.mock("@tauri-apps/api/core", () => ({ convertFileSrc: (p: string) => p, invoke: vi.fn() }));
 
 const { canFetch, can } = await import("../plugins/permissions");
-const { dispatch, metaFor, finishKeep, panelAction } = await import("../plugins/host");
+const { dispatch, metaFor, finishKeep, panelAction, broadcast, clickButton, registerFrame } = await import("../plugins/host");
 const { useStore } = await import("../store");
 const { usePlugins, directionFor } = await import("../plugins/store");
 
@@ -96,7 +96,11 @@ describe("plugin calls", () => {
   });
 
   it("hides paths and names without media:read", () => {
-    expect(metaFor(plugin([]), item)).toEqual({ key: item.key });
+    const blind = metaFor(plugin([]), item) as { key: string };
+    // Not the path: a token for the session, the same each time.
+    expect(Object.keys(blind)).toEqual(["key"]);
+    expect(blind.key).not.toContain("Book");
+    expect(metaFor(plugin([]), item)).toEqual(blind);
     const meta = metaFor(plugin(["media:read"]), item) as Record<string, unknown>;
     expect(meta.name).toBe("p1");
     expect(meta.albumKey).toBe("Albums/Book");
@@ -112,7 +116,7 @@ describe("plugin calls", () => {
 
   it("clamps overlay boxes and sets reading direction per album", async () => {
     const p = plugin(["overlay", "viewer"]);
-    await dispatch(p, "overlay.set", { itemKey: item.key, boxes: [{ x: -1, y: 0.5, w: 3, h: 0.1, text: "Hi" }] });
+    await dispatch(p, "overlay.set", { itemKey: metaFor(p, item).key, boxes: [{ x: -1, y: 0.5, w: 3, h: 0.1, text: "Hi" }] });
     expect(usePlugins.getState().overlays[item.key].demo).toEqual([{ x: 0, y: 0.5, w: 1, h: 0.1, text: "Hi", vertical: false }]);
     await dispatch(p, "viewer.setDirection", { dir: "rtl", albumKey: "Albums/Book" });
     expect(directionFor("Albums/Book")).toBe("rtl");
@@ -122,22 +126,22 @@ describe("plugin calls", () => {
   it("shows images in overlay boxes and lets them go when replaced", async () => {
     const p = plugin(["overlay"]);
     const png = new Uint8Array([137, 80, 78, 71]);
-    await dispatch(p, "overlay.set", { itemKey: item.key, boxes: [{ x: 0, y: 0, w: 1, h: 1, image: png, mime: "image/png" }] });
+    await dispatch(p, "overlay.set", { itemKey: metaFor(p, item).key, boxes: [{ x: 0, y: 0, w: 1, h: 1, image: png, mime: "image/png" }] });
     const [box] = usePlugins.getState().overlays[item.key].demo;
     expect(box.image).toMatch(/^blob:/);
     expect(box.text).toBe("");
-    await dispatch(p, "overlay.clear", { itemKey: item.key });
+    await dispatch(p, "overlay.clear", { itemKey: metaFor(p, item).key });
     expect(urls.revoked).toEqual([box.image]);
   });
 
   it("refuses overlay images it can't show, keeping what was there", async () => {
     const p = plugin(["overlay"]);
-    await dispatch(p, "overlay.set", { itemKey: item.key, boxes: [{ x: 0, y: 0, w: 1, h: 1, text: "kept" }] });
+    await dispatch(p, "overlay.set", { itemKey: metaFor(p, item).key, boxes: [{ x: 0, y: 0, w: 1, h: 1, text: "kept" }] });
     const made = urls.made;
-    await expect(dispatch(p, "overlay.set", { itemKey: item.key, boxes: [{ image: new Uint8Array(4), mime: "image/svg+xml" }] })).rejects.toThrow(/mime/);
-    await expect(dispatch(p, "overlay.set", { itemKey: item.key, boxes: [{ image: "not bytes", mime: "image/png" }] })).rejects.toThrow(/ArrayBuffer/);
+    await expect(dispatch(p, "overlay.set", { itemKey: metaFor(p, item).key, boxes: [{ image: new Uint8Array(4), mime: "image/svg+xml" }] })).rejects.toThrow(/mime/);
+    await expect(dispatch(p, "overlay.set", { itemKey: metaFor(p, item).key, boxes: [{ image: "not bytes", mime: "image/png" }] })).rejects.toThrow(/ArrayBuffer/);
     const five = Array.from({ length: 5 }, () => ({ image: new Uint8Array(4), mime: "image/png" }));
-    await expect(dispatch(p, "overlay.set", { itemKey: item.key, boxes: five })).rejects.toThrow(/at most 4/);
+    await expect(dispatch(p, "overlay.set", { itemKey: metaFor(p, item).key, boxes: five })).rejects.toThrow(/at most 4/);
     expect(urls.made).toBe(made);
     expect(usePlugins.getState().overlays[item.key].demo[0].text).toBe("kept");
   });
@@ -177,41 +181,41 @@ describe("plugin calls", () => {
 
   it("draws outline boxes for highlights", async () => {
     const p = plugin(["overlay"]);
-    await dispatch(p, "overlay.set", { itemKey: item.key, boxes: [{ x: 0.1, y: 0.1, w: 0.2, h: 0.1, outline: true }] });
+    await dispatch(p, "overlay.set", { itemKey: metaFor(p, item).key, boxes: [{ x: 0.1, y: 0.1, w: 0.2, h: 0.1, outline: true }] });
     expect(usePlugins.getState().overlays[item.key].demo[0]).toMatchObject({ outline: true, text: "" });
   });
 
   it("lets the reader choose between a copy and overwriting for a plugin's result", async () => {
     await expect(dispatch(plugin(["media:read"]), "media.keep", { itemKey: item.key, name: "p1 clean.png", base64: "AAAA" })).rejects.toThrow(/media:write/);
     const p = plugin(["media:write"]);
-    const asked = dispatch(p, "media.keep", { itemKey: item.key, name: "p1 clean.png", base64: "AAAA" });
+    const asked = dispatch(p, "media.keep", { itemKey: metaFor(p, item).key, name: "p1 clean.png", base64: "AAAA" });
     expect(usePlugins.getState().keeping).toMatchObject({ pluginId: "demo", itemKey: item.key, name: "p1 clean.png" });
-    await expect(dispatch(p, "media.keep", { itemKey: item.key, name: "x.png", base64: "AAAA" })).rejects.toThrow(/already/);
+    await expect(dispatch(p, "media.keep", { itemKey: metaFor(p, item).key, name: "x.png", base64: "AAAA" })).rejects.toThrow(/already/);
     await finishKeep("copy");
     await expect(asked).resolves.toEqual({ name: "p1 clean.png", key: "Albums/Book/p1 clean.png", replaced: false });
     expect(usePlugins.getState().keeping).toBeNull();
-    const replaced = dispatch(p, "media.keep", { itemKey: item.key, name: "p1.png", base64: "AAAA" });
+    const replaced = dispatch(p, "media.keep", { itemKey: metaFor(p, item).key, name: "p1.png", base64: "AAAA" });
     await finishKeep("replace");
     await expect(replaced).resolves.toMatchObject({ replaced: true, key: "Albums/Book/p1.png" });
     expect(useStore.getState().queue[0].name).toBe("p1.png");
-    const cancelled = dispatch(p, "media.keep", { itemKey: "Albums/Book/p1.png", name: "y.png", base64: "AAAA" });
+    const cancelled = dispatch(p, "media.keep", { itemKey: metaFor(p, item).key, name: "y.png", base64: "AAAA" });
     await finishKeep(null);
     await expect(cancelled).resolves.toBeNull();
     // A plugin that offers both in its own panel says which, and no dialog opens.
-    await expect(dispatch(p, "media.keep", { itemKey: "Albums/Book/p1.png", name: "z.png", base64: "AAAA", choice: "copy" })).resolves.toMatchObject({ replaced: false, name: "z.png" });
+    await expect(dispatch(p, "media.keep", { itemKey: metaFor(p, item).key, name: "z.png", base64: "AAAA", choice: "copy" })).resolves.toMatchObject({ replaced: false, name: "z.png" });
     expect(usePlugins.getState().keeping).toBeNull();
   });
 
   it("links what it saves to the picture it was made from, called what the plugin calls it", async () => {
     const { api } = await import("../lib/api");
     const p = plugin(["media:write"]);
-    await dispatch(p, "media.save", { itemKey: item.key, name: "p1 clean.png", base64: "AAAA" });
+    await dispatch(p, "media.save", { itemKey: metaFor(p, item).key, name: "p1 clean.png", base64: "AAAA" });
     expect(vi.mocked(api.writeMediaFile).mock.lastCall?.[4]).toEqual({ from: item.primary, by: "demo", note: null });
-    await dispatch(p, "media.save", { itemKey: item.key, name: "p1 clean.png", base64: "AAAA", note: "  redrawn  " });
+    await dispatch(p, "media.save", { itemKey: metaFor(p, item).key, name: "p1 clean.png", base64: "AAAA", note: "  redrawn  " });
     expect(vi.mocked(api.writeMediaFile).mock.lastCall?.[4]).toMatchObject({ note: "redrawn" });
     // Saying nothing, it is what its duplicate check calls its versions.
     await dispatch(p, "dupes.versions", { spec: { id: "cleaned", label: "Check for cleaned versions", prefix: "Cleaned ", note: "cleaned" } });
-    await dispatch(p, "media.keep", { itemKey: item.key, name: "Cleaned p1.webp", base64: "AAAA", choice: "replace" });
+    await dispatch(p, "media.keep", { itemKey: metaFor(p, item).key, name: "Cleaned p1.webp", base64: "AAAA", choice: "replace" });
     expect(vi.mocked(api.replaceMediaFile).mock.lastCall?.slice(5)).toEqual(["demo", "cleaned"]);
     // In the original's place under its name, so an album's pages stay in order.
     expect(vi.mocked(api.replaceMediaFile).mock.lastCall?.[3]).toBe("p1.webp");
@@ -269,5 +273,98 @@ describe("the Home's shared panels", () => {
     const p = plugin([]);
     await expect(dispatch(p, "home.share", { panel: "New Stuff", spec: { items: [] } })).rejects.toThrow(/lowercase words with dashes/);
     await expect(dispatch(p, "home.share", { panel: "many", spec: { items: Array.from({ length: 61 }, (_, i) => ({ id: String(i) })) } })).rejects.toThrow(/at most 60/);
+  });
+});
+
+describe("names a plugin may not see", () => {
+  const sent: Record<string, { name: string; payload: Record<string, unknown> }[]> = {};
+  const frame = (id: string) => {
+    sent[id] = [];
+    registerFrame(id, { contentWindow: { postMessage: (m: { type: string; name: string; payload: Record<string, unknown> }) => m.type === "event" && sent[id].push({ name: m.name, payload: m.payload }) } } as unknown as HTMLIFrameElement);
+  };
+  const named = (id: string, perms: string[], patch: Partial<PluginInfo["state"]> = {}): PluginInfo => ({ ...plugin(perms, perms, patch), id });
+
+  beforeEach(() => {
+    const list = [named("reader", ["media:read"]), named("blind", ["overlay"]), named("vaulted", ["media:read"])];
+    usePlugins.setState({ list } as never);
+    for (const p of list) frame(p.id);
+  });
+
+  it("send moved and forgotten only to plugins that may see file names", () => {
+    broadcast("moved", { moves: [["Albums/Book/p1.png", "Albums/Book/p2.png"]] });
+    broadcast("forgotten", { keys: ["Albums/Book/p1.png"], folders: [] });
+    expect(sent.reader.map((e) => e.name)).toEqual(["moved", "forgotten"]);
+    expect(sent.blind).toEqual([]);
+    // An encrypted folder open, and the plugin not allowed on it: nothing either.
+    useStore.setState({ vault: { exists: true, unlocked: true } } as never);
+    broadcast("moved", { moves: [] });
+    expect(sent.reader.map((e) => e.name)).toEqual(["moved", "forgotten"]);
+    expect(sent.vaulted).toHaveLength(2);
+    useStore.setState({ vault: null } as never);
+  });
+
+  it("give a plugin without media:read a token for the picture on screen, which still takes an overlay", async () => {
+    const blind = usePlugins.getState().byId("blind")!;
+    clickButton({ pluginId: "blind", id: "go", location: "viewer", label: "Go" } as never, { item, album: { key: "Albums/Book", name: "Book", count: 3 } });
+    const { item: shown, album } = sent.blind[0].payload as { item: { key: string }; album: { key: string; name?: string } };
+    expect(JSON.stringify(sent.blind[0].payload)).not.toContain("Book");
+    expect(album.name).toBeUndefined();
+    await dispatch(blind, "overlay.set", { itemKey: shown.key, boxes: [{ x: 0, y: 0, w: 1, h: 1, text: "Hi" }] });
+    expect(usePlugins.getState().overlays[item.key].blind).toHaveLength(1);
+    // The path itself names nothing it may address, and neither does a made-up token.
+    await expect(dispatch(blind, "overlay.set", { itemKey: item.key, boxes: [] })).rejects.toThrow(/unknown item/);
+    await expect(dispatch(blind, "overlay.set", { itemKey: "~nope", boxes: [] })).rejects.toThrow(/unknown item/);
+    await dispatch(blind, "overlay.clear", { itemKey: shown.key });
+    expect(usePlugins.getState().overlays[item.key]?.blind).toBeUndefined();
+    // A plugin that may read gets the key as it is.
+    clickButton({ pluginId: "reader", id: "go", location: "viewer", label: "Go" } as never, { item });
+    expect((sent.reader[0].payload.item as { key: string }).key).toBe(item.key);
+  });
+
+  it("let overlays go with a library, and only on pictures that exist, not on more than 200", async () => {
+    const p = plugin(["overlay", "viewer"]);
+    await dispatch(p, "overlay.set", { itemKey: metaFor(p, item).key, boxes: [{ x: 0, y: 0, w: 1, h: 1, image: new Uint8Array(4), mime: "image/png" }] });
+    const [box] = usePlugins.getState().overlays[item.key].demo;
+    await expect(dispatch(plugin(["overlay"], ["overlay"], { allowVault: true }), "overlay.set", { itemKey: "Albums/Book/none.png", boxes: [] })).rejects.toThrow(/unknown item/);
+    const many = Array.from({ length: 201 }, (_, i) => ({ ...item, key: `Albums/Book/n${i}.png` }));
+    useStore.setState({ allItems: [item, ...many] } as never);
+    const reader = plugin(["overlay", "media:read"]);
+    for (const it of many.slice(0, 199)) await dispatch(reader, "overlay.set", { itemKey: it.key, boxes: [{ x: 0, y: 0, w: 1, h: 1, text: "a" }] });
+    await expect(dispatch(reader, "overlay.set", { itemKey: many[200].key, boxes: [] })).rejects.toThrow(/at most 200/);
+    useStore.setState({ root: "/other" } as never);
+    expect(urls.revoked).toContain(box.image);
+    expect(usePlugins.getState().overlays).toEqual({});
+  });
+});
+
+describe("a panel patch", () => {
+  it("is held to what the control it patches takes", async () => {
+    const p = plugin(["viewer"]);
+    await dispatch(p, "ui.panel", { controls: [{ type: "colour", id: "c", value: "#112233" }, { type: "input", id: "i", value: "" }, { type: "choice", id: "ch", options: [{ id: "a", label: "A" }, { id: "b", label: "B" }], value: "a" }, { type: "toggle", id: "t", label: "T" }, { type: "brush", id: "br", modes: [{ id: "m", label: "M" }] }] });
+    const control = (id: string) => usePlugins.getState().panels.demo.controls.find((c) => "id" in c && c.id === id) as unknown as Record<string, unknown>;
+    await dispatch(p, "ui.panelPatch", { id: "c", patch: { value: "red; background: url(x)" } });
+    expect(control("c").value).toBeNull();
+    await dispatch(p, "ui.panelPatch", { id: "c", patch: { value: "#ABCDEF" } });
+    expect(control("c").value).toBe("#abcdef");
+    await dispatch(p, "ui.panelPatch", { id: "i", patch: { value: "x".repeat(500) } });
+    expect((control("i").value as string).length).toBe(200);
+    await dispatch(p, "ui.panelPatch", { id: "ch", patch: { value: "zzz" } });
+    expect(control("ch").value).toBe("a");
+    await dispatch(p, "ui.panelPatch", { id: "ch", patch: { value: "b" } });
+    expect(control("ch").value).toBe("b");
+    await dispatch(p, "ui.panelPatch", { id: "t", patch: { value: "yes" } });
+    expect(control("t").value).toBe(true);
+    await dispatch(p, "ui.panelPatch", { id: "br", patch: { mode: "other" } });
+    expect(control("br").mode).toBe("m");
+  });
+
+  it("bounds what a plugin logs, an album's key and a result's size", async () => {
+    const p = plugin(["viewer", "media:write"]);
+    await dispatch(p, "log", { level: "info", message: "x".repeat(10_000) });
+    expect(usePlugins.getState().logs.demo.slice(-1)[0].message.length).toBe(2000);
+    await expect(dispatch(p, "viewer.setDirection", { dir: "rtl", albumKey: "a".repeat(5000) })).rejects.toThrow(/albumKey/);
+    for (let i = 0; i < 200; i++) await dispatch(p, "viewer.setDirection", { dir: "rtl", albumKey: `a${i}` });
+    await expect(dispatch(p, "viewer.setDirection", { dir: "rtl", albumKey: "one more" })).rejects.toThrow(/at most 200/);
+    await expect(dispatch(p, "media.save", { itemKey: metaFor(p, item).key, name: "x.png", base64: "A".repeat(257 << 20) })).rejects.toThrow(/too large/);
   });
 });

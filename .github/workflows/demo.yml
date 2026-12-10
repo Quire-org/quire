@@ -9,10 +9,10 @@ on:
     types: [published]
   workflow_dispatch:
 
+# The job that runs code from the checkout, the packages and the cloned plugins gets only the read of
+# the repository; the job that publishes is the only one with the right to publish pages.
 permissions:
   contents: read
-  pages: write
-  id-token: write
 
 concurrency:
   group: demo
@@ -23,8 +23,8 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 24
           cache: npm
@@ -37,8 +37,12 @@ jobs:
           sudo apt-get install -y ffmpeg
       - name: Official plugins the workflow videos show, beside the checkout (where the preview finds them)
         run: |
-          git clone --depth 1 https://github.com/Quire-org/pinterest-find ../pinterest-find
-          git clone --depth 1 https://github.com/Quire-org/manga-translate ../manga-translate
+          # Each at a commit named here, not at whatever its default branch holds when this runs: the
+          # plugins' code runs in this job. To use a newer one, change the commit.
+          git clone https://github.com/Quire-org/pinterest-find ../pinterest-find
+          git -C ../pinterest-find checkout --detach d35dbddd6e7869cd1d0bce0c97a9b6b141b4a80b
+          git clone https://github.com/Quire-org/manga-translate ../manga-translate
+          git -C ../manga-translate checkout --detach c70c4acf2f417adab36d0f1e7315008e8ee26c79
       - run: npm ci
       - run: npm ci
         working-directory: demo
@@ -47,8 +51,7 @@ jobs:
         env:
           CHROME: /usr/bin/google-chrome
         run: npm run all
-      - uses: actions/configure-pages@v5
-      - uses: actions/upload-pages-artifact@v3
+      - uses: actions/upload-pages-artifact@56afc609e74202658d3ffba0e8f6dda462b719fa # v3.0.1
         with:
           path: demo/out/site
 
@@ -60,9 +63,13 @@ jobs:
     needs: demo
     runs-on: ubuntu-24.04
     timeout-minutes: 15
+    permissions:
+      pages: write
+      id-token: write
     environment:
       name: github-pages
       url: ${{ steps.deploy.outputs.page_url }}
     steps:
+      - uses: actions/configure-pages@983d7736d9b0ae728b81ab479565c72886d7745b # v5.0.0
       - id: deploy
-        uses: actions/deploy-pages@v4
+        uses: actions/deploy-pages@d6db90164ac5ed86f2b6aed7e0febac5b3c0c03e # v4.0.5

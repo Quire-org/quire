@@ -1,6 +1,6 @@
 [package]
 name = "quire"
-version = "1.0.0"
+version = "1.1.0"
 description = "Sort, rate and browse photos and videos on an external volume"
 authors = ["Kile"]
 edition = "2024"
@@ -38,6 +38,8 @@ quire-crypto = { path = "crypto" }
 percent-encoding = "2"
 notify = "8"
 sha2 = "0.10"
+# Files' fingerprints, kept on the drive: a hash whose algorithm is pinned (see `dupes::fingerprint_with`).
+siphasher = "1"
 
 [target.'cfg(not(target_os = "ios"))'.dependencies]
 # PDF albums' pages, drawn by pdfium (loaded at run time: npm run pdfium puts it in binaries/). iOS draws its own.

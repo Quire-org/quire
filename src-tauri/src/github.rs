@@ -1,7 +1,10 @@
 //! Signing in to GitHub, so a plugin in a private repository can be installed and updated. GitHub's
 //! device flow: the app shows a short code, the user approves it on github.com, and the app is
 //! told. The sign-in is read-only and only reaches the repositories the user chose for the GitHub App.
-//! Kept in the Keychain on Apple's systems (on iOS for this device alone), elsewhere in a file only this user can read.
+//! Kept in the Keychain on Apple's systems (on iOS for this device alone); on Linux in a file only this
+//! user can read (0600, so any program running as this user can); on Windows in a file under the app's
+//! Local AppData folder, which stays on this computer, sealed by Windows to this user's account (see
+//! `dpapi`).
 
 use serde::{Deserialize, Serialize};
 
@@ -220,31 +223,79 @@ pub fn sign_out() -> Result<(), String> {
     }
 }
 
+/// The sign-in's file, on Linux and Windows.
+#[cfg(not(any(target_os = "macos", target_os = "ios")))]
+const FILE: &str = "github-sign-in.json";
+
+/// Where the sign-in is kept: the app's data folder on Linux; on Windows its Local AppData folder, which
+/// stays on this computer (the data folder is under Roaming, which may follow the user to others).
 #[cfg(not(any(target_os = "macos", target_os = "ios")))]
 fn file() -> Result<std::path::PathBuf, String> {
-    Ok(crate::data_dir().ok_or("the app's data folder isn't known yet")?.join("github-sign-in.json"))
+    #[cfg(windows)]
+    let base = crate::local_data_dir();
+    #[cfg(not(windows))]
+    let base = crate::data_dir();
+    Ok(base.ok_or("the app's data folder isn't known yet")?.join(FILE))
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "ios")))]
+#[cfg(not(any(target_os = "macos", target_os = "ios", windows)))]
 fn load() -> Option<Vec<u8>> {
     std::fs::read(file().ok()?).ok()
 }
 
+/// Sealed by Windows to this user; one 1.0.0 kept in the clear under Roaming AppData is read once,
+/// sealed here, and goes.
+#[cfg(windows)]
+fn load() -> Option<Vec<u8>> {
+    let old = crate::data_dir().map(|d| d.join(FILE));
+    load_moving(&file().ok()?, old.as_deref(), |b| crate::dpapi::unprotect(b).map(|o| o.to_vec()), save)
+}
+
+/// The sign-in from `p`, opened by `open`. When there is none there, one kept before in the clear at
+/// `old` is read, kept again through `keep` (which seals it to `p`), and deleted; one that won't move
+/// stays where it was and is still used.
+#[cfg(any(windows, test))]
+fn load_moving(p: &std::path::Path, old: Option<&std::path::Path>, open: impl Fn(&[u8]) -> Result<Vec<u8>, String>, keep: impl Fn(&[u8]) -> Result<(), String>) -> Option<Vec<u8>> {
+    if let Ok(sealed) = std::fs::read(p) {
+        return open(&sealed).map_err(|e| eprintln!("[github] {e}")).ok();
+    }
+    let old = old?;
+    let plain = std::fs::read(old).ok()?;
+    match keep(&plain) {
+        Ok(()) => {
+            let _ = std::fs::remove_file(old);
+        }
+        Err(e) => eprintln!("[github] {e}"),
+    }
+    Some(plain)
+}
+
+/// For this user alone: on Linux a file made 0600 from the start; on Windows sealed to this user's
+/// account (DPAPI) first.
 #[cfg(not(any(target_os = "macos", target_os = "ios")))]
 fn save(bytes: &[u8]) -> Result<(), String> {
     let p = file()?;
-    std::fs::write(&p, bytes).map_err(|e| format!("could not keep the sign-in: {e}"))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600));
+    if let Some(dir) = p.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| format!("could not keep the sign-in: {e}"))?;
     }
-    Ok(())
+    #[cfg(windows)]
+    let bytes = &crate::dpapi::protect(bytes)?;
+    crate::fsx::write_private(&p, bytes).map_err(|e| format!("could not keep the sign-in: {e}"))
+}
+
+/// The sign-in's file gone; on Windows one 1.0.0 left in the clear under Roaming AppData too.
+#[cfg(not(any(target_os = "macos", target_os = "ios")))]
+pub fn sign_out() -> Result<(), String> {
+    #[cfg(windows)]
+    if let Some(old) = crate::data_dir().map(|d| d.join(FILE)) {
+        remove(&old)?;
+    }
+    remove(&file()?)
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "ios")))]
-pub fn sign_out() -> Result<(), String> {
-    match std::fs::remove_file(file()?) {
+fn remove(p: &std::path::Path) -> Result<(), String> {
+    match std::fs::remove_file(p) {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(e.to_string()),
@@ -271,5 +322,30 @@ mod tests {
         let out = serde_json::to_value(&got).unwrap();
         assert_eq!(out["userCode"], "WDJB-MJHT");
         assert_eq!(out["verificationUri"], "https://github.com/login/device");
+    }
+
+    /// Windows' move of a sign-in 1.0.0 kept in the clear (here with a stand-in for its sealing): read
+    /// once, kept sealed in its new place, the old file gone; after that only the sealed one is read.
+    #[test]
+    fn a_sign_in_kept_in_the_clear_is_sealed_in_its_new_place_and_the_old_goes() {
+        let dir = std::env::temp_dir().join(format!("quire-github-move-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (new, old) = (dir.join("local.json"), dir.join("roaming.json"));
+        let seal = |b: &[u8]| b.iter().map(|x| x ^ 0x5a).collect::<Vec<u8>>();
+        let keep = |b: &[u8]| std::fs::write(&new, seal(b)).map_err(|e| e.to_string());
+        let open = |b: &[u8]| Ok(seal(b));
+        assert_eq!(load_moving(&new, Some(&old), open, keep), None, "nothing kept, nothing read");
+        std::fs::write(&old, b"{\"token\":\"t\"}").unwrap();
+        assert_eq!(load_moving(&new, Some(&old), open, keep).as_deref(), Some(&b"{\"token\":\"t\"}"[..]));
+        assert!(!old.exists(), "the plain file is gone");
+        assert_ne!(std::fs::read(&new).unwrap(), b"{\"token\":\"t\"}", "kept sealed");
+        assert_eq!(load_moving(&new, Some(&old), open, keep).as_deref(), Some(&b"{\"token\":\"t\"}"[..]));
+        // One that can't be kept anew is still read, and stays where it was.
+        std::fs::remove_file(&new).unwrap();
+        std::fs::write(&old, b"plain").unwrap();
+        assert_eq!(load_moving(&new, Some(&old), open, |_| Err("full".to_string())).as_deref(), Some(&b"plain"[..]));
+        assert!(old.exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

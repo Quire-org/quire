@@ -32,7 +32,7 @@ pub struct Library {
     /// item key -> rating 1..=10
     #[serde(default)]
     pub ratings: BTreeMap<String, u8>,
-    #[serde(default = "default_trash_dir")]
+    #[serde(default = "default_trash_dir", deserialize_with = "trash_dir_or_default")]
     pub trash_dir: String,
     /// Folders whose immediate subfolders are albums (kept out of the main grid).
     #[serde(default)]
@@ -83,6 +83,18 @@ fn default_trash_dir() -> String {
     DEFAULT_TRASH_DIR.to_string()
 }
 
+/// The trash folder as stored, when it is a folder inside the library of its own: a name like `_deleted`
+/// or a path under the root. One empty, `.`, absolute, reaching out with `..` or into a hidden folder
+/// (a malformed library file) would have Empty trash delete the library itself, its vault, or what is
+/// outside it: the default instead.
+fn trash_dir_or_default<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    use std::path::Component;
+    let stored = String::deserialize(d)?;
+    let parts: Vec<Component> = Path::new(&stored).components().collect();
+    let own = !parts.is_empty() && parts.iter().all(|c| matches!(c, Component::Normal(n) if !n.to_string_lossy().starts_with('.')));
+    Ok(if own { stored } else { default_trash_dir() })
+}
+
 impl Default for Library {
     fn default() -> Self {
         Library {
@@ -108,7 +120,35 @@ impl Default for Library {
     }
 }
 
+/// What commands that work with the library's folders read of it: its sort targets, album folders and
+/// trash, under the library file's own names and defaults. The window may send the whole library (it is
+/// read as just these) or only them, rather than every rating and identity across the bridge.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LibraryPlaces {
+    #[serde(default)]
+    pub targets: Vec<Target>,
+    #[serde(default)]
+    pub album_roots: Vec<String>,
+    #[serde(default = "default_trash_dir", deserialize_with = "trash_dir_or_default")]
+    pub trash_dir: String,
+}
+
+impl LibraryPlaces {
+    pub fn trash_path(&self, root: &Path) -> PathBuf {
+        resolve(root, &self.trash_dir)
+    }
+
+    pub fn album_root_paths(&self, root: &Path) -> Vec<PathBuf> {
+        self.album_roots.iter().map(|a| resolve(root, a)).collect()
+    }
+}
+
 impl Library {
+    pub fn places(&self) -> LibraryPlaces {
+        LibraryPlaces { targets: self.targets.clone(), album_roots: self.album_roots.clone(), trash_dir: self.trash_dir.clone() }
+    }
+
     pub fn path_for(root: &Path) -> PathBuf {
         root.join(LIBRARY_FILE)
     }
@@ -123,17 +163,11 @@ impl Library {
     }
 
     pub fn save(&self, root: &Path) -> Result<(), String> {
-        let text = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
+        // Written compactly: only read back as JSON, and written whole at every change (a rating, say).
+        let text = serde_json::to_string(self).map_err(|e| e.to_string())?;
         crate::fsx::write_atomic(&Self::path_for(root), text.as_bytes())
     }
 
-    pub fn trash_path(&self, root: &Path) -> PathBuf {
-        resolve(root, &self.trash_dir)
-    }
-
-    pub fn album_root_paths(&self, root: &Path) -> Vec<PathBuf> {
-        self.album_roots.iter().map(|a| resolve(root, a)).collect()
-    }
 }
 
 /// Resolve a stored path (relative to root or absolute) to an absolute path.
@@ -142,11 +176,9 @@ pub fn resolve(root: &Path, stored: &str) -> PathBuf {
     if p.is_absolute() { p.to_path_buf() } else { root.join(p) }
 }
 
-/// Whether a path is inside the opened folder: judged on the path as it would be with `..` and `.`
-/// taken out (not on where symlinks lead: a library on a linked drive stays usable), so a stored
-/// `../../Documents` or a path handed over as absolute can't reach outside. Where a command writes,
-/// moves or deletes, this is the line.
-pub fn inside(root: &Path, p: &Path) -> bool {
+/// A path with `..` and `.` taken out, as written (not where symlinks lead: a library on a linked
+/// drive stays usable).
+pub fn lexical(p: &Path) -> PathBuf {
     use std::path::Component;
     let mut clean = PathBuf::new();
     for c in p.components() {
@@ -158,22 +190,114 @@ pub fn inside(root: &Path, p: &Path) -> bool {
             other => clean.push(other.as_os_str()),
         }
     }
-    let mut root_clean = PathBuf::new();
-    for c in root.components() {
-        match c {
-            Component::ParentDir => {
-                root_clean.pop();
-            }
-            Component::CurDir => {}
-            other => root_clean.push(other.as_os_str()),
-        }
-    }
-    clean.starts_with(&root_clean)
+    clean
 }
 
-/// A path a command may change: inside the opened folder, or an error naming it.
+/// Whether a path is inside the opened folder: judged on the path as it would be with `..` and `.`
+/// taken out (`lexical`), so a stored `../../Documents` or a path handed over as absolute can't reach
+/// outside. Where a command writes, moves or deletes, this is the line.
+pub fn inside(root: &Path, p: &Path) -> bool {
+    lexical(p).starts_with(lexical(root))
+}
+
+/// A path a command may change: inside the opened folder, or an error naming it. Given back with
+/// `..` and `.` taken out, as it was judged: the system would otherwise take a `..` after a linked
+/// folder in it to where the link leads.
 pub fn confined(root: &Path, p: &Path) -> Result<PathBuf, String> {
-    if inside(root, p) { Ok(p.to_path_buf()) } else { Err(format!("{} is outside the opened folder", p.display())) }
+    if inside(root, p) { Ok(lexical(p)) } else { Err(format!("{} is outside the opened folder", p.display())) }
+}
+
+/// The sort targets and album folders each library keeps outside its folder, as the library file
+/// the window last loaded or saved names them, with any a command was handed since (`remember_places`,
+/// `learn_places`): root → those folders.
+static PLACES: std::sync::Mutex<BTreeMap<PathBuf, Vec<PathBuf>>> = std::sync::Mutex::new(BTreeMap::new());
+
+/// What a library keeps outside its folder (its sort targets and album folders there), for
+/// `in_library`. Never the top of a drive or of the system: a library file naming that (one from
+/// elsewhere) would open everything to the commands.
+fn outside(root: &Path, places: &LibraryPlaces) -> Vec<PathBuf> {
+    use std::path::Component;
+    places
+        .targets
+        .iter()
+        .map(|t| resolve(root, &t.path))
+        .chain(places.album_root_paths(root))
+        .filter(|p| p.is_absolute() && !inside(root, p))
+        .map(|p| lexical(&p))
+        .filter(|p| p.components().any(|c| matches!(c, Component::Normal(_))))
+        .collect()
+}
+
+/// The library file as loaded or saved: its places outside the folder are these, and no others.
+/// The window may show what is in them from now on (`assets`).
+pub fn remember_places(root: &Path, places: &LibraryPlaces) {
+    let outside = outside(root, places);
+    crate::assets::let_in(&crate::assets::for_places(&outside));
+    PLACES.lock().unwrap_or_else(|p| p.into_inner()).insert(lexical(root), outside);
+}
+
+/// The places a command was handed with the library (a sort target or album folder just added, not
+/// saved yet) are reachable from now on too: listed and scanned at once, before the library file is
+/// saved, and shown in the window (`assets`). Added to what is known, never taking any away: a command may be sent only some of them.
+pub fn learn_places(root: &Path, places: &LibraryPlaces) {
+    let outside = outside(root, places);
+    crate::assets::let_in(&crate::assets::for_places(&outside));
+    let mut known = PLACES.lock().unwrap_or_else(|p| p.into_inner());
+    let kept = known.entry(lexical(root)).or_default();
+    for p in outside {
+        if !kept.contains(&p) {
+            kept.push(p);
+        }
+    }
+}
+
+/// A path with `..` and `.` taken out, and the place of the library it is in: the opened folder, or a
+/// sort target or album folder the library keeps outside it (`remember_places`).
+fn in_place(root: &Path, p: &Path) -> Result<(PathBuf, PathBuf), String> {
+    let (clean, base) = (lexical(p), lexical(root));
+    if clean.starts_with(&base) {
+        return Ok((clean, base));
+    }
+    let places = PLACES.lock().unwrap_or_else(|p| p.into_inner());
+    match places.get(&base).and_then(|outside| outside.iter().find(|o| clean.starts_with(o))) {
+        Some(place) => Ok((clean, place.clone())),
+        None => Err(format!("{} is outside the opened folder", p.display())),
+    }
+}
+
+/// A path a command may read, or move or write to: inside the opened folder, or inside a sort target
+/// or an album folder the library keeps outside it (`remember_places`). Given back with `..` and `.`
+/// taken out, as `confined` does.
+pub fn in_library(root: &Path, p: &Path) -> Result<PathBuf, String> {
+    in_place(root, p).map(|(clean, _)| clean)
+}
+
+/// A file or folder a command may move or rename: in the library (`in_library`), and neither the
+/// opened folder itself nor a place it keeps outside, nor anything hidden on the way there (the vault,
+/// the library's own files, the originals kept for Revert).
+pub fn movable(root: &Path, p: &Path) -> Result<PathBuf, String> {
+    use std::path::Component;
+    let (clean, place) = in_place(root, p)?;
+    let rest = clean.strip_prefix(&place).map_err(|e| e.to_string())?;
+    if rest.as_os_str().is_empty() || rest.components().any(|c| !matches!(c, Component::Normal(n) if !n.to_string_lossy().starts_with('.'))) {
+        return Err(format!("{} can't be moved: only files and folders in the library can", p.display()));
+    }
+    Ok(clean)
+}
+
+/// A path that may be deleted for good, or be the trash that Empty trash deletes: inside the opened
+/// folder and not the folder itself, with nothing hidden on the way there (the vault, the library's
+/// own files, the originals kept for Revert). Judged with `..` and `.` taken out, as `inside` does; the
+/// path given back is the root followed by what is left.
+pub fn deletable(root: &Path, p: &Path) -> Result<PathBuf, String> {
+    use std::path::Component;
+    let refused = || format!("{} can't be deleted: only files and folders inside the opened folder can", p.display());
+    let (whole, base) = (lexical(p), lexical(root));
+    let rest = whole.strip_prefix(&base).map_err(|_| refused())?;
+    if rest.as_os_str().is_empty() || rest.components().any(|c| !matches!(c, Component::Normal(n) if !n.to_string_lossy().starts_with('.'))) {
+        return Err(refused());
+    }
+    Ok(root.join(rest))
 }
 
 #[cfg(test)]
@@ -203,5 +327,76 @@ mod tests {
         Library::default().save(&root).unwrap();
         assert!(!std::fs::read_to_string(Library::path_for(&root)).unwrap().contains("series"));
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_trash_folder_that_isnt_one_of_the_librarys_own_is_the_default_and_nothing_else_is_deleted() {
+        let root = Path::new("/Volumes/Card");
+        for (stored, kept) in [("_deleted", true), ("Old/Trash", true), ("", false), (".", false), ("./", false), ("..", false), ("../Other", false), ("/Users/someone", false), (".vault", false), ("Trash/.quire.originals", false), ("a/../..", false)] {
+            let lib: Library = serde_json::from_str(&format!(r#"{{"version":1,"trashDir":{}}}"#, serde_json::json!(stored))).unwrap();
+            assert_eq!(lib.trash_dir, if kept { stored } else { DEFAULT_TRASH_DIR }, "{stored:?}");
+            assert!(deletable(root, &lib.places().trash_path(root)).is_ok(), "{stored:?}");
+        }
+        // Never the library itself, a folder above it, anything hidden in it, or outside it.
+        for p in ["/Volumes/Card", "/Volumes/Card/.", "/Volumes/Card/x/..", "/Volumes", "/", "/Volumes/Card/.vault", "/Volumes/Card/.vault/objects", "/Volumes/Card/a/.quire.originals/x", "/Volumes/Card/../Other/a.jpg", "/Volumes/Cardigan/a.jpg"] {
+            assert!(deletable(root, Path::new(p)).is_err(), "{p}");
+        }
+        assert_eq!(deletable(root, Path::new("/Volumes/Card/a/./b/../c.jpg")).unwrap(), root.join("a/c.jpg"));
+        assert_eq!(deletable(root, Path::new("/Volumes/Card/_deleted")).unwrap(), root.join("_deleted"));
+    }
+
+    #[test]
+    fn a_library_reaches_its_own_folder_and_the_places_it_keeps_outside_it() {
+        let root = Path::new("/Volumes/Places Card");
+        let mut lib = Library::default();
+        lib.targets.push(Target { id: "t".into(), name: "Out".into(), path: "/Volumes/Other/Sorted".into(), hotkey: "1".into(), bucket: false });
+        lib.targets.push(Target { id: "u".into(), name: "In".into(), path: "Kept".into(), hotkey: "2".into(), bucket: false });
+        lib.targets.push(Target { id: "v".into(), name: "Everything".into(), path: "/".into(), hotkey: "3".into(), bucket: false });
+        lib.album_roots.push("/Users/someone/Comics".into());
+        remember_places(root, &lib.places());
+        for (p, ok) in [
+            ("/Volumes/Places Card/a.jpg", true),
+            ("/Volumes/Places Card/x/../Kept/b.jpg", true),
+            ("/Volumes/Other/Sorted/2026/c.jpg", true),
+            ("/Users/someone/Comics/Album/001.png", true),
+            ("/Volumes/Other/Sorted/../Private/d.jpg", false),
+            ("/Volumes/Places Card/../Other/e.jpg", false),
+            ("/Volumes/Other/f.jpg", false),
+            ("/Users/someone/Comics2/g.png", false),
+            ("/etc/passwd", false),
+        ] {
+            assert_eq!(in_library(root, Path::new(p)).is_ok(), ok, "{p}");
+        }
+        // Given back as judged, `..` taken out.
+        assert_eq!(in_library(root, Path::new("/Volumes/Places Card/x/../Kept/b.jpg")).unwrap(), root.join("Kept/b.jpg"));
+        assert_eq!(confined(root, Path::new("/Volumes/Places Card/./a/../b.jpg")).unwrap(), root.join("b.jpg"));
+        // What is moved: in the library, not one of its places itself, nothing hidden.
+        assert!(movable(root, Path::new("/Volumes/Other/Sorted/2026/c.jpg")).is_ok());
+        assert!(movable(root, Path::new("/Volumes/Places Card/Kept")).is_ok());
+        for p in ["/Volumes/Places Card", "/Volumes/Places Card/x/..", "/Volumes/Other/Sorted", "/Volumes/Places Card/.vault", "/Volumes/Places Card/a/.quire.originals/b.jpg", "/Volumes/Other/Sorted/.hidden.jpg", "/etc/passwd"] {
+            assert!(movable(root, Path::new(p)).is_err(), "{p}");
+        }
+        // Another library's places are not this one's.
+        assert!(in_library(Path::new("/Volumes/Another"), Path::new("/Volumes/Other/Sorted/c.jpg")).is_err());
+    }
+
+    #[test]
+    fn a_place_handed_to_a_command_is_reachable_before_the_library_is_saved() {
+        let root = Path::new("/Volumes/Learning Card");
+        let mut lib = Library::default();
+        lib.targets.push(Target { id: "t".into(), name: "Out".into(), path: "/Volumes/Learning Other/Sorted".into(), hotkey: "1".into(), bucket: false });
+        remember_places(root, &lib.places());
+        // A target just added outside the library, sent with a scan: only its places, as JSON.
+        let sent: LibraryPlaces = serde_json::from_str(r#"{"targets":[{"id":"n","name":"New","path":"/Volumes/Third/New","hotkey":"2"}]}"#).unwrap();
+        assert_eq!(sent.trash_dir, DEFAULT_TRASH_DIR, "the library file's default");
+        assert!(in_library(root, Path::new("/Volumes/Third/New/a.jpg")).is_err());
+        learn_places(root, &sent);
+        assert!(in_library(root, Path::new("/Volumes/Third/New/a.jpg")).is_ok(), "listed at once");
+        assert!(in_library(root, Path::new("/Volumes/Learning Other/Sorted/b.jpg")).is_ok(), "the others are kept");
+        // The whole library is read as its places too; saving or loading it again says which there are.
+        let whole: LibraryPlaces = serde_json::from_str(&serde_json::to_string(&lib).unwrap()).unwrap();
+        assert_eq!(whole.targets.len(), 1);
+        remember_places(root, &whole);
+        assert!(in_library(root, Path::new("/Volumes/Third/New/a.jpg")).is_err());
     }
 }

@@ -3,6 +3,8 @@ import { createPortal } from "react-dom";
 import { CaretDown, Check } from "@phosphor-icons/react";
 import { useFloating } from "./floating";
 import { useOpenSound } from "../lib/sounds";
+import { useLayer } from "./layers";
+import { isEnter } from "../lib/hotkeys";
 
 export interface SelectOption {
   value: string;
@@ -28,6 +30,7 @@ export function Select({ value, options, onChange, title, compact, disabled, sea
   const btn = useRef<HTMLButtonElement>(null);
   const pop = useRef<HTMLDivElement>(null);
   useFloating(btn, pop, open, { matchWidth: true });
+  const isTop = useLayer(open);
   const current = options.find((o) => o.value === value) ?? options[0];
   const shown = q.trim() ? options.filter((o) => `${o.group ?? ""} ${o.label}`.toLowerCase().includes(q.trim().toLowerCase())) : options;
 
@@ -38,6 +41,7 @@ export function Select({ value, options, onChange, title, compact, disabled, sea
   // On opening, and as the filter narrows: the current choice highlighted, else the first.
   useEffect(() => {
     if (open) setHi(Math.max(0, shown.findIndex((o) => o.value === value)));
+    // Only then: on each render (`shown` is made anew) it would undo what the arrow keys moved to.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, q]);
 
@@ -47,7 +51,9 @@ export function Select({ value, options, onChange, title, compact, disabled, sea
       if (ref.current && !ref.current.contains(e.target as Node) && !pop.current?.contains(e.target as Node)) setOpen(false);
     };
     const onKey = (e: KeyboardEvent) => {
+      // Esc belongs to the topmost layer (a list can open over a dialog that also closes on it).
       if (e.key === "Escape") {
+        if (!isTop()) return;
         e.stopImmediatePropagation();
         setOpen(false);
       } else if (e.key === "ArrowDown") {
@@ -58,7 +64,7 @@ export function Select({ value, options, onChange, title, compact, disabled, sea
         e.preventDefault();
         e.stopImmediatePropagation();
         setHi((h) => Math.max(0, h - 1));
-      } else if (e.key === "Enter") {
+      } else if (isEnter(e)) {
         e.preventDefault();
         e.stopImmediatePropagation();
         if (shown[hi]) onChange(shown[hi].value);
@@ -73,7 +79,7 @@ export function Select({ value, options, onChange, title, compact, disabled, sea
       window.removeEventListener("mousedown", onDown);
       window.removeEventListener("keydown", onKey, true);
     };
-  }, [open, shown, value, hi, onChange]);
+  }, [open, shown, value, hi, onChange, isTop]);
 
   return (
     <div className={`sel ${compact ? "compact" : ""} ${open ? "open" : ""}`} ref={ref}>

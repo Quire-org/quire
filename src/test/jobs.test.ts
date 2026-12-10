@@ -3,7 +3,7 @@ import { describe, expect, it, vi } from "vitest";
 const invoked = vi.hoisted(() => [] as [string, unknown][]);
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn(async (cmd: string, args: unknown) => void invoked.push([cmd, args])), convertFileSrc: (p: string) => p, Channel: class {} }));
 
-const { backendJob, can, startJob, steppedJob, useJobs } = await import("../lib/jobs");
+const { backendJob, can, childPause, CHILD_PAUSE_REASON, startJob, steppedJob, stoppedLine, useJobs, wasStopped } = await import("../lib/jobs");
 const { buildJobs } = await import("../lib/activity");
 
 const idle = { running: false, paused: false, progress: { stage: "idle", done: 0, total: 0, eta: null } } as never;
@@ -88,5 +88,31 @@ describe("jobs in Activity", () => {
       ["job_stop", { id }],
     ]);
     job.finish();
+  });
+});
+
+describe("a stop in Activity", () => {
+  it("reads as a stop, not as a failure, and says how far it got", () => {
+    expect(wasStopped("stopped")).toBe(true);
+    expect(wasStopped(new Error("stopped"))).toBe(true);
+    expect(wasStopped("Error: stopped")).toBe(true);
+    expect(wasStopped("could not move it: stopped working")).toBe(false);
+    expect(wasStopped(null)).toBe(false);
+    expect(stoppedLine(12, 40, "moved")).toBe("Stopped: 12 of 40 moved");
+  });
+
+  it("says where a job running a child process can't pause (Windows), and keeps Pause elsewhere", () => {
+    expect(childPause(false)).toEqual({});
+    expect(childPause(true)).toEqual({ pause: { cannot: CHILD_PAUSE_REASON } });
+    invoked.length = 0;
+    const { job } = backendJob({ title: "Editing a video", source: "Edit", total: 0, ...childPause(true) });
+    expect(shown()[0].pause).toEqual({ cannot: "Pausing can't hold ffmpeg or the engine on Windows: Stop ends it." });
+    job.finish();
+    const second = backendJob({ title: "Editing a video", source: "Edit", total: 0, ...childPause(false) });
+    expect(can(shown()[0].pause)).toBe(true);
+    second.job.finish();
+    const stepped = steppedJob({ title: "Editing", source: "Edit", total: 1, ...childPause(true) });
+    expect(shown()[0].pause).toHaveProperty("cannot");
+    stepped.job.finish();
   });
 });

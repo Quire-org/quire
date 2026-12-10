@@ -1,6 +1,6 @@
 import { create } from "zustand";
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { debounced, flushAll } from "./lib/pending";
+import { cancelAll, clearStale, debounced, flushAll, isStale, sayFailedSaves, whenStale } from "./lib/pending";
 import { api, setCurrentRoot, storedPath } from "./lib/api";
 import { stat, statsClosing } from "./lib/stats";
 import { closeViews, loadViews, setView, view } from "./lib/views";
@@ -9,19 +9,23 @@ import { versionsKey } from "./lib/versions";
 import { joined, ordered, pairKey, seriesIndex, together, without } from "./lib/series";
 import { withSource } from "./lib/sources";
 import { suggestHotkey } from "./lib/hotkeys";
-import { findMoves, identityOf, nextSnapshot, readSnapshot, seenIn, snapshotSig, type Orphan } from "./lib/reconcile";
-import { folderMoves, mover, rekeyRecord, type MovePair } from "./lib/moves";
-import { applyLook, loadModeId, resolveMode, watchSystemMode, type Mode, type ResolvedMode, loadThemeId } from "./themes";
-import { basename, samePages, shuffled, uid, naturalCompare, plainCompare } from "./lib/format";
+import { findMoves, firstSeenIn, goneOrphan, identityOf, nextSnapshot, readSnapshot, reusedKeys, seenIn, snapshotSig, type Identity, type Orphan, type Present } from "./lib/reconcile";
+import { dirOf, folderMoves, mover, rekeyRecord, type MovePair } from "./lib/moves";
+import { emitForgotten, emitMoved, partsAre } from "./lib/libraryEvents";
+import { LIBRARY_PARTS } from "./lib/libraryParts";
+import { applyLook, keepLook, resolveMode, startLook, watchSystemMode, type Mode, type ResolvedMode } from "./themes";
+import { basename, samePages, shuffled, uid, naturalCompare, plainCompare, readError } from "./lib/format";
 import type { Album, AlbumRename, History, ItemSource, Library, LibrarySettings, MediaItem, Target, VaultStatus } from "./lib/types";
 import type { Fix } from "./scrapbook/model";
 import { useEdit, type Pipeline } from "./editStore";
-import { steppedJob, useJobs } from "./lib/jobs";
+import { childPause, steppedJob, useJobs } from "./lib/jobs";
 import { PART, bucketOf, filedFolder, folderName, fromRoot, inTarget, isFilingName, ownFolderOf, partOf, targetFor, within } from "./lib/filing";
 import { invoke } from "@tauri-apps/api/core";
 import { cue } from "./lib/sounds";
 import { useOnline } from "./lib/online";
 import { IS_MAC, IS_MOBILE } from "./lib/platform";
+import { keptByApp, libraryKeeps, settingChanged } from "./lib/settingsHome";
+import { DRIVE_KINDS, driveKindNow, driveKindOrNone, type DriveKind } from "./lib/drive";
 
 export type Screen = "welcome" | "home" | "viewer" | "browse" | "dupes" | "albums" | "files" | "tags" | "people" | "artists" | "find" | "activity" | "scrapbook" | "cover";
 
@@ -77,7 +81,7 @@ const DEFAULT_ALBUMS: AlbumFilters = { query: "", rootSel: "all", kind: "all", m
 /** The seconds a slideshow can give each picture. */
 export const SLIDESHOW_SECONDS = [2, 3, 5, 8, 10, 15, 20, 30, 60];
 
-/** Preferences remembered on this computer: the bars folded away, and the last used of the library's settings (see lib/librarySettings), for before a library opens. */
+/** Preferences remembered on this computer: the bars folded away, and the app's own settings (see lib/settingsHome), which show before a library opens. */
 export function loadPref<T extends object>(key: string, def: T): T {
   try {
     const v = JSON.parse(localStorage.getItem(key) ?? "null");
@@ -113,7 +117,8 @@ type UndoEntry =
       /** Moved with others as one (a series): undone with them. */
       batch?: string;
     }
-  | { type: "rating"; key: string; prev: number | undefined; item: MediaItem };
+  /** Ratings given (one picture, or many at once): each key's rating and identity before. */
+  | { type: "rating"; prev: [string, number | undefined, Identity | undefined][]; items: MediaItem[] };
 
 interface State {
   root: string | null;
@@ -135,6 +140,10 @@ interface State {
   allStale: boolean;
   albums: Album[];
   albumsLoaded: boolean;
+  /** The library was changed on another device while open here: nothing more can be saved, and the window's copy is stale. */
+  stale: boolean;
+  /** Why the library last asked for couldn't be opened, to be said on the start card (not a passing toast). */
+  openProblem: string | null;
   fitMode: FitMode;
   /** An album's pages turn in the viewer as the theme's sticker book turns its own (kept on this computer). */
   pageTurns: boolean;
@@ -188,6 +197,8 @@ interface State {
   infoOpen: boolean;
   fullscreen: boolean;
   recentRoots: string[];
+  /** What each of them is on, where it is known. */
+  recentKinds: Record<string, DriveKind>;
   /** Remember the folder the last target was picked from. */
   lastTargetParent: string | null;
   /** The item whose Info is open. */
@@ -204,8 +215,13 @@ interface State {
 
 interface Actions {
   openRoot(root: string): Promise<void>;
-  /** The library closed: done once what it had to write is written and it is let go of. */
-  closeRoot(): Promise<void>;
+  /**
+   * The library closed: done once what it had to write is written and it is let go of. False when
+   * something couldn't be written: the library stays open (said), so nothing of it is lost.
+   */
+  closeRoot(): Promise<boolean>;
+  /** A stale library closed without saving, and the same folder opened again. */
+  reopenStale(): Promise<void>;
   rescan(quiet?: boolean): Promise<void>;
   saveLibrary(): Promise<void>;
   /** Settings changed: into the open library (see lib/librarySettings), saved when anything differs. */
@@ -215,12 +231,15 @@ interface Actions {
   prev(): void;
   toggleShuffle(): void;
   setRating(item: MediaItem, rating: number | null): void;
+  /** Many rated at once: one change to the library, one Undo step for all, their fingerprints read after as a job. */
+  setRatings(items: MediaItem[], rating: number | null): void;
   /** `folder`: into that folder of yours in the target's bucket (a path from the root), not the target's own. */
   moveCurrent(targetId: string, folder?: string): Promise<void>;
   trashCurrent(): Promise<void>;
   /** `batch`: one of several moved as one (a series), undone together; `folder`: as moveCurrent's. */
   moveItem(item: MediaItem, targetId: string, quiet?: boolean, batch?: string, folder?: string): Promise<boolean>;
-  trashItem(item: MediaItem): Promise<boolean>;
+  /** `quiet`: no toast of its own; `batch`: one Undo step with the others of the same batch (as `moveItem`). */
+  trashItem(item: MediaItem, quiet?: boolean, batch?: string): Promise<boolean>;
   loadAll(force?: boolean): Promise<MediaItem[]>;
   openDupes(): void;
   openAlbums(): void;
@@ -254,7 +273,8 @@ interface Actions {
   setAutoDecodeAlbumNames(on: boolean): void;
   setAlbumRatingByKey(key: string, rating: number | null): void;
   /** Link an album to its translated version (or unlink it, with null): linked, the two are one album. */
-  setTranslation(key: string, translation: string | null): void;
+  /** Done once the album's tags and artist are split between the two (when unlinked). */
+  setTranslation(key: string, translation: string | null): Promise<void>;
   recordView(item: MediaItem): void;
   /** The order of a shuffled Browse grid: it changes only when Shuffle is pressed, not when the grid is opened again. */
   browseSeed: number;
@@ -265,7 +285,8 @@ interface Actions {
   toggleHud(): void;
   setBrowseFilters(patch: Partial<BrowseFilters>): void;
   /** Re-attach ratings and history to files that were moved or renamed outside the app. */
-  reconcileKeys(items: MediaItem[]): Promise<void>;
+  /** `unread`: folders the scan couldn't read whole (`api.scanUnread`), where nothing is taken as missing. */
+  reconcileKeys(items: MediaItem[], unread?: string[]): Promise<void>;
   navCollapsed: boolean;
   sideCollapsed: boolean;
   /** Top bar only (its own button). */
@@ -330,7 +351,8 @@ interface Actions {
   dismissToast(id: string): void;
   set(partial: Partial<State>): void;
   toggleFullscreen(): Promise<void>;
-  emptyTrash(): Promise<number>;
+  /** The trash emptied for good, as a job (Stop ends it between files): how many files went, and what is still in it. */
+  emptyTrash(): Promise<{ deleted: number; left: MediaItem[] }>;
 }
 
 export type Store = State & Actions;
@@ -404,6 +426,37 @@ function saveRecent(list: string[]) {
   }
 }
 
+/** What each recent folder is on (a USB drive, a card, this computer…), as it was when last opened. */
+const RECENT_KINDS_KEY = "quire.recentKinds";
+
+function loadRecentKinds(): Record<string, DriveKind> {
+  try {
+    const v = JSON.parse(localStorage.getItem(RECENT_KINDS_KEY) ?? "{}") as Record<string, unknown>;
+    return Object.fromEntries(Object.entries(v && typeof v === "object" ? v : {}).filter(([, k]) => DRIVE_KINDS.includes(k as DriveKind))) as Record<string, DriveKind>;
+  } catch {
+    return {};
+  }
+}
+
+/** The folder just opened, asked what it is on: kept for the recent list, with only the folders still on it. */
+function noteDriveKind(root: string) {
+  void driveKindNow(root)
+    .then((d) => {
+      const { recentRoots, recentKinds } = useStore.getState();
+      if (!recentRoots.includes(root)) return;
+      // A drive that can't be told (off macOS, "internal" may be an external disk) keeps the plain folder icon.
+      const kind = driveKindOrNone(d, root);
+      const kinds = Object.fromEntries(recentRoots.slice(0, 8).flatMap((r) => (r === root ? (kind ? [[r, kind]] : []) : recentKinds[r] ? [[r, recentKinds[r]]] : []))) as Record<string, DriveKind>;
+      useStore.setState({ recentKinds: kinds });
+      try {
+        localStorage.setItem(RECENT_KINDS_KEY, JSON.stringify(kinds));
+      } catch {
+        /* its icon is the plain folder, then */
+      }
+    })
+    .catch(() => {});
+}
+
 const itemOrder = (a: MediaItem, b: MediaItem) => plainCompare(a.dir, b.dir) || naturalCompare(a.name, b.name);
 
 function sortItems(items: MediaItem[]): MediaItem[] {
@@ -443,8 +496,9 @@ const backTo = (s: State): Screen => (s.screen === "viewer" || s.screen === "act
 const historySave = debounced("history", 2000, async (root) => {
   if (useStore.getState().root !== root) return;
   const history: History = { version: 1, viewed: useStore.getState().viewed };
-  await api.saveHistory(root, history).catch(() => {});
-});
+  // Not written: kept to be tried again, and a library closing now stays open (said then).
+  await api.saveHistory(root, history);
+}, "What was seen");
 function scheduleHistorySave() {
   const root = useStore.getState().root;
   if (root) historySave.schedule(root);
@@ -454,21 +508,28 @@ function scheduleHistorySave() {
 const librarySave = debounced("library", 250, async (root) => {
   const { root: now, library } = useStore.getState();
   if (now !== root || !library) return;
-  try {
-    await api.saveLibrary(root, library);
-  } catch (e) {
-    useStore.getState().toast(`Could not save library: ${e}`, "error");
-  }
-});
+  // Not written: still waiting, to be tried again, and a library closing now stays open.
+  await api.saveLibrary(root, library);
+}, "The library");
 
-/** A library's settings being taken in (see lib/librarySettings): their setters don't keep them back into it. */
-let takingSettings = false;
-export function takingFromLibrary(run: () => void) {
-  takingSettings = true;
+/** What the backend says of a file made by a version of Quire newer than this one (it is never saved over). */
+const NEWER_QUIRE = "newer Quire";
+
+/** A key pressed while the last move is still going: not done, and said (once until the move is done), not dropped without a word. */
+let saidMoving = false;
+function stillMoving(): false {
+  if (!saidMoving) useStore.getState().toast("Still moving the last one…", "warn");
+  saidMoving = true;
+  return false;
+}
+
+/** One of the app's own settings, written on this computer: not when it is an open library's that changed. */
+function keepHere(key: string, text: string) {
+  if (!keptByApp()) return;
   try {
-    run();
-  } finally {
-    takingSettings = false;
+    localStorage.setItem(key, text);
+  } catch {
+    /* kept for this run only */
   }
 }
 
@@ -532,9 +593,9 @@ function driveWatch(): () => void {
   return () => clearTimeout(t);
 }
 
-/** The library's documents in words, for saying what came back. */
-function docWords(names: string[]): string[] {
-  const words: Record<string, string> = { tags: "your tags", "tags-before-split": "your tags", home: "the Home", scrapbook: "the scrapbook", snapshot: "where files were", artists: "artists", people: "people", faces: "faces", find: "Find", history: "what was seen", library: "the library file", versions: "versions", cache: "the cache" };
+/** The library's documents in words, for saying what came back (or what couldn't be saved). */
+export function docWords(names: string[]): string[] {
+  const words: Record<string, string> = { tags: "your tags", "tags-before-split": "your tags", home: "the Home", scrapbook: "the scrapbook", board: "a board", snapshot: "where files were", artists: "artists", people: "people", faces: "faces", find: "Find", "find-seen": "Find", history: "what was seen", library: "the library file", versions: "versions", cache: "the cache", views: "what the screens were left showing", stats: "viewing statistics" };
   const out = names.map((n) => (/^tag(index|vectors|journal)/.test(n) ? "the tag index" : n.startsWith("plugin-") ? "plugins' settings" : (words[n.replace(/\.broken$/, "")] ?? n)));
   return [...new Set(out)];
 }
@@ -564,17 +625,102 @@ async function tidyVault(root: string) {
   }
 }
 
+/** Libraries whose encrypted files are being or were given their fingerprints since the app started (see markVault). */
+const marking = new Set<string>();
+
+/**
+ * Encrypted files the vault's index has no fingerprint for yet (made before it kept them) given one,
+ * once per run of the app for a library, quietly, as a job in Activity. The computer does it, not a phone
+ * or tablet; not while another vault job runs; a backend without the command just doesn't.
+ */
+async function markVault(root: string) {
+  if (IS_MOBILE || marking.has(root)) return;
+  marking.add(root);
+  const vault = await api.vaultStatus(root).catch(() => null);
+  // Not started now (nothing to note, or not now): the next time the library opens looks again.
+  if (!vault?.unlocked || !vault.unmarked || useStore.getState().root !== root || useJobs.getState().jobs.some((j) => j.source === "Vault")) {
+    marking.delete(root);
+    return;
+  }
+  try {
+    const { missing } = await api.vaultMark(vault.unmarked);
+    if (missing > 0) useStore.getState().toast(`${missing.toLocaleString("en-GB")} encrypted file${missing === 1 ? " is" : "s are"} missing from the vault: see Drive health`, "warn");
+  } catch {
+    /* stopped, or a backend without the command: the files are read as before */
+  }
+}
+
 /**
  * A library closed on a phone or tablet. iOS has no eject: what it can have is the vault's last writes
  * done, the drive let go of, and being told when it can be unplugged. While something is still at work
- * on the drive, it is left to finish.
+ * on the drive, it is left to finish. `saved`: whether everything the library had to write was.
  */
-async function letGoOfDrive() {
+async function letGoOfDrive(saved: boolean) {
   if (useJobs.getState().jobs.length) return useStore.getState().toast("Closed, but something in Activity is still running: let it finish before unplugging the drive.", "warn");
   await api.vaultLock();
   await api.iosCloseFolder();
-  useStore.getState().toast("Everything is saved. You can unplug the drive.", "ok");
+  if (saved) useStore.getState().toast("Everything is saved. You can unplug the drive.", "ok");
+  else useStore.getState().toast("Not everything could be saved, but you can unplug the drive.", "warn");
 }
+
+/** Lock pressed once while something couldn't be saved: pressed again, the vault locks without it. */
+let lockAnyway = false;
+
+/**
+ * The library let go of, once what it had to write is written (or, a vault locked anyway, couldn't
+ * be): its hold on the drive released, and nothing of it left on show. `saved`: whether all of it was.
+ */
+function letGo(saved: boolean): Promise<void> {
+  // A stale library couldn't be saved, whatever the stores say.
+  saved &&= !isStale();
+  closeViews();
+  const released = api.libraryRelease().catch(() => {});
+  if (IS_MOBILE) void released.then(() => letGoOfDrive(saved)).catch((e) => useStore.getState().toast(String(e), "error"));
+  setCurrentRoot(null);
+  lockAnyway = false;
+  clearStale();
+  useStore.setState({
+    stale: false,
+    vault: null,
+    pendingRoot: null,
+    vaultOpen: false,
+    root: null,
+    library: null,
+    unsorted: [],
+    allItems: [],
+    allLoaded: false,
+    albums: [],
+    albumsLoaded: false,
+    viewed: {},
+    immersive: false,
+    queue: [],
+    index: 0,
+    screen: "welcome",
+    undoStack: [],
+    settingsOpen: false,
+    importOpen: null,
+    organiseOpen: false,
+    trashOpen: false,
+    // Every page of Settings, so none stays open over the Welcome; and nothing of the library goes on.
+    driveOpen: false,
+    backupOpen: false,
+    pluginsOpen: false,
+    modelsOpen: false,
+    updatesOpen: false,
+    editMode: false,
+    editItems: [],
+    slideshow: { ...useStore.getState().slideshow, playing: false },
+  });
+  // The app's own settings show again, and are the ones a change is kept in.
+  void import("./lib/librarySettings").then((m) => m.leaveSettings());
+  return released;
+}
+
+/**
+ * The look this window starts in: a board's own window is handed its library's, as its page is
+ * (else the system turning light or dark would show the board in the app's look).
+ */
+const [startTheme, startMode] = startLook(new URLSearchParams(location.search));
 
 export const useStore = create<Store>((set, get) => ({
   root: null,
@@ -592,6 +738,8 @@ export const useStore = create<Store>((set, get) => ({
   allStale: false,
   albums: [],
   albumsLoaded: false,
+  stale: false,
+  openProblem: null,
   fitMode: loadFit(),
   pageTurns: loadPageTurns(),
   seriesTogether: loadSeriesTogether(),
@@ -613,9 +761,9 @@ export const useStore = create<Store>((set, get) => ({
   viewed: {},
   navCollapsed: loadPref<{ v: boolean }>("quire.navCollapsed", { v: false }).v,
   sideCollapsed: loadPref<{ v: boolean }>("quire.sideCollapsed", { v: false }).v,
-  theme: loadThemeId(),
-  themeMode: loadModeId(),
-  mode: resolveMode(loadModeId()),
+  theme: startTheme,
+  themeMode: startMode,
+  mode: resolveMode(startMode),
   slideshow: { playing: false, hidByShow: false, ...loadPref<{ interval: number; hideUi: boolean }>("quire.slideshow", { interval: 5, hideUi: true }) },
   browseFilters: DEFAULT_BROWSE,
   // Random order is new each time the app opens, and stays until Random is pressed again.
@@ -637,11 +785,14 @@ export const useStore = create<Store>((set, get) => ({
   infoOpen: false,
   fullscreen: false,
   recentRoots: loadRecent(),
+  recentKinds: loadRecentKinds(),
   lastTargetParent: null,
 
   set: (partial) => set(partial),
 
-  toast(text, tone = "info") {
+  toast(said, tone = "info") {
+    // A read of an encrypted file the vault refused as not its own (a picture opened, a copy made) said plainly.
+    const text = readError(said);
     if (tone === "error") cue("error");
     const id = uid();
     set((s) => ({ toasts: [...s.toasts, { id, text, tone }] }));
@@ -653,8 +804,14 @@ export const useStore = create<Store>((set, get) => ({
   },
 
   async openRoot(root) {
-    // What the library open now still has to write goes first, so nothing lands in the new one.
-    await flushAll();
+    set({ openProblem: null });
+    // What the library open now still has to write goes first, so nothing lands in the new one; what
+    // couldn't be written keeps it open (it would be lost with it).
+    const failed = await flushAll();
+    if (failed.length && get().root) {
+      get().toast(`Not saved: ${docWords(failed).join(", ")}. This library stays open: open the other again to try once more.`, "error");
+      return;
+    }
     // Held by this copy of the app, before anything of it is read: another copy (a dev build beside
     // the released app) can't have it open meanwhile, and one with it open already says so here.
     try {
@@ -699,21 +856,26 @@ export const useStore = create<Store>((set, get) => ({
         if (adopted) sayAdopted(adopted);
       }
       const library = await api.loadLibrary(root);
-      // What its screens were left showing, before they show.
-      await loadViews(root);
-      const history = await api.loadHistory(root).catch(() => null);
-      set({ loading: "Scanning folder…", viewed: history?.viewed ?? {} });
-      const unsorted = sortItems(await api.scanUnsorted(root, library));
-      // Where it opens: its Home, Sort, or the screen it was left on, as its Home says.
-      const { useHome, REMEMBERED } = await import("./home/store");
-      const home = await useHome.getState().load(true, root).catch(() => null);
+      set({ loading: "Scanning folder…" });
+      // Where it opens: its Home, Sort, or the screen it was left on, as its Home says. Read beside the
+      // rest, unless another library is open: its Home stays its own if this one doesn't open.
+      const homeStore = import("./home/store");
+      const readHome = () => homeStore.then(({ useHome }) => useHome.getState().load(true, root)).catch(() => null);
+      const homeEarly = get().root ? null : readHome();
+      // What its screens were left showing (before they show), what was seen, and what waits in Sort.
+      const [, history, scanned, { REMEMBERED }] = await Promise.all([loadViews(root), api.loadHistory(root).catch(() => null), api.scanUnsorted(root, library), homeStore]);
+      const unsorted = sortItems(scanned);
+      const home = await (homeEarly ?? readHome());
       const last = home?.last?.screen;
       const opensOn: Screen = home?.opensOn === "sort" ? "viewer" : home?.opensOn === "last" && last && REMEMBERED.has(last) ? (last as Screen) : "home";
       const recent = [root, ...get().recentRoots.filter((r) => r !== root)];
       saveRecent(recent);
+      clearStale();
       set({
+        stale: false,
         root,
         library: joinRatings(library),
+        viewed: history?.viewed ?? {},
         unsorted,
         queue: unsorted,
         index: 0,
@@ -733,15 +895,22 @@ export const useStore = create<Store>((set, get) => ({
         albums: [],
         albumsLoaded: false,
       });
-      // Its settings (the theme, sounds, going online…) taken in; those it hasn't, given it from this computer's.
+      // Its settings (the theme, sounds, going online…) shown; the app's own for those it never had set.
       (await import("./lib/librarySettings")).adoptSettings();
+      // A phone's library is always the drive plugged into it, and it has no recent list.
+      if (!IS_MOBILE) noteDriveKind(root);
       get().toast(`${unsorted.length} unsorted items`, "ok");
       // Full scan in the background: feeds Browse and re-attaches ratings to moved files.
       void get().loadAll(true);
-      if (vault?.exists) void tidyVault(root);
+      if (vault?.exists) void tidyVault(root).then(() => markVault(root));
     } catch (e) {
       set({ loading: null });
-      get().toast(String(e), "error");
+      // Made by a newer Quire: nothing of it is open or touched, and the start card says so.
+      if (String(e).includes(NEWER_QUIRE) && !get().root) {
+        set({ openProblem: "This library was last opened with a newer Quire: update Quire to open it.", screen: "welcome" });
+        setCurrentRoot(null);
+        void api.libraryRelease().catch(() => {});
+      } else get().toast(String(e), "error");
       // The library still open keeps its hold (the claim moved to the one that didn't open).
       const open = get().root;
       if (open && open !== root) void api.libraryClaim(open).catch(() => {});
@@ -750,56 +919,44 @@ export const useStore = create<Store>((set, get) => ({
     }
   },
 
-  closeRoot() {
+  async closeRoot() {
+    const root = get().root;
     statsClosing();
-    // Written before anything is forgotten (a rating given just now is kept), then let go of.
-    const saved = flushAll().then(() => {
-      closeViews();
-      return api.libraryRelease().catch(() => {});
-    });
-    if (IS_MOBILE) void saved.then(letGoOfDrive).catch((e) => get().toast(String(e), "error"));
-    setCurrentRoot(null);
-    set({
-      vault: null,
-      pendingRoot: null,
-      vaultOpen: false,
-      root: null,
-      library: null,
-      unsorted: [],
-      allItems: [],
-      allLoaded: false,
-      albums: [],
-      albumsLoaded: false,
-      viewed: {},
-      immersive: false,
-      queue: [],
-      index: 0,
-      screen: "welcome",
-      undoStack: [],
-      settingsOpen: false,
-      importOpen: null,
-      organiseOpen: false,
-      trashOpen: false,
-      // Every page of Settings, so none stays open over the Welcome; and nothing of the library goes on.
-      driveOpen: false,
-      backupOpen: false,
-      pluginsOpen: false,
-      modelsOpen: false,
-      updatesOpen: false,
-      editMode: false,
-      editItems: [],
-      slideshow: { ...get().slideshow, playing: false },
-    });
-    return saved;
+    // An open vault closes with it, and a kept connection (Going online) ends: noted in the library
+    // while it is still there to be written to.
+    if (get().vault?.unlocked) useOnline.getState().disconnect();
+    // Written before anything is forgotten (a rating given just now is kept, and a write still under
+    // way finishes first), then let go of. What couldn't be written keeps the library open.
+    const failed = await flushAll();
+    if (get().root !== root) return false;
+    if (failed.length) {
+      get().toast(`Not saved: ${docWords(failed).join(", ")}. The library stays open: close it again to try once more.`, "error");
+      return false;
+    }
+    await letGo(true);
+    return true;
+  },
+
+  async reopenStale() {
+    const root = get().root;
+    if (!root) return;
+    // What waits is dropped, not written: it would only be refused.
+    cancelAll();
+    statsClosing();
+    await letGo(false);
+    if (!IS_MOBILE) await get().openRoot(root);
   },
 
   async rescan(quiet = false) {
     const { root, library, source } = get();
     if (!root || !library) return;
     set({ loading: "Scanning folder…" });
+    const at = movesMade;
     try {
       const unsorted = sortItems(await api.scanUnsorted(root, library));
       if (get().root !== root) return;
+      // Something moved while it looked: what it found is from before (the file moved would come back).
+      if (movesMade !== at) return get().rescan(quiet);
       const patch: Partial<State> = { unsorted, loading: null, allStale: true, albumsLoaded: false };
       if (source.kind === "unsorted") {
         const cur = get().queue[get().index];
@@ -823,7 +980,7 @@ export const useStore = create<Store>((set, get) => ({
 
   keepSettings(patch) {
     const library = get().library;
-    if (!library || takingSettings) return;
+    if (!library) return;
     const kept = library.settings ?? {};
     const changed = (Object.keys(patch) as (keyof LibrarySettings)[]).some((k) => JSON.stringify(patch[k]) !== JSON.stringify(kept[k]));
     if (!changed) return;
@@ -861,35 +1018,37 @@ export const useStore = create<Store>((set, get) => ({
   },
 
   setRating(item, rating) {
+    get().setRatings([item], rating);
+  },
+
+  setRatings(items, rating) {
     const { library } = get();
-    if (!library) return;
+    if (!library || !items.length) return;
     cue("rate");
-    const prev = library.ratings[item.key];
     const ratings = { ...library.ratings };
     const ids = { ...(library.ids ?? {}) };
-    if (rating == null) {
-      delete ratings[item.key];
-      delete ids[item.key];
-    } else {
-      ratings[item.key] = rating;
-      ids[item.key] = { ...identityOf(item), f: ids[item.key]?.f };
+    const prev: [string, number | undefined, Identity | undefined][] = [];
+    for (const item of items) {
+      const was = ratings[item.key];
+      // The same again (a key held down): nothing changes, so nothing to undo or fingerprint.
+      if (was === (rating ?? undefined) && (rating == null || ids[item.key])) continue;
+      prev.push([item.key, was, ids[item.key]]);
+      if (rating == null) {
+        delete ratings[item.key];
+        delete ids[item.key];
+      } else {
+        ratings[item.key] = rating;
+        ids[item.key] = { ...identityOf(item), f: ids[item.key]?.f };
+      }
     }
+    if (!prev.length) return;
     set((s) => ({
       library: { ...library, ratings, ids },
-      undoStack: [...s.undoStack.slice(-49), { type: "rating", key: item.key, prev, item }],
+      undoStack: [...s.undoStack.slice(-49), { type: "rating", prev, items }],
     }));
     get().saveLibrary();
-    // Content fingerprint in the background, so the rating can follow a renamed copy too.
-    if (rating != null && !ids[item.key].f) {
-      api.fileFingerprint(item.primary)
-        .then((f) => {
-          const lib = get().library;
-          if (!lib || !lib.ids?.[item.key]) return;
-          set({ library: { ...lib, ids: { ...lib.ids, [item.key]: { ...lib.ids[item.key], f } } } });
-          get().saveLibrary();
-        })
-        .catch(() => {});
-    }
+    // Content fingerprints in the background, so a rating can follow a renamed copy too.
+    if (rating != null) void fingerprintRated(items.filter((i) => !ids[i.key].f));
   },
 
   async moveCurrent(targetId, folder) {
@@ -922,7 +1081,8 @@ export const useStore = create<Store>((set, get) => ({
     if (pdfPageStays(item)) return false;
     const { root, library, busy } = get();
     const target = library?.targets.find((t) => t.id === targetId);
-    if (!root || !library || !target || busy) return false;
+    if (!root || !library || !target) return false;
+    if (busy) return stillMoving();
     // Into a bucket, a folder of yours in one, or a target inside one: filed under the year and day
     // it went in, in that folder. A target outside every bucket takes it as it is.
     const bucket = bucketOf(target, library.targets);
@@ -946,16 +1106,17 @@ export const useStore = create<Store>((set, get) => ({
     }
   },
 
-  async trashItem(item) {
+  async trashItem(item, quiet = false, batch) {
     if (pdfPageStays(item)) return false;
     const { root, library, busy } = get();
-    if (!root || !library || busy) return false;
+    if (!root || !library) return false;
+    if (busy) return stillMoving();
     set({ busy: true });
     try {
       const res = await api.trashItem(root, library, item);
-      applyMove(res.moved, item, res.item, "Deleted", true);
+      applyMove(res.moved, item, res.item, "Deleted", true, batch);
       set({ albumsLoaded: false });
-      get().toast("Moved to trash", "warn");
+      if (!quiet) get().toast("Moved to trash", "warn");
       return true;
     } catch (e) {
       get().toast(String(e), "error");
@@ -970,12 +1131,19 @@ export const useStore = create<Store>((set, get) => ({
     if (!root || !library) return [];
     if (allLoaded && !allStale && !force) return allItems;
     set({ loading: "Scanning folder…" });
+    const at = movesMade;
     try {
       const items = sortItems(await api.scanAll(root, library, true));
       // Another library opened while this one was scanned: its files aren't this one's.
       if (get().root !== root) return allItems;
+      // Something moved while it looked: what it found is from before (the file moved would come back).
+      if (movesMade !== at) return get().loadAll(true);
       set({ allItems: items, allLoaded: true, allStale: false, loading: null });
-      void get().reconcileKeys(items);
+      // A backend that can't say what it couldn't read says nothing.
+      const unread = await Promise.resolve()
+        .then(() => api.scanUnread(root))
+        .then((u) => (Array.isArray(u) ? u : []), () => []);
+      void get().reconcileKeys(items, unread);
       return items;
     } catch (e) {
       set({ loading: null });
@@ -1130,9 +1298,9 @@ export const useStore = create<Store>((set, get) => ({
     get().saveLibrary();
   },
 
-  setTranslation(key, translation) {
+  setTranslation(key, translation): Promise<void> {
     const lib = get().library;
-    if (!lib) return;
+    if (!lib) return Promise.resolve();
     const was = lib.albumTranslations?.[key];
     const albumTranslations = { ...(lib.albumTranslations ?? {}) };
     if (translation) albumTranslations[key] = translation;
@@ -1142,10 +1310,13 @@ export const useStore = create<Store>((set, get) => ({
     if (was && was !== translation && albumRatings[key] != null) albumRatings[was] = albumRatings[key];
     set({ library: joinRatings({ ...lib, albumTranslations, albumRatings }) });
     void get().saveLibrary();
-    if (was && was !== translation) {
-      void import("./tagsStore").then(({ useTags }) => useTags.getState().splitVersion(key, was));
-      void import("./artistsStore").then(({ useArtists }) => useArtists.getState().splitVersion(key, was));
-    }
+    if (!was || was === translation) return Promise.resolve();
+    // Of this library only: another opened meanwhile has its own tags and artists.
+    const root = get().root;
+    return Promise.all([
+      import("./tagsStore").then(({ useTags }) => (get().root === root ? useTags.getState().splitVersion(key, was) : undefined)),
+      import("./artistsStore").then(({ useArtists }) => (get().root === root ? useArtists.getState().splitVersion(key, was) : undefined)),
+    ]).then(() => undefined);
   },
 
   addSources(entries) {
@@ -1176,6 +1347,8 @@ export const useStore = create<Store>((set, get) => ({
   relocatePaths(pairs) {
     const { root } = get();
     if (!root || !pairs.length) return;
+    // Moved under a scan still looking (one outside the library too, which follows no key).
+    movesMade++;
     const rel = (abs: string) => abs.slice(root.length).replace(/^\/+/, "");
     // An item under an old path (the file itself, or a folder above it) gets the new one.
     const moved = (p: string): string | null => {
@@ -1224,12 +1397,15 @@ export const useStore = create<Store>((set, get) => ({
     const current = walked[get().index];
     const at = current ? queue.indexOf(current) : -1;
     const index = queue.length === 0 ? 0 : at >= 0 ? at : Math.min(get().index, queue.length - 1);
-    set({ queue, index, allItems, unsorted, infoItem: get().infoItem ? fix(get().infoItem!) : null, albumsLoaded: false, ...(targetsMoved ? { library: { ...lib!, targets: targets! } } : {}) });
+    // Undo can't bring back from where its files no longer are: steps whose files moved since are let go.
+    const undoStack = get().undoStack.filter((e) => (e.type === "move" ? !e.moves.some(([, to]) => moved(to) != null) : !e.items.some((i) => moved(i.primary) != null)));
+    set({ queue, index, allItems, unsorted, undoStack, infoItem: get().infoItem ? fix(get().infoItem!) : null, albumsLoaded: false, ...(targetsMoved ? { library: { ...lib!, targets: targets! } } : {}) });
     if (targetsMoved) void get().saveLibrary();
-    // Moved out of a target to where Sort looks: found by a scan (what was in a folder needn't be loaded).
-    if (pairs.some(([from, to]) => inside(from) && inside(to) && sortedBefore(rel(from)) && !sortedAfter(rel(to)))) void get().rescan(true);
     // Files and whole folders: what is kept by key goes with them, whether loaded or not.
     followMoves(pairs.filter(([from, to]) => inside(from) && inside(to)).map(([from, to]) => [rel(from), rel(to)] as MovePair));
+    // Moved out of a target to where Sort looks: found by a scan (what was in a folder needn't be
+    // loaded), begun after the move is followed so it isn't taken for one from before it.
+    if (pairs.some(([from, to]) => inside(from) && inside(to) && sortedBefore(rel(from)) && !sortedAfter(rel(to)))) void get().rescan(true);
   },
 
   recordView(item) {
@@ -1315,12 +1491,24 @@ export const useStore = create<Store>((set, get) => ({
   },
 
   async lockVault() {
+    // What is on show noted, and a kept connection (Going online) ended, in the library while it is
+    // still there to keep that: the subscriber below would only hear of the lock once it is gone.
+    statsClosing();
+    useOnline.getState().disconnect();
     // What is still waiting to be saved goes into the vault first: once it is locked, nothing of the
     // library is written beside it (the backend refuses).
-    await flushAll().catch(() => {});
+    const failed = await flushAll();
+    if (failed.length && !lockAnyway) {
+      lockAnyway = true;
+      get().toast(`Not locked yet: ${docWords(failed).join(", ")} couldn't be saved. Lock again to lock without ${failed.length === 1 ? "it" : "them"}.`, "error");
+      return;
+    }
     await api.vaultLock().catch(() => {});
-    get().toast("Vault locked");
-    get().closeRoot();
+    // Locked anyway, as asked a second time: what couldn't be saved can't be now, and is let go (said).
+    cancelAll();
+    if (failed.length) get().toast(`Vault locked. Not saved: ${docWords(failed).join(", ")}`, "warn");
+    else get().toast("Vault locked");
+    await letGo(!failed.length);
   },
 
   setZoom(z) {
@@ -1357,13 +1545,16 @@ export const useStore = create<Store>((set, get) => ({
     const lib = s.library!;
     const ratings = { ...lib.ratings };
     const ids = { ...(lib.ids ?? {}) };
-    if (replace && item.key in ratings) {
+    // Taking its place under another name, its rating goes with it; under the same name (Overwrite,
+    // a Revert, a plugin's replace) it stays where it is.
+    if (replace && made.key !== item.key && item.key in ratings) {
       ratings[made.key] = ratings[item.key];
       delete ratings[item.key];
-      if (ids[item.key]) {
-        ids[made.key] = { ...identityOf(made), f: undefined };
-        delete ids[item.key];
-      }
+    }
+    // What identifies it is the new file's now (its fingerprint made again), whatever its name.
+    if (replace && ids[item.key]) {
+      delete ids[item.key];
+      ids[made.key] = { ...identityOf(made), f: undefined };
     }
     // Queue: replace in place, or insert the copy right after the original.
     const qi = s.queue.findIndex((q) => q.key === item.key);
@@ -1381,7 +1572,7 @@ export const useStore = create<Store>((set, get) => ({
       allItems: withSorted(drop(s.allItems), made),
     });
     get().saveLibrary();
-    if (replace) followMoves([[item.key, made.key]]);
+    if (replace) followMoves([[item.key, made.key]], true);
   },
 
   async revertItem(item, quiet = false) {
@@ -1413,6 +1604,7 @@ export const useStore = create<Store>((set, get) => ({
       title: items.length === 1 ? `Editing ${items[0].name}` : `Editing ${items.length} items`,
       source: "Edit",
       total: items.length,
+      ...(items.some((i) => i.kind === "video") ? childPause() : {}),
       onPause: (on) => void invoke("job_pause", { id: backend, on }).catch(() => {}),
       onStop: () => void invoke("job_stop", { id: backend }).catch(() => {}),
     });
@@ -1531,27 +1723,29 @@ export const useStore = create<Store>((set, get) => ({
   setSlideshowInterval(seconds) {
     const slideshow = { ...get().slideshow, interval: seconds };
     set({ slideshow });
-    savePref("quire.slideshow", { interval: seconds, hideUi: slideshow.hideUi });
-    get().keepSettings({ slideshow: { interval: seconds, hideUi: slideshow.hideUi } });
+    keepHere("quire.slideshow", JSON.stringify({ interval: seconds, hideUi: slideshow.hideUi }));
+    settingChanged({ slideshow: { interval: seconds, hideUi: slideshow.hideUi } });
   },
 
   setSlideshowHideUi(on) {
     const slideshow = { ...get().slideshow, hideUi: on };
     set({ slideshow });
-    savePref("quire.slideshow", { interval: slideshow.interval, hideUi: on });
-    get().keepSettings({ slideshow: { interval: slideshow.interval, hideUi: on } });
+    keepHere("quire.slideshow", JSON.stringify({ interval: slideshow.interval, hideUi: on }));
+    settingChanged({ slideshow: { interval: slideshow.interval, hideUi: on } });
   },
 
   setTheme(id) {
     const mode = applyLook(id, get().themeMode);
     set({ theme: id, mode });
-    get().keepSettings({ theme: id });
+    if (keptByApp()) keepLook(id, get().themeMode);
+    settingChanged({ theme: id });
   },
 
   setThemeMode(themeMode) {
     const mode = applyLook(get().theme, themeMode);
     set({ themeMode, mode });
-    get().keepSettings({ mode: themeMode });
+    if (keptByApp()) keepLook(get().theme, themeMode);
+    settingChanged({ mode: themeMode });
   },
 
   toggleNav() {
@@ -1574,10 +1768,10 @@ export const useStore = create<Store>((set, get) => ({
     savePref("quire.sideCollapsed", { v: hide });
   },
 
-  async reconcileKeys(items) {
+  async reconcileKeys(items, unread = []) {
     // One at a time: a second look (Browse opened while the first ran) starts once the first is done,
     // from what it left.
-    const run = reconciling.then(() => reconcileNow(items));
+    const run = reconciling.then(() => reconcileNow(items, unread));
     reconciling = run.catch(() => {});
     try {
       await run;
@@ -1611,43 +1805,27 @@ export const useStore = create<Store>((set, get) => ({
   },
 
   setPageTurns(on) {
-    try {
-      localStorage.setItem("quire.pageTurns", on ? "1" : "0");
-    } catch {
-      /* ignore */
-    }
+    keepHere("quire.pageTurns", on ? "1" : "0");
     set({ pageTurns: on });
-    get().keepSettings({ pageTurns: on });
+    settingChanged({ pageTurns: on });
   },
 
   setSeriesTogether(on) {
-    try {
-      localStorage.setItem("quire.seriesTogether", on ? "1" : "0");
-    } catch {
-      /* ignore */
-    }
+    keepHere("quire.seriesTogether", on ? "1" : "0");
     set({ seriesTogether: on });
-    get().keepSettings({ seriesTogether: on });
+    settingChanged({ seriesTogether: on });
   },
 
   setBoardPictures(v) {
-    try {
-      localStorage.setItem("quire.boardPictures", v);
-    } catch {
-      /* ignore */
-    }
+    keepHere("quire.boardPictures", v);
     set({ boardPictures: v });
-    get().keepSettings({ boardPictures: v });
+    settingChanged({ boardPictures: v });
   },
 
   setBoardFix(v) {
-    try {
-      localStorage.setItem("quire.boardFix", JSON.stringify(v));
-    } catch {
-      /* ignore */
-    }
+    keepHere("quire.boardFix", JSON.stringify(v));
     set({ boardFix: v });
-    get().keepSettings({ boardFix: v });
+    settingChanged({ boardFix: v });
   },
 
   makeSeries(keys) {
@@ -1704,13 +1882,9 @@ export const useStore = create<Store>((set, get) => ({
   },
 
   setFitMode(fitMode) {
-    try {
-      localStorage.setItem("quire.fit", fitMode);
-    } catch {
-      /* ignore */
-    }
+    keepHere("quire.fit", fitMode);
     set({ fitMode });
-    get().keepSettings({ fit: fitMode });
+    settingChanged({ fit: fitMode });
   },
 
   async undo() {
@@ -1727,7 +1901,11 @@ export const useStore = create<Store>((set, get) => ({
       } while (batch && isBatch(get().undoStack[get().undoStack.length - 1], batch));
       if (top.type === "move") get().toast(`Undid: ${top.label}${n > 1 ? ` (${n} pictures)` : ""}`, "ok");
     } catch (e) {
-      get().toast(`Undo failed: ${e}`, "error");
+      // Off the list: one step that can't be undone mustn't stand in front of every one before it.
+      const failed = get().undoStack[get().undoStack.length - 1];
+      set({ undoStack: get().undoStack.slice(0, -1) });
+      const what = failed?.type === "move" ? `"${failed.label}" (${failed.item.name})` : "the rating";
+      get().toast(`Couldn't undo ${what}: ${e}. It is off the undo list; its files are where they are now.`, "error");
     } finally {
       set({ busy: false });
     }
@@ -1824,13 +2002,22 @@ export const useStore = create<Store>((set, get) => ({
 
   async emptyTrash() {
     const { root, library } = get();
-    if (!root || !library) return 0;
-    const n = await api.emptyTrash(root, library);
-    // Everything that was in the trash is gone for good: what is known of it, everywhere.
-    forgetGone({ keys: [], folders: [library.trashDir] });
-    return n;
+    if (!root || !library) return { deleted: 0, left: [] };
+    const deleted = await api.emptyTrash(root, library);
+    // Emptied, everything that was in it is gone for good: what is known of it, everywhere. Stopped
+    // halfway, what is still in it keeps what is known of it.
+    const left = (await api.scanTrash(root, library)) ?? [];
+    if (!left.length) forgetGone({ keys: [], folders: [library.trashDir] });
+    return { deleted, left };
   },
 }));
+
+libraryKeeps((patch) => useStore.getState().keepSettings(patch));
+sayFailedSaves((text) => useStore.getState().toast(text, "error"));
+// The parts of the app that keep things by key: loaded when they aren't yet, and told of moves and of
+// what is gone; one failing is said.
+partsAre(LIBRARY_PARTS, (text) => useStore.getState().toast(text, "error"));
+whenStale(() => useStore.setState({ stale: true }));
 
 /** Looks for moved files run one after another. */
 let reconciling: Promise<void> = Promise.resolve();
@@ -1849,21 +2036,28 @@ export interface Gone {
 function goneTest(g: Gone): (key: string) => boolean {
   const keys = new Set(g.keys);
   const folders = g.folders.map((f) => f.replace(/\/+$/, "")).filter(Boolean);
-  return (k) => keys.has(k) || folders.some((f) => k === f || k.startsWith(`${f}/`));
+  // A PDF's pages ("book.pdf#3") go with it.
+  return (k) => keys.has(k) || keys.has(pdfOf(k) ?? k) || folders.some((f) => k === f || k.startsWith(`${f}/`));
 }
 
 /**
  * What the library knows of things gone for good (purged from the trash, deleted in Files, missing a
  * month), forgotten everywhere it is kept: the library file (ratings, identities, sources, series,
  * what was seen; an album's rating, language, cover and translation link; where trashed things came
- * from), tags and the tag index, artists, people and faces, the Home's filters and pins, the
- * duplicate check's fingerprints, and versions. Plugins are told. The one list of what is kept by
- * key: a store added later is added here, or what it keeps outlives what it was of.
+ * from), Undo's steps that would bring them back; and every part of the app that keeps things by key
+ * (tags and the tag index, artists, people and faces, the Home's filters and pins, the scrapbook's
+ * boards, the duplicate check's fingerprints, versions, plugins) is told, each in its own file (see
+ * lib/libraryEvents). A store added later signs up there and is listed in lib/libraryParts, or what
+ * it keeps outlives what it was of.
  */
 export function forgetGone(g: Gone) {
   if (!g.keys.length && !g.folders.length) return;
   stat({ e: "gone", keys: g.keys, folders: g.folders });
   const gone = goneTest(g);
+  // An album translation whose original goes is unlinked first, as the reader's Unlink does: it
+  // keeps the album's rating, tags and artist (kept on the original's key), not lost with it.
+  const links = Object.entries(useStore.getState().library?.albumTranslations ?? {}).filter(([original, translation]) => gone(original) && !gone(translation));
+  const split = Promise.all(links.map(([original]) => useStore.getState().setTranslation(original, null).catch(() => {})));
   const s = useStore.getState();
   const lib = s.library;
   const root = s.root;
@@ -1888,35 +2082,13 @@ export function forgetGone(g: Gone) {
       trashFrom: drop(lib.trashFrom),
     },
     viewed: drop(s.viewed)!,
+    // A step that would bring back what is gone can't be undone any more: off the list, not in the way.
+    undoStack: s.undoStack.filter((e) => (e.type === "move" ? !gone(e.toKey) : !e.prev.some(([k]) => gone(k)))),
   });
   scheduleHistorySave();
   void s.saveLibrary();
-  const here = () => useStore.getState().root === root;
-  void import("./tagsStore")
-    .then(async ({ useTags }) => {
-      await useTags.getState().load();
-      if (here()) useTags.getState().forgetKeys(gone);
-    })
-    .catch(() => {});
-  void import("./artistsStore")
-    .then(async ({ useArtists }) => {
-      await useArtists.getState().load();
-      if (here()) useArtists.getState().forget(gone);
-    })
-    .catch(() => {});
-  void import("./peopleStore")
-    .then(async ({ usePeople }) => {
-      // Loaded first: People forgets (and follows) only the library its document is of.
-      await usePeople.getState().load();
-      if (!here()) return;
-      for (const f of g.folders) usePeople.getState().forget(`${f.replace(/\/+$/, "")}/`);
-      for (const k of g.keys) usePeople.getState().forget(k);
-    })
-    .catch(() => {});
-  void import("./home/store").then(({ useHome }) => void (here() && useHome.getState().forget(gone))).catch(() => {});
-  void import("./dupesStore").then(({ useDupes }) => (here() ? useDupes.getState().forget(gone) : undefined)).catch(() => {});
-  void import("./versionsStore").then(({ useVersions }) => (here() ? useVersions.getState().load(true) : undefined)).catch(() => {});
-  void import("./plugins/host").then((host) => host.broadcast?.("forgotten", { keys: g.keys, folders: g.folders })).catch(() => {});
+  // Tags and artists forget once it is unlinked (`unlinked`): the translation has its copy of the album's first.
+  void emitForgotten({ keys: g.keys, folders: g.folders, gone, here: () => useStore.getState().root === root, unlinked: split });
 }
 
 /** Files gone for good, by key (see `forgetGone`). */
@@ -1927,43 +2099,95 @@ export function forgetKeys(keys: string[]) {
 /**
  * Files moved outside the app (in Finder, say): what is kept under their old keys is found by what
  * is known of each file (lib/reconcile) and follows them, as a move in the app does. Then the
- * snapshot of what is where now is kept for next time.
+ * snapshot of what is where now is kept for next time. What the scan couldn't see (`unread`
+ * folders, a sort target whose drive isn't there, PDFs while the albums aren't known) is left
+ * exactly as it was: not missing, not looked for, not forgotten.
  */
-async function reconcileNow(items: MediaItem[]): Promise<void> {
+async function reconcileNow(items: MediaItem[], unread: string[]): Promise<void> {
   const { library, root } = useStore.getState();
   if (!library || !root) return;
-  const [{ useTags, isAlbumTagKey, typeOf }, { useDupes }, { useArtists }] = await Promise.all([import("./tagsStore"), import("./dupesStore"), import("./artistsStore")]);
-  // The artists can't hold up finding moves: without them, their pictures are found by the rest.
-  await Promise.all([useTags.getState().load(), useDupes.getState().loadCache(), useArtists.getState().load().catch(() => null)]);
+  const [{ useTags, isAlbumTagKey, typeOf }, { useDupes }, { useArtists }, { usePeople }, { useVersions }] = await Promise.all([import("./tagsStore"), import("./dupesStore"), import("./artistsStore"), import("./peopleStore"), import("./versionsStore")]);
+  // Artists, people and versions can't hold up finding moves: without them, their pictures are found by the rest.
+  await Promise.all([useTags.getState().load(), useDupes.getState().loadCache(), useArtists.getState().load().catch(() => null), usePeople.getState().load().catch(() => null), useVersions.getState().load().catch(() => null)]);
   // No snapshot (or none readable): as before there were any.
   const snap = readSnapshot(await Promise.resolve().then(() => api.snapshotLoad(root)).catch(() => null));
-  if (useStore.getState().root !== root || !useStore.getState().library) return;
-  const lib = useStore.getState().library!;
+  const st = useStore.getState();
+  if (st.root !== root || !st.library) return;
+  const lib = st.library;
   const d = useTags.getState().data;
   const cache = useDupes.getState().cacheRoot === root ? useDupes.getState().cache : {};
-  const present = new Set(items.map((i) => i.key));
-  // Kept by a file: a rating, or tags of yours (a bucket folder's tag says where it is, not what it is).
+  // A PDF isn't a scan item, but it is known by the walk's own list of them (wherever it lies, in an
+  // album's folder or not) and by the albums (size and time with it): its pages ("book.pdf#3") are
+  // there while it is, and it is looked for and followed as a file. Neither list known (an older
+  // backend, no albums yet): PDFs are left as they were, not missing.
+  const walked: Present[] | null = await Promise.resolve()
+    .then(() => api.scanPdfs(root, lib))
+    .then((list) => (Array.isArray(list) ? list.map((f) => ({ key: f.key, dir: dirOf(f.key), size: f.size, modified: f.modified, primary: f.primary })) : null))
+    .catch(() => null);
+  if (useStore.getState().root !== root) return;
+  const albumPdfs: Present[] = st.albumsLoaded ? st.albums.filter((a) => a.pdf).map((a) => ({ key: a.key, dir: dirOf(a.key), size: a.bytes, modified: a.modified, primary: a.path })) : [];
+  const have = new Set((walked ?? []).map((f) => f.key));
+  const pdfs: Present[] | null = walked || st.albumsLoaded ? [...(walked ?? []), ...albumPdfs.filter((a) => !have.has(a.key))] : null;
+  const files: Present[] = pdfs?.length ? [...items, ...pdfs] : items;
+  const present = new Set(files.map((i) => i.key));
+  const here = (k: string) => present.has(k) || present.has(pdfOf(k) ?? k);
+  // A file in the trash is where it is (the trash isn't scanned): never a missing file to look for,
+  // else a twin of it elsewhere takes its rating and series place.
+  const trashPrefix = `${lib.trashDir.replace(/\/+$/, "")}/`;
+  // Nor is one this look didn't reach: in a sort target outside the library whose drive is unplugged
+  // (or the library opened on the phone), in a folder the scan couldn't read, a PDF while the albums
+  // aren't known. Not missing, only not looked at.
+  const away = unreached(lib.targets, items);
+  const unreadDirs = unread.map((u) => u.replace(/[/\\]+$/, ""));
+  const unseen = (k: string) => away(k) || unreadDirs.some((u) => !u || under(k, u)) || (!pdfs && /\.pdf(#\d+)?$/i.test(k));
+  // Kept by a file: a rating, a source, an artist, tags of yours (a bucket folder's tag says where
+  // it is, not what it is), a named face or someone said to be in it, a version link, a series place.
   const places = new Set(d?.places ?? []);
   const ownTags = (k: string) => !isAlbumTagKey(k) && !!d?.tags[k]?.some((id) => !places.has(typeOf(id)));
   const assigned = useArtists.getState().doc?.items ?? {};
-  const kept = (k: string) => k in lib.ratings || k in (lib.sources ?? {}) || k in assigned || ownTags(k);
+  const people = usePeople.getState();
+  const named = people.docRoot === root && people.doc ? people.doc : null;
+  const faced = new Set(named ? [...people.faces.filter((f) => named.faces[f.id]).map((f) => f.key), ...Object.keys(named.present ?? {})] : []);
+  const versions = useVersions.getState();
+  const versioned = new Set(versions.linksFor === root ? Object.values(versions.links).flatMap((l) => [l.madeAt, l.fromAt]) : []);
+  const inSeries = new Set([...(lib.series ?? []).flat(), ...(lib.seriesNot ?? []).flatMap((p) => p.split("|"))]);
+  const kept = (k: string) => k in lib.ratings || k in (lib.sources ?? {}) || k in assigned || ownTags(k) || faced.has(k) || versioned.has(k);
+  const keys = new Set([...Object.keys(lib.ratings), ...Object.keys(lib.sources ?? {}), ...Object.keys(assigned), ...Object.keys(d?.tags ?? {}).filter(ownTags), ...faced, ...versioned, ...inSeries]);
+  // What is kept for an album (its rating, language, cover, translation link, tags): a PDF's is the
+  // PDF's, found as a file; a folder's follows the folder, which is read from its pages found moved,
+  // so a vacated album's pages are looked for too, rated or not.
+  const albumKeys = new Set([...Object.keys(lib.albumRatings), ...Object.keys(lib.albumLanguages ?? {}), ...Object.keys(lib.albumCovers ?? {}), ...Object.entries(lib.albumTranslations ?? {}).flat(), ...Object.keys(d?.tags ?? {}).filter(isAlbumTagKey).map((k) => k.slice(6))]);
+  // A page is kept as its PDF: what is kept for "book.pdf#3" is looked for as "book.pdf".
+  const pdfKept = new Set<string>();
+  for (const k of [...keys, ...albumKeys]) {
+    const pdf = /\.pdf$/i.test(k) ? k : pdfOf(k);
+    if (!pdf) continue;
+    pdfKept.add(pdf);
+    keys.delete(k);
+    keys.add(pdf);
+  }
+  const occupied = new Set<string>();
+  for (const k of present) for (let dir = dirOf(k); dir && !occupied.has(dir); dir = dirOf(dir)) occupied.add(dir);
+  const vacated = new Set([...albumKeys].filter((a) => a && !pdfKept.has(a) && !occupied.has(a) && !unseen(a)));
+  const inVacated = (k: string) => {
+    for (let dir = dirOf(k); dir && vacated.size; dir = dirOf(dir)) if (vacated.has(dir)) return true;
+    return false;
+  };
+  if (snap && vacated.size) for (const k of [...snapshotKeys(snap), ...Object.keys(snap.gone)]) if (inVacated(k)) keys.add(k);
+  const keeps = (k: string) => kept(k) || inSeries.has(k) || pdfKept.has(k) || inVacated(k);
   // Missing files and what is known of each, best first: the snapshot (as it was last time, and
   // when last seen), its record of files gone with something kept, a rating's identity, the tag
   // index's, the duplicate scanner's (with its content fingerprint).
   const orphans = new Map<string, Orphan>();
-  // A file in the trash is where it is (the trash isn't scanned): never a missing file to look for,
-  // else a twin of it elsewhere takes its rating and series place.
-  const trashPrefix = `${lib.trashDir.replace(/\/+$/, "")}/`;
   const know = (k: string, id: Orphan) => {
-    if (k && !present.has(k) && !isAlbumTagKey(k) && !k.startsWith(trashPrefix)) orphans.set(k, { ...id, ...(orphans.get(k) ?? {}) });
+    if (k && !here(k) && !pdfOf(k) && !isAlbumTagKey(k) && !k.startsWith(trashPrefix) && !unseen(k)) orphans.set(k, { ...id, ...(orphans.get(k) ?? {}) });
   };
-  const keys = new Set([...Object.keys(lib.ratings), ...Object.keys(lib.sources ?? {}), ...Object.keys(assigned), ...Object.keys(d?.tags ?? {}).filter(ownTags)]);
   for (const k of keys) {
-    if (present.has(k)) continue;
+    if (here(k)) continue;
     const seen = seenIn(snap, k);
-    if (seen && snap) know(k, { s: seen[0], m: seen[1], lastSeen: snap.at });
+    if (seen && snap) know(k, { s: seen[0], m: seen[1], lastSeen: snap.at, lastScan: snap.scan });
     const g = snap?.gone[k];
-    if (g) know(k, { s: g[0], m: g[1], lastSeen: g[2] });
+    if (g) know(k, goneOrphan(g));
   }
   for (const [k, id] of Object.entries(lib.ids ?? {})) know(k, id);
   for (const [k, id] of Object.entries(d?.indexed ?? {})) know(k, { s: id.s, m: id.m });
@@ -1971,17 +2195,34 @@ async function reconcileNow(items: MediaItem[]): Promise<void> {
   // Kept from before files had identities: found by name where its neighbours went (an old
   // rating also by a name one of a kind on both sides, as it always was).
   for (const k of keys) know(k, k in lib.ratings ? { byName: true } : {});
+  // A name given to another picture: the one that had it is looked for where it went (the app's
+  // own edits say what the file is now, so they aren't taken for one).
+  if (snap)
+    for (const [k, o] of reusedKeys(snap, files, (it) => keeps(it.key) && !unseen(it.key) && !(lib.ids?.[it.key]?.s === it.size && lib.ids[it.key].m === it.modified))) orphans.set(k, o);
   let moves: [string, string][] = [];
+  let stopped = false;
   if (orphans.size) {
-    const taken = new Set(items.filter((i) => kept(i.key)).map((i) => i.key));
-    const firstSeen = (key: string) => (snap ? (seenIn(snap, key)?.[2] ?? Number.MAX_SAFE_INTEGER) : undefined);
-    moves = await findMoves({ orphans, items, taken, firstSeen, fingerprint: (p) => api.fileFingerprint(p) });
+    const taken = new Set(files.filter((i) => keeps(i.key)).map((i) => i.key));
+    const { job, gate } = steppedJob({ title: `Looking for ${orphans.size} file${orphans.size === 1 ? "" : "s"} moved outside the app`, source: "Library", total: orphans.size * 2 });
+    try {
+      moves = await findMoves({
+        orphans,
+        items: files,
+        taken,
+        firstSeen: (key) => (snap ? firstSeenIn(snap, key) : undefined),
+        fingerprint: (p) => api.fileFingerprint(p),
+        pass: (done, total) => (job.update({ done, total }), gate.pass()),
+      });
+    } finally {
+      job.finish();
+    }
+    stopped = gate.stopped;
     if (useStore.getState().root !== root) return;
     if (moves.length) {
       // Found with its size or time changed but not its content (its sidecars tidied away, its time
       // rounded by another drive): what was made of it (fingerprints, a video's frames, the tag
       // index's) is told so; else all of it would be made again.
-      const byKey = new Map(items.map((i) => [i.key, i]));
+      const byKey = new Map(files.map((i) => [i.key, i]));
       const restamp: [string, number, number][] = [];
       for (const [from, to] of moves) {
         const now = byKey.get(to);
@@ -1995,61 +2236,94 @@ async function reconcileNow(items: MediaItem[]): Promise<void> {
         }
       }
       if (restamp.length) await Promise.resolve().then(() => api.tagsIndexRestamp(root, restamp)).catch(() => {});
-      // Folders moved whole (an album renamed): their own keys follow too.
-      followMoves([...folderMoves(moves, present), ...moves]);
+      // Folders moved whole (an album renamed): their own keys follow too. What this look couldn't
+      // see counts as still there.
+      const stays = snap ? [...present, ...snapshotKeys(snap).filter(unseen)] : present;
+      followMoves([...folderMoves(moves, stays, snap ? snapshotKeys(snap) : []), ...moves]);
       useStore.getState().toast(`${moves.length} file${moves.length === 1 ? "" : "s"} moved outside the app: their ratings, tags and scan results went with them`, "ok");
     }
   }
-  // A series member gone for good (deleted outside the app, not found anywhere, not in the trash)
-  // leaves its series: a ghost would keep its partner counted as "in a series" for ever.
-  const lib2 = useStore.getState().library;
-  if (lib2 && useStore.getState().root === root) {
-    const trash = `${lib2.trashDir.replace(/\/+$/, "")}/`;
-    const movedTo = new Set(moves.map(([, to]) => to));
-    const here = (k: string) => present.has(k) || movedTo.has(k) || k.startsWith(trash);
-    const ghosts = (lib2.series ?? []).flat().filter((k) => !here(k));
-    const notGone = (lib2.seriesNot ?? []).filter((p) => p.split("|").some((k) => !here(k)));
-    if (ghosts.length || notGone.length) {
-      const series = lib2.series ? without(lib2.series, ghosts) : lib2.series;
-      const seriesNot = lib2.seriesNot?.filter((p) => !notGone.includes(p));
-      useStore.setState({ library: { ...lib2, series, seriesNot } });
-      void useStore.getState().saveLibrary();
-    }
-  }
   // Deleted outside the app and not seen for a month: what was kept for it is let go (a rating, its
-  // identity, where it came from, tags, faces, artist), else every file ever deleted in Finder would
-  // be looked for on every scan for ever. The snapshot says when each was last seen.
+  // identity, where it came from, tags, faces, artist, its place in a series), else every file ever
+  // deleted in Finder would be looked for on every scan for ever. The snapshot says since when each
+  // was missing. One this look didn't see is waiting, not gone; and a look stopped part way may not
+  // have got to it, so it lets nothing go.
+  const now = Date.now();
   const found = new Set(moves.map(([from]) => from));
-  const stale = Object.entries(snap?.gone ?? {})
-    .filter(([k, g]) => !present.has(k) && !found.has(k) && !k.startsWith(trashPrefix) && Date.now() - g[2] > FORGET_AFTER_MS)
-    .map(([k]) => k);
+  const stale = stopped
+    ? []
+    : Object.entries(snap?.gone ?? {})
+        .filter(([k, g]) => !here(k) && !found.has(k) && !k.startsWith(trashPrefix) && !unseen(k) && now - g[2] > FORGET_AFTER_MS)
+        .map(([k]) => k);
   if (stale.length && useStore.getState().root === root) {
     forgetKeys(stale);
     useStore.getState().toast(`${stale.length} file${stale.length === 1 ? "" : "s"} deleted outside the app over a month ago: what was kept for ${stale.length === 1 ? "it" : "them"} was let go`, "ok");
   }
+  // A series member missing (deleted outside the app, not found anywhere, not in the trash) leaves
+  // its series as a rating goes, after a month: a ghost would keep its partner counted as "in a
+  // series" for ever, but one look that couldn't see it (a drive slow to mount) mustn't take a
+  // series apart. So its place counts as something kept, and the snapshot ages it. A PDF's page
+  // goes with its PDF.
+  const lib2 = useStore.getState().library ?? lib;
+  const inSeries2 = new Set([...(lib2.series ?? []).flat(), ...(lib2.seriesNot ?? []).flatMap((p) => p.split("|"))]);
+  const placed = (k: string) => inSeries2.has(k) && !k.startsWith(trashPrefix);
+  // The reused names found: the file there now is another picture.
+  const renewed = new Set(moves.map(([from]) => from).filter((k) => present.has(k)));
   // What is where now, and what is missing with something kept (not what was just found).
-  const next = nextSnapshot(snap, items, (k) => kept(k) && !found.has(k) && !stale.includes(k), Date.now());
+  const letGo = new Set(stale);
+  const next = nextSnapshot(snap, files, (k) => (keeps(k) || placed(k)) && !found.has(k) && !letGo.has(k), now, { unseen, renewed });
+  // A member missing that no snapshot ever saw (there was none, or it was missing already): from now.
+  const movedTo = new Set(moves.map(([, to]) => to));
+  for (const k of inSeries2) if (placed(k) && !kept(k) && !here(k) && !pdfOf(k) && !movedTo.has(k) && !unseen(k) && !next.gone[k] && !letGo.has(k)) next.gone[k] = [0, 0, now];
   if (!snap || snapshotSig(next) !== snapshotSig(snap)) await Promise.resolve().then(() => api.snapshotSave(root, next)).catch(() => {});
 }
+
+/** The PDF a page key is of ("book.pdf" for "book.pdf#3"), if it is one. */
+const pdfOf = (key: string) => /^(.+\.pdf)#\d+$/i.exec(key)?.[1];
+
+/** A key at or under a folder, on a separator. */
+const under = (k: string, dir: string) => k === dir || k.startsWith(`${dir}/`) || k.startsWith(`${dir}\\`);
+
+/** Every file key a snapshot knows of. */
+function snapshotKeys(snap: { files: Record<string, Record<string, unknown>> }): string[] {
+  const out: string[] = [];
+  for (const [dir, names] of Object.entries(snap.files)) for (const name of Object.keys(names)) out.push(dir ? `${dir}/${name}` : name);
+  return out;
+}
+
+/** Whether a key is in a sort target outside the library that a scan (these items) didn't reach. */
+function unreached(targets: Target[], items: MediaItem[]): (key: string) => boolean {
+  const path = (t: Target) => t.path.replace(/[/\\]+$/, "");
+  const outside = targets.filter((t) => t.path.startsWith("/") || /^[A-Za-z]:/.test(t.path));
+  if (!outside.length) return () => false;
+  // Reached: a file of it (or of a target inside it) was found.
+  const reached = new Set(items.map((i) => i.targetId));
+  const away = outside.filter((t) => !targets.some((u) => reached.has(u.id) && under(path(u), path(t)))).map(path);
+  return (k) => away.some((dir) => under(k, dir));
+}
+
+/** Moves made (in the app, or found made): a scan begun before one is of how things were. */
+let movesMade = 0;
 
 /**
  * Everything kept by a file's or folder's key goes with it when it moves, in the app or found moved
  * after the fact (a pair: a file's key, or a folder's and everything under it). The library (ratings,
- * identities, album ratings, languages and translation links, album roots), the history, the tags
- * (an album's too, the pages an album was read by, turned-down suggestions) with the tag index, the
- * duplicate scanner's fingerprints, and plugins (a "moved" event). Tags and fingerprints are loaded
- * for it when they aren't yet: they would otherwise stay behind under the old keys.
+ * identities, album ratings, languages and translation links, album roots, sort targets, the trash
+ * and where trashed things came from), the history and Browse's folders here; then every part that
+ * keeps things by key (Show similar, the tags with the tag index, the duplicate scanner, people and
+ * faces, the Home, artists, the scrapbook, versions, plugins), each in its own file (see
+ * lib/libraryEvents). Those not loaded yet are loaded for it, and load what they keep first: they
+ * would otherwise stay behind under the old keys. `files`: every pair is a single file (a picture
+ * sorted, trashed, edited), so what is kept is looked up by its key and not passed over whole.
  */
-export function followMoves(pairs: MovePair[]) {
-  const move = mover(pairs);
+export function followMoves(pairs: MovePair[], files = false) {
+  const move = mover(pairs, files);
   if (!pairs.some(([a, b]) => a !== b)) return;
+  movesMade++;
   // The viewing log is only added to: it notes the move, and its reader follows it.
   stat({ e: "moved", pairs: pairs.filter(([a, b]) => a !== b) });
-  // Show similar's picture, and those it found, moved while its likes show.
-  void import("./similarStore")
-    .then(({ followSimilar }) => followSimilar(move))
-    .catch(() => {});
   const s = useStore.getState();
+  const root = s.root;
   const lib = s.library;
   if (lib) {
     const ratings = rekeyRecord(lib.ratings, move);
@@ -2072,7 +2346,13 @@ export function followMoves(pairs: MovePair[]) {
     const rootsMoved = lib.albumRoots.some((r) => move(r) != null);
     // A sort target (a bucket too) in the library follows its folder.
     const targetsMoved = lib.targets.some((t) => !t.path.startsWith("/") && move(t.path) != null);
-    if (ratings || ids || albumRatings || albumLanguages || albumCovers || sources || albumTranslations || albumNotVersions || series || seriesNot || rootsMoved || targetsMoved) {
+    // What is in the trash, by its key there; where it came from follows a folder moved (a file's
+    // own old place isn't another file's new one), and so does the trash itself.
+    const trashKeys = rekeyRecord(lib.trashFrom ?? {}, move);
+    const fromMoved = !move.keys && Object.values(trashKeys ?? lib.trashFrom ?? {}).some((k) => move(k) != null);
+    const trashFrom = fromMoved ? Object.fromEntries(Object.entries(trashKeys ?? lib.trashFrom ?? {}).map(([k, v]) => [k, move(v) ?? v])) : trashKeys;
+    const trashDir = move.keys ? null : move(lib.trashDir);
+    if (ratings || ids || albumRatings || albumLanguages || albumCovers || sources || albumTranslations || albumNotVersions || series || seriesNot || rootsMoved || targetsMoved || trashFrom || trashDir) {
       useStore.setState({
         library: {
           ...lib,
@@ -2088,6 +2368,8 @@ export function followMoves(pairs: MovePair[]) {
           seriesNot: seriesNot ?? lib.seriesNot,
           albumRoots: rootsMoved ? lib.albumRoots.map((r) => move(r) ?? r) : lib.albumRoots,
           targets: targetsMoved ? lib.targets.map((t) => (!t.path.startsWith("/") && move(t.path) != null ? { ...t, path: move(t.path)! } : t)) : lib.targets,
+          trashFrom: trashFrom ?? lib.trashFrom,
+          trashDir: trashDir ?? lib.trashDir,
         },
       });
       void useStore.getState().saveLibrary();
@@ -2098,76 +2380,11 @@ export function followMoves(pairs: MovePair[]) {
     useStore.setState({ viewed });
     scheduleHistorySave();
   }
-  const root = s.root;
-  void import("./tagsStore").then(async ({ useTags, isAlbumTagKey }) => {
-    await useTags.getState().load();
-    const d = useTags.getState().data;
-    if (!d || useStore.getState().root !== root) return;
-    // An album's tags sit under "album:<its folder>".
-    const tagKey = (k: string) => (isAlbumTagKey(k) ? (() => { const to = move(k.slice(6)); return to == null ? null : `album:${to}`; })() : move(k));
-    // Tags it has at its new key already (a bucket's, or given there since) are kept beside the moved ones.
-    const tags = rekeyRecord(d.tags, tagKey, (here, moved) => [...new Set([...moved, ...here])]);
-    const auto = rekeyRecord(d.auto, move);
-    const indexed = rekeyRecord(d.indexed, move);
-    const albums0 = rekeyRecord(d.albums ?? {}, move) ?? d.albums ?? {};
-    const pagesMoved = Object.values(albums0).some((list) => list.some((k) => move(k) != null));
-    const albums = pagesMoved ? Object.fromEntries(Object.entries(albums0).map(([a, list]) => [a, list.map((k) => move(k) ?? k)])) : albums0;
-    const deniedMoved = Object.values(d.denied ?? {}).some((list) => list.some((k) => tagKey(k) != null));
-    const denied = deniedMoved ? Object.fromEntries(Object.entries(d.denied ?? {}).map(([t, list]) => [t, list.map((k) => tagKey(k) ?? k)])) : d.denied;
-    // The backend's index (embeddings and the tagger's words) is kept by file: told each file that moved.
-    const files: MovePair[] = [...new Set([...Object.keys(d.indexed), ...Object.keys(d.auto)])].flatMap((k) => {
-      const to = move(k);
-      return to == null ? [] : [[k, to] as MovePair];
-    });
-    if (files.length && root) void api.tagsIndexRename(root, files).catch(() => {});
-    if (!tags && !auto && !indexed && albums === d.albums && denied === d.denied) return;
-    useTags.setState({ data: { ...d, tags: tags ?? d.tags, auto: auto ?? d.auto, indexed: indexed ?? d.indexed, albums, denied } });
-    useTags.getState().save();
-  });
-  void import("./dupesStore").then(async ({ useDupes, CACHE_VERSION }) => {
-    await useDupes.getState().loadCache();
-    const ds = useDupes.getState();
-    if (!root || ds.cacheRoot !== root) return;
-    // In place: a running scan keeps adding to the same cache and saves it.
-    const cache = ds.cache;
-    let moved = 0;
-    for (const k of Object.keys(cache)) {
-      const to = move(k);
-      if (to == null) continue;
-      if (!(to in cache)) cache[to] = cache[k];
-      delete cache[k];
-      moved++;
-    }
-    const ignored = ds.ignored.map((g) => ({ ...g, keys: g.keys.map((k) => move(k) ?? k) }));
-    if (!moved && !ds.ignored.some((g) => g.keys.some((k) => move(k) != null))) return;
-    // The kept match was of the old keys: made again when next looked at.
-    useDupes.setState({ ignored, matched: null });
-    void api.saveCache(root, { version: CACHE_VERSION, sigs: cache, ignored, matched: null }).catch(() => {});
-    // Matched again when the Duplicates screen is next looked at, not now.
-    if (useStore.getState().screen === "dupes") void useDupes.getState().refreshCandidates();
-  });
-  // Its faces, and People's folders left out of the face scan.
-  // Loaded first, as the others: People follows only the library its document is of, and it may not
-  // have been opened yet (moves made in Finder are followed as the library opens).
-  void import("./peopleStore").then(async ({ usePeople }) => {
-    await usePeople.getState().load();
-    if (useStore.getState().root === root) usePeople.getState().follow(pairs);
-  }).catch(() => {});
-  // The Home's folders, sources and pinned pictures too.
-  void import("./home/store").then(({ useHome }) => useHome.getState().follow(pairs)).catch(() => {});
-  // A picture's artists go with it.
-  void import("./artistsStore").then(async ({ useArtists }) => {
-    await useArtists.getState().load();
-    if (useStore.getState().root === root) useArtists.getState().follow(move);
-  }).catch(() => {});
-  // A sticker remembers the picture it was cut from, and a board the library's pictures it points at.
-  void import("./scrapbook/store").then(async ({ useScrapbook }) => {
-    await useScrapbook.getState().load();
-    if (useStore.getState().root === root) useScrapbook.getState().follow(move);
-  }).catch(() => {});
-  // Where a version and its original are, for Info.
-  if (root) void Promise.resolve().then(() => api.versionsFollow(root, pairs)).catch(() => {});
-  void import("./plugins/host").then((host) => host.broadcast?.("moved", { moves: pairs })).catch(() => {});
+  // Browse's folders picked follow theirs (a file moving moves no folder).
+  const browsed = s.browseFilters.folders;
+  if (!move.keys && browsed?.some((k) => move(k) != null)) s.setBrowseFilters({ folders: browsed.map((k) => move(k) ?? k) });
+  // Then every part that keeps things by key, each in its own file (see lib/libraryEvents).
+  void emitMoved({ pairs, move, root, here: () => useStore.getState().root === root });
 }
 
 /** A file moved by the app (or brought back from the trash): what is kept by its key follows it. */
@@ -2218,7 +2435,7 @@ export function applyMove(moves: [string, string][], from: MediaItem, to: MediaI
   void useStore.getState().saveLibrary();
   // Tags, faces, artists, fingerprints and the rest go with it, into the trash too: Restore (to
   // wherever) and Undo bring them back the same way, and Empty Trash forgets them with it.
-  followMoves([[from.key, to.key]]);
+  followMoves([[from.key, to.key]], true);
 }
 
 /**
@@ -2264,6 +2481,41 @@ export const selectRating = (s: Store) => {
   return cur && s.library ? s.library.ratings[cur.key] : undefined;
 };
 
+/**
+ * Rated pictures' content fingerprints, read one after another and put in the library at once (one
+ * copy of it, one save). Many (a selection rated) are a job in Activity.
+ */
+async function fingerprintRated(items: MediaItem[]) {
+  if (!items.length) return;
+  const root = useStore.getState().root;
+  const many = items.length > 1 ? steppedJob({ title: `Reading ${items.length} rated pictures, so their ratings follow them`, source: "Browse", total: items.length }) : null;
+  const found = new Map<string, string>();
+  try {
+    for (const [n, item] of items.entries()) {
+      if (many && !(await many.gate.pass())) break;
+      many?.job.update({ done: n, items: [{ key: item.key, name: item.name }] });
+      const f = await Promise.resolve()
+        .then(() => api.fileFingerprint(item.primary))
+        .catch(() => null);
+      if (f) found.set(item.key, f);
+    }
+  } finally {
+    many?.job.finish();
+  }
+  const lib = useStore.getState().library;
+  if (!found.size || !lib?.ids || useStore.getState().root !== root) return;
+  const ids = { ...lib.ids };
+  let changed = false;
+  for (const [key, f] of found)
+    if (ids[key]) {
+      ids[key] = { ...ids[key], f };
+      changed = true;
+    }
+  if (!changed) return;
+  useStore.setState({ library: { ...lib, ids } });
+  void useStore.getState().saveLibrary();
+}
+
 const isBatch = (e: UndoEntry | undefined, batch: string) => e?.type === "move" && e.batch === batch;
 
 /** The last thing done, undone (the store's undo, one entry at a time). */
@@ -2275,11 +2527,16 @@ async function undoTop() {
   if (!entry || !library) return;
   if (entry.type === "rating") {
     const ratings = { ...library.ratings };
-    if (entry.prev == null) delete ratings[entry.key];
-    else ratings[entry.key] = entry.prev;
-    set({ library: { ...library, ratings }, undoStack: undoStack.slice(0, -1) });
+    const ids = { ...(library.ids ?? {}) };
+    for (const [key, rating, id] of entry.prev) {
+      if (rating == null) delete ratings[key];
+      else ratings[key] = rating;
+      if (id) ids[key] = id;
+      else delete ids[key];
+    }
+    set({ library: { ...library, ratings, ids }, undoStack: undoStack.slice(0, -1) });
     get().saveLibrary();
-    get().toast("Rating restored");
+    get().toast(entry.prev.length === 1 ? "Rating restored" : `${entry.prev.length} ratings restored`);
   } else {
     await api.restoreFiles(entry.moves);
     const ratings = { ...library.ratings };
@@ -2317,10 +2574,15 @@ async function undoTop() {
     });
     get().saveLibrary();
     // Back where it was: its tags and fingerprints too (a trashed one kept them there).
-    if (entry.toKey !== entry.fromKey) followMoves([[entry.toKey, entry.fromKey]]);
+    if (entry.toKey !== entry.fromKey) followMoves([[entry.toKey, entry.fromKey]], true);
     void import("./versionsStore").then(({ useVersions }) => useVersions.getState().load(true));
   }
 }
+
+// A move done: a key pressed during the next is said again.
+useStore.subscribe((st, prev) => {
+  if (prev.busy && !st.busy) saidMoving = false;
+});
 
 // The vault locked (by Lock, or by the app): what was connected (Going online) is no longer, so after
 // it is unlocked again every platform asks before it goes online, even one kept connected.
@@ -2331,5 +2593,6 @@ useStore.subscribe((st, prev) => {
 // The system switching between light and dark: the look follows when it is set to the system's.
 watchSystemMode(() => {
   const s = useStore.getState();
-  if (s.themeMode === "system") s.setThemeMode("system");
+  // Shown, not set: nothing was chosen, so nothing is kept.
+  if (s.themeMode === "system") useStore.setState({ mode: applyLook(s.theme, "system") });
 });

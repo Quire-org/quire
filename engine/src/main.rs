@@ -25,9 +25,9 @@
 //! ```text
 //! --models               ← {"type":"models","models":[{"id":"qwen3.5-4b","kind":"translator","downloaded":true,…}],"used":5123456789,"default":"qwen3.5-4b"}
 //! --download qwen3.5-4b  ← {"type":"download","name":"…","completed":…,"total":…} … {"type":"downloaded"}
-//! --remove qwen3.5-4b    ← {"type":"removed"}      ("all" removes everything)
-//! --clean                deletes what a stopped download left half-written
-//! --declare '[…]'        plugins' own models (their manifests' `ownModels`), before any of these
+//! --remove qwen3.5-4b    ← {"type":"removed"}      ("all" removes every model and the runtimes, nothing else in the folder)
+//! --clean                deletes what a stopped or failed download left half-written
+//! --declare '[…]'        plugins' own models (their manifests' `ownModels`, each with its `plugin`), before any of these
 //! ```
 
 use std::{
@@ -518,6 +518,12 @@ impl Engine {
             }
         }
         if model_ids.iter().any(|m| models.contains_key(m)) || models::find("base")?.downloaded() {
+            // Starting the runtimes when they aren't installed downloads them, and a page never
+            // downloads anything: Local models does, with the model that brings them marked.
+            if !models::runtimes_installed() {
+                let brings = model_ids.iter().find(|m| models::find(m).is_ok_and(|m| m.needs_runtimes())).map_or("base", String::as_str);
+                bail!("not downloaded: {brings}");
+            }
             koharu_ml::init().await.context("could not start the model runtimes")?;
         }
         let source = upright.then(|| image::guess_format(&bytes).ok()).flatten().map(|f| (bytes.clone(), f.to_mime_type().to_owned()));

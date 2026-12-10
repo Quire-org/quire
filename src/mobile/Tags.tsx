@@ -4,7 +4,7 @@ import { ask, askText } from "../components/Confirm";
 import { renameTagTo } from "../components/TagBits";
 import { AlbumCard } from "../screens/Albums";
 import { eachOnce, useStore } from "../store";
-import { albumKeyOf, ancestorsOf, blockerOf, nameOf, tagIdFrom, treeOfType, typeOf, useTags } from "../tagsStore";
+import { albumKeyOf, blockerOf, nameOf, restoreTags, snapshotTags, tagIdFrom, treeOfType, typeOf, useTags, type TagSnapshot } from "../tagsStore";
 import type { MediaItem } from "../lib/types";
 import { SwipeDeck, type SwipeCard } from "./SwipeDeck";
 import { TileGrid } from "./TileGrid";
@@ -104,8 +104,8 @@ function TagPage({ id, onMoved }: { id: string; onMoved: (id: string | null) => 
   const name = nameOf(id);
   const [reviewing, setReviewing] = useState<SwipeCard[] | null>(null);
   const [asking, setAsking] = useState(false);
-  // What a yes brought with it besides the tag (a subtag's parents), to take back with it.
-  const brought = useRef(new Map<string, string>());
+  // What each picture carried before a yes, to put back if it is taken back.
+  const brought = useRef(new Map<string, TagSnapshot>());
   // Not for a tag that says where things are kept: a yes there would move them, which is done on the computer.
   const reviewable = !!d && !d.places?.includes(typeOf(id));
   const review = async () => {
@@ -131,20 +131,16 @@ function TagPage({ id, onMoved }: { id: string; onMoved: (id: string | null) => 
       })),
     );
   };
-  /** A yes: the tag (with the parents a subtag brings); what it brought that wasn't there is remembered, to go again if the yes is taken back. */
+  /** A yes: the tag (with the parents a subtag brings); what the picture carried before is kept, to come back if the yes is taken back. */
   const yes = (key: string) => {
-    const t = useTags.getState();
-    const had = t.data?.tags[key] ?? [];
-    const top = t.data ? [...ancestorsOf(t.data, id).reverse(), id].find((x) => !had.includes(x)) : undefined;
-    if (top) brought.current.set(key, top);
-    t.setTag([key], id, true);
+    brought.current.set(key, snapshotTags([key], id));
+    useTags.getState().setTag([key], id, true);
   };
   const rename = async () => {
     const to = await askText({ title: "Rename tag", message: <>New name for <b>{name}</b>:</>, initial: name, confirm: "Rename" });
     if (!to) return;
-    await renameTagTo(id, to);
-    const moved = `${typeOf(id)}/${to.trim().replace(/\//g, " ")}`;
-    if (useTags.getState().data?.types.includes(typeOf(id))) onMoved(moved);
+    const moved = await renameTagTo(id, to);
+    if (moved) onMoved(moved);
   };
   const remove = async () => {
     if (!(await ask({ title: "Delete tag", message: <>Take <b>{name}</b> off everything that carries it? The pictures stay.</>, confirm: "Delete", danger: true }))) return;
@@ -198,8 +194,12 @@ function TagPage({ id, onMoved }: { id: string; onMoved: (id: string | null) => 
           title={name}
           cards={reviewing}
           onAnswer={(key, said) => (said ? yes(key) : useTags.getState().deny(id, [key]))}
-          // A yes taken back: the tag goes with what it brought (taking the topmost off takes what is under it).
-          onUndo={(key, said) => (said ? useTags.getState().setTag([key], brought.current.get(key) ?? id, false) : useTags.getState().undeny(id, [key]))}
+          // A yes taken back: the picture's tags come back as they were.
+          onUndo={(key, said) => {
+            const before = brought.current.get(key);
+            if (said && before) restoreTags(before);
+            else if (!said) useTags.getState().undeny(id, [key]);
+          }}
           onClose={() => setReviewing(null)}
         />
       )}

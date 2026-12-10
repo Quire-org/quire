@@ -6,7 +6,11 @@ How Quire works, screen by screen, and its keys. The [README](../README.md) has 
 
 - **Open a folder** (SD card, external drive, or any directory). The app scans it
   recursively. Next time the app starts, the library open last reopens by itself when its
-  drive is plugged in; the Welcome card picks another.
+  drive is plugged in; the start card picks another, each recent folder with an icon for what
+  it is on (this computer, a USB drive, a memory card, an external drive, the network), as
+  it was when last open. With no library open the card still has **Settings** (`G`): the
+  look, plugins and updates, which need none. What you change there is the app's own
+  (see below), and Activity (the progress ring) is there for what it starts. The keys (`?`) are there too.
 - **Home** (`⇧H`, or click QUIRE in the top bar): what a library opens on, a board of
   blocks you build. A first visit offers presets (Everything, Sorting desk, Reading room,
   Collector, Gallery). **Arrange** keeps the board as it is shown and puts its controls in the
@@ -50,9 +54,17 @@ How Quire works, screen by screen, and its keys. The [README](../README.md) has 
   media. Every rated file also gets an identity (size, modification time, name and a
   content fingerprint), so if you move or rename it outside the app, its rating and
   history are re-attached on the next scan. Duplicate-scan fingerprints are cached in `.quire.cache.json` next to it
-  (safe to delete). Settings (the theme, sounds, going online and the rest) are kept with the
-  library too; only the recent-folders list and how screens are laid out (panels, grid sizes,
-  filters) stay on the computer.
+  (safe to delete). Settings (the theme, sounds, going online and the rest) set while a
+  library is open are kept with it too, and win whenever it is open. The app has settings of
+  its own, on the computer: they show while no library is open, and a library uses them for
+  whatever was never set in it, and a new library starts with them. The start card's Settings
+  has only the look, plugins and updates; the rest of the app's own (Going online, the
+  slideshow and so on) is changed through a library told to use the app's settings. In a
+  library, a grouped setting (sounds, the slideshow, Going online) keeps only the field you
+  changed, so the others go on following the app. *Use the app's settings* (in Settings, under the library's path) has a library use the app's for all of
+  them and change them; its own are put aside until that is turned off. Beside those, only
+  the recent-folders list and how screens are laid out (panels, grid sizes, filters) stay
+  on the computer, with the plugins you installed.
 - **Sorting moves files** on disk, immediately. The last actions can be undone with
   `⌘Z`. Target folders can be anywhere; folders inside the opened root are excluded from
   the unsorted queue.
@@ -76,7 +88,8 @@ How Quire works, screen by screen, and its keys. The [README](../README.md) has 
   (Find's searches, works and pictures, artists' pages on platforms, the basket's pictures, saved
   searches checked, extensions' own requests) goes out until you press Connect, which stands where
   those would show: for every platform at once or each on its own, until the app closes or until
-  Disconnect. Kept on this computer, for mobile data or a public Wi-Fi. Platforms' and their
+  Disconnect. A library can turn asking on but not off, and a connection kept in a library's file
+  stands only on the computer that kept it. For mobile data or a public Wi-Fi. Platforms' and their
   sites' icons are kept with the library once fetched (on connecting, and as a site is added),
   so they show while nothing may go online.
 - **Browse** (`B`) shows everything under the opened folder, including target folders
@@ -216,6 +229,18 @@ How Quire works, screen by screen, and its keys. The [README](../README.md) has 
     how many are new, and a time estimate (improved by *Measure*, a short read benchmark).
     While running it shows a countdown, and a pill on every other screen shows progress
     so you can keep sorting. Fingerprinted files carry a ✓ badge in Browse.
+  - Removing copies (*Keep this*, *Trash*) carries what was kept for the ones going onto the
+    one kept: its rating, source, artist, people and series place.
+    An *exact* copy is compared byte for byte before it goes, not only by its
+    fingerprint.
+- **Local models** (Settings → Local models): the models the app and its plugins run on this
+  computer, each downloaded once, when you ask. They are kept in the app's data folder, in the
+  opened folder, or in a folder of your choice ("A folder of my choice"): the models go into a
+  "Quire models" folder inside the one you pick, so nothing else of yours in it is touched (a
+  folder picked before that already holds models keeps being used as it is). *Remove all*
+  removes only the models, nothing else in that folder. When the folder can't be read (its
+  drive is unplugged), the page says so and still offers the folder choices, to switch back to
+  the app's data folder.
 - **Series**: a few pictures alike that you keep all of (a burst, glasses on and off, an
   artist's variations of a drawing, saved whenever). Sort suggests them under the picture on
   show: the waiting pictures are looked at once (in Activity), and the ones that look like it
@@ -338,8 +363,10 @@ How Quire works, screen by screen, and its keys. The [README](../README.md) has 
   library, in its vault when it has one, and listed in Settings → Plugins to remove), a site behind
   a browser check is passed once in a window of the app's own (then reading the site for the app,
   hidden, from a page of it that runs no scripts), and a platform's galleries can come in as albums with their language. Albums then
-  offers to link one work in two languages as original and translation (same artist, about as
-  many pages, most tags the same), each on your yes.
+  offers to link one work in two languages as original and translation, each on your yes: the
+  same artist, most tags the same, and more than one page the same picture with the lettering
+  apart (their pages are looked at for it, in Activity). How many pages each has decides
+  nothing, and a blank page, or one that many albums carry, counts for nothing.
 
 ### Formats
 

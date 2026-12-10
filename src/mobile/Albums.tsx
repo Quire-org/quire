@@ -6,7 +6,8 @@ import { ContextMenu, type MenuItem } from "../components/ContextMenu";
 import { Modal } from "../components/Modal";
 import { TagEditor } from "../components/TagPicker";
 import { naturalCompare } from "../lib/format";
-import { HOME_DEVICE } from "../lib/platform";
+import { visibleRows } from "../lib/justify";
+import { HOME_DEVICE, useShell } from "../lib/platform";
 import { useScrollMemory } from "../lib/scrollMemory";
 import type { Album } from "../lib/types";
 import { AlbumCard } from "../screens/Albums";
@@ -26,7 +27,7 @@ const CARD_MIN = 110;
 const OVERSCAN = 2;
 const COLS_KEY = "quire.mobile.albumCols";
 const COLS_DEFAULT = HOME_DEVICE === "tablet" ? 4 : 2;
-const COLS_CHOICES = HOME_DEVICE === "tablet" ? [2, 3, 4, 5, 6] : [1, 2, 3];
+const COLS_CHOICES = { tablet: [2, 3, 4, 5, 6], phone: [1, 2, 3] };
 
 /** The albums as covers to tap into: read, rated and tagged here; covers and everything else on the computer. */
 export function MobileAlbums() {
@@ -38,6 +39,7 @@ export function MobileAlbums() {
   const [q, setQ] = useState("");
   const [searching, setSearching] = useState(false);
   const [order, setOrder] = useState<Order>("name");
+  const shell = useShell();
   const [cols, setCols] = useColumns(COLS_KEY, COLS_DEFAULT);
   const [layoutOpen, setLayoutOpen] = useState(false);
   const [menu, setMenu] = useState<{ at: { x: number; y: number }; items: MenuItem[] } | null>(null);
@@ -95,8 +97,7 @@ export function MobileAlbums() {
   const across = view.w ? Math.max(1, Math.min(cols, Math.floor((view.w + GAP) / (CARD_MIN + GAP)))) : cols;
   const stride = rowH + GAP;
   const rows = Math.ceil(shown.length / across);
-  const firstRow = Math.max(0, Math.floor(view.top / stride) - OVERSCAN);
-  const lastRow = Math.min(rows, Math.ceil((view.top + view.h) / stride) + OVERSCAN);
+  const { first: firstRow, last: lastRow } = visibleRows(view.top, view.h, stride, rows, OVERSCAN);
   const onScreen = shown.slice(firstRow * across, lastRow * across);
   const anyCards = onScreen.length > 0;
   useLayoutEffect(() => {
@@ -122,7 +123,7 @@ export function MobileAlbums() {
     if ((await revertAll(pages, `${a.name}'s pages`)) > 0) void loadAlbums(true);
   };
 
-  const phone = HOME_DEVICE === "phone";
+  const phone = shell === "phone";
   const orderChips = (["name", "newest", "rating"] as Order[]).map((o) => (
     <button key={o} className={`btn sm ${order === o ? "active" : ""}`} onClick={() => setOrder(o)}>
       {o}
@@ -179,7 +180,7 @@ export function MobileAlbums() {
           )}
           <div className="label">Across</div>
           <div className="chips">
-            {COLS_CHOICES.map((n) => (
+            {COLS_CHOICES[shell === "tablet" ? "tablet" : "phone"].map((n) => (
               <button key={n} className={`btn sm ${cols === n ? "active" : ""}`} onClick={() => setCols(n)}>
                 {n}
               </button>

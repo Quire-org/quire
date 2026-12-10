@@ -6,10 +6,11 @@ import { dirOf } from "./moves";
  * keeps is kept by a file's path, so a move loses it unless the file is recognised at its new path.
  *
  * What is known: a snapshot of the library at the last full look (each file's size, modified time
- * and when it was first seen there), the files that went missing with something kept (and when they
- * were last seen), and older records (a rated file's identity, the tag index's and the duplicate
- * scanner's). A missing file is matched to a file that turned up after it was last seen, by size and
- * time (a moved file keeps both), then by name, the folders its neighbours went to, and content.
+ * and the look it was first seen at there), the files that went missing with something kept (since
+ * when, and the look they were last seen at), and older records (a rated file's identity, the tag
+ * index's and the duplicate scanner's). A missing file is matched to a file that turned up after it
+ * was last seen, by size and time (a moved file keeps both), then by name, the folders its
+ * neighbours went to, and content.
  */
 
 /** What we remember about a file so it can be found after being moved or renamed. */
@@ -30,17 +31,29 @@ export function identityOf(item: MediaItem): Identity {
 
 const fileName = (key: string) => key.split(/[/\\]/).pop() ?? key;
 
+/** What reconciling reads of a file there now (an item; a PDF album's file too). */
+export type Present = Pick<MediaItem, "key" | "dir" | "size" | "modified" | "primary">;
+
 /* ---------------- the snapshot ---------------- */
 
-/** [size, modified ms, first seen at this key ms] */
-type Seen = [number, number, number];
-/** [size, modified ms, last seen at this key ms] */
-type Gone = [number, number, number];
+/**
+ * [size, modified ms, first seen at this key ms, the look it was first seen at]. The look's number
+ * is what "turned up after" is judged by: times are written by whichever computer looked, and their
+ * clocks needn't agree. Snapshots from before looks were counted have no number.
+ */
+type Seen = [number, number, number, number?];
+/**
+ * [size, modified ms, missing since ms, the last look it was seen at]. Without the look's number (a
+ * snapshot from before they were counted) the time is when it was last seen.
+ */
+type Gone = [number, number, number, number?];
 
 export interface Snapshot {
   version: 1;
   /** When it was taken (ms). */
   at: number;
+  /** Which look at the library this is, counted up (absent in snapshots from before). */
+  scan?: number;
   /** The files there then, by folder and name. */
   files: Record<string, Record<string, Seen>>;
   /** Files that went missing with something kept, until found again or nothing is kept for them. */
@@ -57,30 +70,52 @@ export function seenIn(snap: Snapshot | null, key: string): Seen | undefined {
   return snap?.files[dirOf(key)]?.[fileName(key)];
 }
 
+/** When a file was first seen at its key, by the snapshot: the look's number (when counted) and time. */
+export function firstSeenIn(snap: Snapshot, key: string): { scan?: number; at: number } {
+  const seen = seenIn(snap, key);
+  // Not there last time: it turned up at this look, after everything the snapshot knew.
+  if (!seen) return { scan: Infinity, at: Infinity };
+  return { scan: seen[3] ?? (snap.scan != null ? 0 : undefined), at: seen[2] };
+}
+
+export interface NextOptions {
+  /** Keys this look couldn't see (a folder it couldn't read, a drive not there): kept exactly as they were. */
+  unseen?: (key: string) => boolean;
+  /** Keys whose file is another picture now (the name reused): first seen at this look. */
+  renewed?: Set<string>;
+}
+
 /**
  * The snapshot after a look at the library: the files there now (each keeping when it was first
- * seen, if it was there before with the same size and time), and the missing files with something
- * kept (`kept`): those there last time join, their time last seen the old snapshot's; those found
- * again (or with nothing kept any more) leave.
+ * seen, if it was there before), and the missing files with something kept (`kept`): those there
+ * last time join, missing from now (their month counted from the look that missed them, not from
+ * whenever the snapshot last changed), and with the last look they were seen at; those found again
+ * (or with nothing kept any more) leave. What this look couldn't see stays as the last one had it.
  */
-export function nextSnapshot(prev: Snapshot | null, items: MediaItem[], kept: (key: string) => boolean, now: number): Snapshot {
+export function nextSnapshot(prev: Snapshot | null, items: Present[], kept: (key: string) => boolean, now: number, opts: NextOptions = {}): Snapshot {
+  const unseen = opts.unseen ?? (() => false);
+  const scan = (prev?.scan ?? 0) + 1;
+  // Before looks were counted, what was there counts as seen at look 0.
+  const before = prev?.scan ?? 0;
   const files: Snapshot["files"] = {};
   const present = new Set<string>();
   for (const it of items) {
     present.add(it.key);
-    // Changed in place (an edit) it is still the file that was there.
-    const first = seenIn(prev, it.key)?.[2] ?? now;
-    (files[it.dir] ??= {})[fileName(it.key)] = [it.size, it.modified, first];
+    // Changed in place (an edit) it is still the file that was there; a reused name isn't.
+    const was = opts.renewed?.has(it.key) ? undefined : seenIn(prev, it.key);
+    (files[it.dir] ??= {})[fileName(it.key)] = was ? [it.size, it.modified, was[2], was[3] ?? before] : [it.size, it.modified, now, scan];
   }
   const gone: Snapshot["gone"] = {};
-  for (const [k, g] of Object.entries(prev?.gone ?? {})) if (!present.has(k) && kept(k)) gone[k] = g;
+  for (const [k, g] of Object.entries(prev?.gone ?? {})) if (!present.has(k) && (unseen(k) || kept(k))) gone[k] = g;
   if (prev)
     for (const [dir, names] of Object.entries(prev.files))
-      for (const [name, [s, m]] of Object.entries(names)) {
+      for (const [name, seen] of Object.entries(names)) {
         const k = dir ? `${dir}/${name}` : name;
-        if (!present.has(k) && kept(k)) gone[k] = [s, m, prev.at];
+        if (present.has(k)) continue;
+        if (unseen(k)) (files[dir] ??= {})[name] = seen;
+        else if (kept(k)) gone[k] = [seen[0], seen[1], now, before];
       }
-  return { version: 1, at: now, files, gone };
+  return { version: 1, at: now, scan, files, gone };
 }
 
 /** A short sign of a snapshot's content (not its time): unchanged, it needn't be written again. */
@@ -102,26 +137,60 @@ export function snapshotSig(s: Snapshot): string {
 /* ---------------- finding moved files ---------------- */
 
 /**
- * A missing file: what is known of it, and when it was last seen at its key (unknown: from before
- * snapshots). `byName`: with nothing else known, a name one of a kind on both sides is enough (a
- * rating from before files had identities); else only the same name where its neighbours went.
+ * A missing file: what is known of it, and the look it was last seen at (`lastScan`), or when
+ * (`lastSeen`, from before looks were counted); neither: from before snapshots. `byName`: with
+ * nothing else known, a name one of a kind on both sides is enough (a rating from before files had
+ * identities); else only the same name where its neighbours went.
  */
-export type Orphan = Partial<Identity> & { lastSeen?: number; byName?: boolean };
+export type Orphan = Partial<Identity> & { lastSeen?: number; lastScan?: number; byName?: boolean };
+
+/** What a snapshot's record of a missing file says of it. */
+export const goneOrphan = (g: Gone): Orphan => (g[3] != null ? { s: g[0], m: g[1], lastScan: g[3] } : { s: g[0], m: g[1], lastSeen: g[2] });
 
 export interface MoveSearch {
   /** Keys something is kept under whose file isn't there any more. */
   orphans: Map<string, Orphan>;
   /** The files there now. */
-  items: MediaItem[];
-  /** When a file was first seen at its key; unknown for files from before snapshots. */
-  firstSeen: (key: string) => number | undefined;
+  items: Present[];
+  /** When a file was first seen at its key (see `firstSeenIn`); unknown for files from before snapshots. */
+  firstSeen: (key: string) => { scan?: number; at: number } | undefined;
   /** Files with something of their own kept (a rating, your tags). */
   taken: Set<string>;
   fingerprint: (path: string) => Promise<string>;
+  /** Before each missing file is looked at closely (by content): false to stop there. */
+  pass?: (done: number, total: number) => Promise<boolean>;
 }
 
 /** Modified times a copy to another drive can round (FAT's two seconds). */
 const SLACK = 2000;
+
+/**
+ * Files still at their key that are another picture now: the size and the time both changed since
+ * the last look, and a file new at this look has the old size and time. The picture moved away and
+ * its name was given to another; it is looked for as a missing file (by its own key; `findMoves`
+ * never takes a key for itself). An edit in place changes a file too, but nothing like what it was
+ * turns up elsewhere, so it stays the same picture. `wanted`: files with something kept.
+ */
+export function reusedKeys(snap: Snapshot, files: Present[], wanted: (it: Present) => boolean): Map<string, Orphan> {
+  const out = new Map<string, Orphan>();
+  let fresh: Map<number, Present[]> | null = null;
+  for (const it of files) {
+    const was = seenIn(snap, it.key);
+    if (!was || was[0] === it.size || was[1] === it.modified || !wanted(it)) continue;
+    // Built only when some file changed both ways.
+    if (!fresh) {
+      fresh = new Map();
+      for (const f of files)
+        if (!seenIn(snap, f.key)) {
+          const list = fresh.get(f.size);
+          if (list) list.push(f);
+          else fresh.set(f.size, [f]);
+        }
+    }
+    if ((fresh.get(was[0]) ?? []).some((f) => Math.abs(f.modified - was[1]) <= SLACK)) out.set(it.key, { s: was[0], m: was[1], n: fileName(it.key), lastSeen: snap.at, lastScan: snap.scan });
+  }
+  return out;
+}
 
 /**
  * Files moved outside the app: [old key, new key]. A file can only be where a missing one went if it
@@ -139,23 +208,36 @@ export async function findMoves(input: MoveSearch): Promise<[string, string][]> 
   const claimed = new Set<string>();
   const moves: [string, string][] = [];
   const done = new Set<string>();
-  const may = (it: MediaItem, o: Orphan) => {
+  const may = (it: Present, o: Orphan) => {
     if (claimed.has(it.key)) return false;
     const first = input.firstSeen(it.key);
-    if (first != null && o.lastSeen != null) return first > o.lastSeen;
+    if (first?.scan != null && o.lastScan != null) return first.scan > o.lastScan;
+    if (first != null && o.lastSeen != null) return first.at > o.lastSeen;
     return !input.taken.has(it.key);
   };
-  const take = (from: string, to: MediaItem) => {
+  const take = (from: string, to: Present) => {
     claimed.add(to.key);
     done.add(from);
     moves.push([from, to.key]);
   };
-  const bySize = new Map<number, MediaItem[]>();
-  const byFileName = new Map<string, MediaItem[]>();
-  const byKey = new Map<string, MediaItem>();
+  // A file's content read once a look, however many missing files it could be.
+  const prints = new Map<string, Promise<string>>();
+  const fingerprint = (path: string) => {
+    let p = prints.get(path);
+    if (!p) prints.set(path, (p = input.fingerprint(path)));
+    return p;
+  };
+  const push = <K, V>(map: Map<K, V[]>, k: K, v: V) => {
+    const list = map.get(k);
+    if (list) list.push(v);
+    else map.set(k, [v]);
+  };
+  const bySize = new Map<number, Present[]>();
+  const byFileName = new Map<string, Present[]>();
+  const byKey = new Map<string, Present>();
   for (const i of input.items) {
-    bySize.set(i.size, [...(bySize.get(i.size) ?? []), i]);
-    byFileName.set(fileName(i.key), [...(byFileName.get(fileName(i.key)) ?? []), i]);
+    push(bySize, i.size, i);
+    push(byFileName, fileName(i.key), i);
     byKey.set(i.key, i);
   }
   // What it could be, best first: the same size and time; the same name and time (a file's size here
@@ -163,14 +245,15 @@ export async function findMoves(input: MoveSearch): Promise<[string, string][]> 
   // millisecond, and name stay); then either with the time rounded by another drive.
   const bySizeTime = (o: Orphan, key: string) => {
     const name = o.n ?? fileName(key);
-    const sized = (bySize.get(o.s!) ?? []).filter((i) => may(i, o));
-    const named = (byFileName.get(name) ?? []).filter((i) => may(i, o));
+    // Never itself (a name reused: the old picture is looked for elsewhere).
+    const sized = (bySize.get(o.s!) ?? []).filter((i) => i.key !== key && may(i, o));
+    const named = (byFileName.get(name) ?? []).filter((i) => i.key !== key && may(i, o));
     for (const list of [sized.filter((i) => i.modified === o.m), named.filter((i) => i.modified === o.m), sized.filter((i) => Math.abs(i.modified - o.m!) <= SLACK), named.filter((i) => Math.abs(i.modified - o.m!) <= SLACK)]) if (list.length) return list;
     return [];
   };
 
   // 1. One of a kind both ways: the only such file, and no other missing file could be it.
-  const cands = new Map<string, MediaItem[]>();
+  const cands = new Map<string, Present[]>();
   for (const [key, o] of input.orphans) if (o.s != null && o.m != null) cands.set(key, bySizeTime(o, key));
   const wanted = new Map<string, number>();
   for (const list of cands.values()) for (const i of list) wanted.set(i.key, (wanted.get(i.key) ?? 0) + 1);
@@ -202,11 +285,15 @@ export async function findMoves(input: MoveSearch): Promise<[string, string][]> 
   };
 
   // 2. Several alike: by name, by where the neighbours went, by content; taken only when no other
-  // missing file still comes down to the same one. Twice, as each find tells more.
+  // missing file still comes down to the same one. Twice, as each find tells more. Stopped part way,
+  // a round takes nothing (another missing file not looked at yet might come down to the same one).
+  const total = input.orphans.size * 2;
   for (let round = 0; round < 2; round++) {
     const to = dirMap();
-    const narrowed = new Map<string, MediaItem[]>();
+    const narrowed = new Map<string, Present[]>();
+    let i = 0;
     for (const [key, o] of input.orphans) {
+      if (input.pass && !(await input.pass(round * input.orphans.size + i++, total))) return moves;
       if (done.has(key) || o.s == null || o.m == null) continue;
       let list = bySizeTime(o, key);
       if (list.length > 1) {
@@ -220,10 +307,10 @@ export async function findMoves(input: MoveSearch): Promise<[string, string][]> 
         if (there.length) list = there;
       }
       if (list.length > 1 && o.f) {
-        const hits: MediaItem[] = [];
+        const hits: Present[] = [];
         for (const i of list) {
           try {
-            if ((await input.fingerprint(i.primary)) === o.f) hits.push(i);
+            if ((await fingerprint(i.primary)) === o.f) hits.push(i);
           } catch {
             /* unreadable: not a match */
           }
@@ -240,8 +327,8 @@ export async function findMoves(input: MoveSearch): Promise<[string, string][]> 
   // 3. Nothing known but the key: the same name where its neighbours went, or one of a kind both sides.
   const to = dirMap();
   const free = input.items.filter((i) => !claimed.has(i.key));
-  const names = new Map<string, MediaItem[]>();
-  for (const i of free) names.set(fileName(i.key), [...(names.get(fileName(i.key)) ?? []), i]);
+  const names = new Map<string, Present[]>();
+  for (const i of free) push(names, fileName(i.key), i);
   const orphanNames = new Map<string, number>();
   for (const key of input.orphans.keys()) if (!done.has(key)) orphanNames.set(fileName(key), (orphanNames.get(fileName(key)) ?? 0) + 1);
   for (const [key, o] of input.orphans) {

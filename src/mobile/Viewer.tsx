@@ -2,7 +2,7 @@ import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { useShallow } from "zustand/react/shallow";
 import { ArrowCounterClockwise, ArrowLeft, CaretDoubleLeft, CaretDoubleRight, ClockCounterClockwise, FolderOpen, Info, PaintBrush, Pause, Play, Shuffle, Sparkle, Star, Tag as TagIcon, Trash } from "@phosphor-icons/react";
 import { ArtistPicker } from "../components/ArtistPicker";
-import { MediaStage } from "../components/MediaStage";
+import { MediaStage, screenSrc } from "../components/MediaStage";
 import { useViewStats } from "../lib/stats";
 import { Modal } from "../components/Modal";
 import { OwnFolderPicker } from "../components/OwnFolderPicker";
@@ -14,21 +14,21 @@ import { SeriesStrip } from "../components/SeriesStrip";
 import { TagEditor } from "../components/TagPicker";
 import { VersionSwitch } from "../components/VersionSwitch";
 import { artistKeyOf, useArtists } from "../artistsStore";
-import { mediaUrl } from "../lib/api";
 import { bucketOf } from "../lib/filing";
 import { basename } from "../lib/format";
 import { haptic } from "../lib/haptics";
 import { isTypingTarget } from "../lib/hotkeys";
-import { HOME_DEVICE } from "../lib/platform";
+import { useShell } from "../lib/platform";
 import type { Target } from "../lib/types";
 import { directionFor, usePlugins } from "../plugins/store";
 import { canShowSimilar, showSimilar } from "../similarStore";
-import { usePeople, useFaceMode } from "../peopleStore";
+import { useFaceMode } from "../peopleStore";
 import { originalOf, selectCurrent, selectRating, SLIDESHOW_SECONDS, useStore } from "../store";
 import { albumKeyOf, useTags } from "../tagsStore";
 import { useVersionInfo, useVersions } from "../versionsStore";
 import { swipeOf, TURN_ZONE } from "./gestures";
 import { BarActions } from "./ThumbBar";
+import { useLock } from "./lifecycle";
 import { useSlideshow } from "./useSlideshow";
 
 /** How long two taps are apart at most to be one double tap. */
@@ -73,14 +73,21 @@ export function MobileViewer({ over }: { over?: boolean }) {
   const tagCount = useTags((t) => (current ? (t.data?.tags[albumKey ? albumKeyOf(albumKey) : current.key]?.length ?? 0) : 0));
   const artistKey = current ? artistKeyOf(current) : null;
 
+  // Tags, artists and versions come once the first picture has been drawn, not before it. The People
+  // (every face, and a sort of them) are read by the faces button's panel when it is first opened.
+  const first = !!current;
   useEffect(() => {
-    void useTags.getState().load();
-    void useArtists.getState().load();
-    void useVersions.getState().load();
-    void usePeople.getState().load();
-  }, [s.root]);
+    if (!first) return;
+    const t = setTimeout(() => {
+      void useTags.getState().load();
+      void useArtists.getState().load();
+      void useVersions.getState().load();
+    }, 250);
+    return () => clearTimeout(t);
+  }, [s.root, first]);
   useEffect(() => {
     if (albumKey && !s.albumsLoaded) void s.loadAlbums();
+    // As another album's page comes: s.loadAlbums is the store's.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [albumKey]);
   useViewStats(current, videoRef);
@@ -88,6 +95,7 @@ export function MobileViewer({ over }: { over?: boolean }) {
     if (!current) return;
     const t = setTimeout(() => useStore.getState().recordView(current), 700);
     return () => clearTimeout(t);
+    // Once for each item come to (a view is noted by its key): the same one changing isn't looked at again.
   }, [current?.key]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const rate = (r: number | null) => {
@@ -96,7 +104,7 @@ export function MobileViewer({ over }: { over?: boolean }) {
     else s.setRating(current, r);
   };
   const inSort = s.source.kind === "unsorted";
-  const phone = HOME_DEVICE === "phone";
+  const phone = useShell() === "phone";
   const shownRating = albumKey ? albumRating : rating;
   const forward = rtl ? s.prev : s.next;
   const back = rtl ? s.next : s.prev;
@@ -132,6 +140,8 @@ export function MobileViewer({ over }: { over?: boolean }) {
   const stage = useRef<HTMLDivElement>(null);
   const finger = useRef<{ x: number; y: number; at: number; axis: "across" | "down" | null } | null>(null);
   const tapTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  // A tap waiting to be a double one must not toggle the bars of a viewer that is gone.
+  useEffect(() => () => void (tapTimer.current && clearTimeout(tapTimer.current)), []);
   const [skip, setSkip] = useState<{ side: -1 | 1; secs: number } | null>(null);
   useEffect(() => {
     if (!skip) return;
@@ -248,6 +258,7 @@ export function MobileViewer({ over }: { over?: boolean }) {
     return () => ro.disconnect();
   }, [footInBar]);
 
+  const unlocks = useLock((l) => l.generation);
   const upcoming = s.queue.slice(s.index + 1, s.index + 3).filter((i) => i.kind === "image");
 
   // Slideshow, Undo, Rate, File and Trash: under the picture, or in Sort on a phone in the bar at the foot.
@@ -405,7 +416,7 @@ export function MobileViewer({ over }: { over?: boolean }) {
           </div>
         )}
         {upcoming.map((i) => (
-          <img key={i.primary} src={mediaUrl(i)} alt="" className="preload" />
+          <img key={`${i.primary}${unlocks}`} src={screenSrc(s.root, i)} alt="" className="preload" />
         ))}
         {skip && (
           <div key={`${skip.side}${skip.secs}`} className={`m-skip panel mono ${skip.side > 0 ? "on" : ""}`} role="status">

@@ -35,7 +35,8 @@ describe("platform icons kept with the library", () => {
     document.body.appendChild(host);
     const root = createRoot(host);
     await act(async () => root.render(createElement(PlatformIcon, { pluginId: "made-up", url: "https://made-up.example/icon.png" })));
-    expect(host.querySelector("img")?.getAttribute("src")).toBe("data:image/png;base64,AAAA");
+    // The part that reads Find's store loads when an icon is given by address.
+    await vi.waitFor(() => expect(host.querySelector("img")?.getAttribute("src")).toBe("data:image/png;base64,AAAA"));
     root.unmount();
     useFind.getState().keepIcon("https://made-up.example/site.png", "data:image/png;base64,BBBB");
     useFind.getState().keepIcon("https://made-up.example/huge.png", `data:image/png;base64,${"A".repeat(200_000)}`);

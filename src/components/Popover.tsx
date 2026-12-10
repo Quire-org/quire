@@ -2,6 +2,7 @@ import { useEffect, useRef, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { inFloating, useFloating } from "./floating";
 import { useOpenSound } from "../lib/sounds";
+import { useLayer } from "./layers";
 
 /**
  * A small panel opened from a button: below it, or above when there is more room there (see
@@ -13,13 +14,16 @@ export function Popover({ open, onClose, trigger, children, width = 300, classNa
   const pop = useRef<HTMLDivElement>(null);
   useFloating(ref, pop, open, { gap: 8 });
   useOpenSound(open);
+  const isTop = useLayer(open);
   useEffect(() => {
     if (!open) return;
     const onDown = (e: MouseEvent) => {
       if (ref.current && !ref.current.contains(e.target as Node) && !inFloating(e.target)) onClose();
     };
     const onKey = (e: KeyboardEvent) => {
+      // A menu or list opened inside it has Esc first.
       if (e.key === "Escape") {
+        if (!isTop()) return;
         e.stopImmediatePropagation();
         onClose();
       } else if (!(e.target instanceof HTMLInputElement)) {
@@ -33,7 +37,7 @@ export function Popover({ open, onClose, trigger, children, width = 300, classNa
       window.removeEventListener("mousedown", onDown);
       window.removeEventListener("keydown", onKey, true);
     };
-  }, [open, onClose]);
+  }, [open, onClose, isTop]);
   return (
     <div className="pop-anchor" ref={ref}>
       {trigger}

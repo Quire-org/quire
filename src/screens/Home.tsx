@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ArrowCounterClockwise, ArrowsOutCardinal, ArrowsOutLineVertical, CornersOut, Plus, Shuffle, Smiley, Trash, X } from "@phosphor-icons/react";
+import type { SavedSearch } from "../lib/savedSearches";
 import { HomeStickers, newSticker } from "../home/stickers";
 import { StickerShelf, STICKER_DRAG, type DraggedSticker } from "../components/StickerShelf";
 import { useScrapbook } from "../scrapbook/store";
@@ -10,7 +11,7 @@ import { TopNav, SCREENS } from "../components/TopNav";
 import { Popover } from "../components/Popover";
 import { Select } from "../components/Select";
 import { useStore } from "../store";
-import { dialogOpen, isTypingTarget } from "../lib/hotkeys";
+import { dialogOpen, isEnter, isTypingTarget } from "../lib/hotkeys";
 import { useTags } from "../tagsStore";
 import { usePeople } from "../peopleStore";
 import { useArtists } from "../artistsStore";
@@ -19,7 +20,6 @@ import { homeCols, useHome } from "../home/store";
 import { HOME_DEVICE, IS_MOBILE } from "../lib/platform";
 import { actionOf, BlockBody, canShuffle, defaultSearches, defaultShortcuts, useBlockTitle, useBoards, usePool, useSalt, useSharedPanels, useShortcutOptions } from "../home/blocks";
 import { NewBoardAsked } from "../components/NewBoard";
-import { useFind } from "../findStore";
 import { useFinders } from "../plugins/find";
 import { PlatformIcon } from "../components/PlatformIcon";
 import { NO_FILTER, usePictureFilterSections, type PictureFilter } from "../components/PictureFilters";
@@ -321,7 +321,7 @@ function useHomeKeys({ order, keyOf, selected, setSelected, canArrange }: { orde
         const act = b && actionOf(b);
         if (!act) return;
         act();
-      } else if (key === "Enter") {
+      } else if (isEnter(e)) {
         // The Home's one act-here: sorting, or with nowhere to sort to, the target folders.
         if (!st.library?.targets.length) st.set({ settingsOpen: true });
         else if (st.unsorted.length) st.openSortQueue();
@@ -394,7 +394,7 @@ function ArrangeControls({ doc }: { doc: HomeDoc }) {
         width={340}
         trigger={
           <button className={`btn sm ${menu === "folders" ? "active" : ""}`} onClick={() => setMenu(menu === "folders" ? null : "folders")} title="Which folders the Home's pictures come from">
-            Folders: {doc.folders.mode === "all" || !doc.folders.list.length ? "all" : doc.folders.mode === "hide" ? `all but ${doc.folders.list.length}` : `only ${doc.folders.list.length}`}
+            Folders: {doc.folders.mode === "all" || (!doc.folders.list.length && doc.folders.mode === "hide") ? "all" : !doc.folders.list.length ? "none" : doc.folders.mode === "hide" ? `all but ${doc.folders.list.length}` : `only ${doc.folders.list.length}`}
           </button>
         }
       >
@@ -550,7 +550,7 @@ function BlockSettings({ block, title, onDone }: { block: Block; title: string; 
       {block.title && <span className="dim small">{k.name}</span>}
       <label className="home-field">
         <span className="label">Name</span>
-        <input className="input" defaultValue={block.title ?? ""} placeholder={title} onBlur={(e) => set({ title: e.target.value.trim() || undefined })} onKeyDown={(e) => (e.stopPropagation(), e.key === "Enter" && e.currentTarget.blur())} />
+        <input className="input" defaultValue={block.title ?? ""} placeholder={title} onBlur={(e) => set({ title: e.target.value.trim() || undefined })} onKeyDown={(e) => (e.stopPropagation(), isEnter(e) && e.currentTarget.blur())} />
       </label>
       <label className="check">
         <input type="checkbox" checked={!block.bare} onChange={(e) => set({ bare: e.target.checked ? undefined : true })} /> Show its name
@@ -681,7 +681,7 @@ function NumbersSettings({ block }: { block: Block }) {
                 <X />
               </button>
             </div>
-            <input className="input" defaultValue={l.caption ?? ""} placeholder={`Under it: ${l.share && m.share ? m.share : m.caption}`} onBlur={(e) => patch(l.id, { caption: e.target.value.trim() || undefined })} onKeyDown={(e) => (e.stopPropagation(), e.key === "Enter" && e.currentTarget.blur())} />
+            <input className="input" defaultValue={l.caption ?? ""} placeholder={`Under it: ${l.share && m.share ? m.share : m.caption}`} onBlur={(e) => patch(l.id, { caption: e.target.value.trim() || undefined })} onKeyDown={(e) => (e.stopPropagation(), isEnter(e) && e.currentTarget.blur())} />
             {m.filtered && (
               <details className="home-stat-filter">
                 <summary className="small dim">Of which pictures{l.filter && Object.keys(l.filter).length ? " (narrowed)" : ": all"}</summary>
@@ -773,9 +773,23 @@ function BoardSettings({ block }: { block: Block }) {
 
 /** Jump in: the saved searches on it, by platform. */
 function JumpInSettings({ block }: { block: Block }) {
-  const saved = useFind((f) => f.saved);
+  // Find's store is read when this opens, not with Home: it brings Find and the duplicates code along.
+  const [saved, setSaved] = useState<SavedSearch[]>([]);
   const finders = useFinders((f) => f.finders);
-  useEffect(() => void useFind.getState().loadBaskets(), []);
+  useEffect(() => {
+    let live = true;
+    let off = () => {};
+    void import("../findStore").then(({ useFind }) => {
+      if (!live) return;
+      setSaved(useFind.getState().saved);
+      off = useFind.subscribe((f) => setSaved(f.saved));
+      void useFind.getState().loadBaskets();
+    });
+    return () => {
+      live = false;
+      off();
+    };
+  }, []);
   const chosen = block.searches ?? defaultSearches(saved);
   const set = (ids: string[]) => useHome.getState().updateBlock(block.id, { searches: ids });
   const platforms = [...new Set(saved.map((s) => s.pluginId))];
@@ -854,6 +868,7 @@ function FilterEditor({ label, filter = {}, defaults = {}, onChange }: { label: 
           </button>
         )}
       </div>
+      {filter.gone && <p className="warn-text small">What this showed is gone: choose again.</p>}
       {on.length > 0 && (
         <div className="home-folder-list">
           {on.map((c) => (

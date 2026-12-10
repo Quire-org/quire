@@ -8,6 +8,7 @@ import { debounced } from "./lib/pending";
 import { useEffect, useState } from "react";
 import { create } from "zustand";
 import { api } from "./lib/api";
+import { onLibrary } from "./lib/libraryEvents";
 import { base64 } from "./lib/base64";
 import { rekeyRecord } from "./lib/moves";
 import { cacheValid, type ImageSig } from "./lib/dupes";
@@ -17,6 +18,8 @@ import type { ItemSource, MediaItem } from "./lib/types";
 import { originalOf, useStore } from "./store";
 import { finder, useFinders } from "./plugins/find";
 import { hasWork } from "./lib/sources";
+import { sameName } from "./lib/names";
+import { mayGoOnline, NOT_CONNECTED } from "./lib/online";
 
 export interface ArtistLink {
   /** The platform as Find knows it (its plugin's `platform` id) and the artist's id there. */
@@ -49,7 +52,8 @@ export interface LocalArtist {
 }
 
 export interface ArtistsDoc {
-  version: 1;
+  /** The version it was written as: one from a newer Quire is kept as it is, and the backend refuses to save over it. */
+  version: number;
   artists: Record<string, LocalArtist>;
   /** Item key → its artist (one: a list for older docs); `album:<album key>` → an album's (`albumArtistKey`). */
   items: Record<string, string[]>;
@@ -82,6 +86,9 @@ export interface FoundWork {
   /** How many of their works look like it (one work in several languages, say): this, the likeliest, stands for them. */
   matches?: number;
 }
+
+/** The artist named what was typed, however an accent is written (a name from a macOS folder is decomposed). */
+export const artistNamed = <T extends { name: string }>(artists: T[], typed: string): T | undefined => artists.find((x) => sameName(x.name, typed));
 
 /**
  * Found pictures, one each (a picture or album several of their works look like is one picture of
@@ -118,6 +125,20 @@ const empty = (): ArtistsDoc => ({ version: 1, artists: {}, items: {}, dismissed
 export const albumArtistKey = (albumKey: string) => `album:${originalOf(albumKey)}`;
 const isAlbumArtistKey = (key: string) => key.startsWith("album:");
 const keptKey = (key: string) => (isAlbumArtistKey(key) ? albumArtistKey(key.slice("album:".length)) : key);
+
+/** What was said of an artist (found ones turned down, pairs said not to be the same) moved to the one they were joined into, each once. */
+function moveSaid(doc: ArtistsDoc, from: string, into: string): Pick<ArtistsDoc, "notTheirs" | "notSame"> {
+  const notTheirs = [...new Set((doc.notTheirs ?? []).map((n) => (n.startsWith(`${from}|`) ? `${into}|${n.slice(from.length + 1)}` : n)))];
+  const notSame = [
+    ...new Set(
+      (doc.notSame ?? []).flatMap((n) => {
+        const [a, b] = n.split("|").map((x) => (x === from ? into : x));
+        return a === b ? [] : [pairKey(a, b)];
+      }),
+    ),
+  ];
+  return { notTheirs, notSame };
+}
 
 /** Linked albums are one: a translated version's artist joins its original (whose own wins). */
 function joined(doc: ArtistsDoc): ArtistsDoc {
@@ -286,8 +307,8 @@ export interface StyleLike {
 
 const artistsSave = debounced("artists", 300, async (root) => {
   const { doc, docRoot } = useArtists.getState();
-  if (doc && docRoot === root) await api.artistsSave(root, doc).catch((e) => useStore.getState().toast(`The artists couldn't be saved: ${String(e)}`, "error"));
-});
+  if (doc && docRoot === root) await api.artistsSave(root, doc);
+}, "The artists");
 /** Between pages of an artist's works asked of their platform, and between pictures fetched from it (ms). */
 export const PACE = { list: 1000, fetch: 200 };
 const pace = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -309,6 +330,7 @@ export const useArtists = create<ArtistsState>((set, get) => {
       let avatarAt = a.avatarAt;
       if (prof.avatar && !a.avatar && !a.avatarChosen) {
         avatar = `artist-${id}.jpg`;
+        if (!mayGoOnline(f.pluginId)) throw new Error(NOT_CONNECTED);
         await api.artistAvatarSave(f.pluginId, root, avatar, prof.avatar, f.imageHeaders);
         avatarAt = Date.now();
       }
@@ -331,6 +353,7 @@ export const useArtists = create<ArtistsState>((set, get) => {
   };
   const busy = (id: string, what: string | null) => set({ busy: Object.fromEntries([...Object.entries(get().busy).filter(([k]) => k !== id), ...(what ? [[id, what]] : [])]) });
 
+  let toldFor: string | null = null;
   return {
     doc: null,
     docRoot: null,
@@ -342,13 +365,21 @@ export const useArtists = create<ArtistsState>((set, get) => {
       const root = useStore.getState().root;
       if (!root) return null;
       if (get().docRoot === root && get().doc) return get().doc;
+      let unread: unknown = null;
       const raw = (await Promise.resolve()
         .then(() => api.artistsLoad(root))
-        .catch(() => null)) as Partial<ArtistsDoc> | null;
+        .catch((e) => ((unread = e), null))) as Partial<ArtistsDoc> | null;
       if (useStore.getState().root !== root) return null;
+      // A document that could not be read stays unread (an empty one in its place would be saved over
+      // it: a newer Quire's, say), and is said once per library, though several screens ask.
+      if (unread) {
+        if (toldFor !== root) useStore.getState().toast(`Find's data couldn't be read: ${String(unread).replace(/^Error: /, "")}`, "error");
+        toldFor = root;
+        return null;
+      }
       // Read meanwhile (another asked at the same time): that one stands.
       if (get().docRoot === root && get().doc) return get().doc;
-      const loaded: ArtistsDoc = { ...empty(), ...(raw && typeof raw === "object" ? raw : {}), version: 1 };
+      const loaded: ArtistsDoc = { ...empty(), ...(raw && typeof raw === "object" ? raw : {}) };
       // One artist a picture: one given more before keeps the first.
       const doc = Object.values(loaded.items).some((ids) => ids.length > 1) ? { ...loaded, items: Object.fromEntries(Object.entries(loaded.items).map(([k, ids]) => [k, ids.slice(0, 1)])) } : loaded;
       set({ doc: joined(doc), docRoot: root, open: get().docRoot === root ? get().open : null });
@@ -394,7 +425,10 @@ export const useArtists = create<ArtistsState>((set, get) => {
         const items = Object.fromEntries(Object.entries(d.items).map(([k, ids]) => [k, ids.filter((x) => x !== id)] as const).filter(([, ids]) => ids.length));
         const { [id]: _looked, ...looked } = d.looked ?? {};
         void _looked;
-        return { ...d, artists, items, looked, found: (d.found ?? []).filter((f) => f.artist !== id) };
+        // What was said of them goes too: found ones turned down, and pairs said not to be the same.
+        const notTheirs = (d.notTheirs ?? []).filter((n) => !n.startsWith(`${id}|`));
+        const notSame = (d.notSame ?? []).filter((n) => !n.split("|").includes(id));
+        return { ...d, artists, items, looked, found: (d.found ?? []).filter((f) => f.artist !== id), notTheirs, notSame };
       });
       if (get().open === id) set({ open: null });
       // Their banner's stickers, unless the one they were joined to took it.
@@ -410,7 +444,7 @@ export const useArtists = create<ArtistsState>((set, get) => {
       // Their banner goes with them, unless the one they are has their own.
       const banner = d.artists[into].banner ?? d.artists[from].banner;
       tellHome((x) => (x === from ? into : x));
-      change((doc) => ({ ...doc, artists: { ...doc.artists, [into]: { ...doc.artists[into], links, pages, ...(banner ? { banner } : {}) } }, items: Object.fromEntries(Object.entries(doc.items).map(([k, ids]) => [k, [...new Set(ids.map((x) => (x === from ? into : x)))]])), found: (doc.found ?? []).map((f) => (f.artist === from ? { ...f, artist: into } : f)) }));
+      change((doc) => ({ ...doc, artists: { ...doc.artists, [into]: { ...doc.artists[into], links, pages, ...(banner ? { banner } : {}) } }, items: Object.fromEntries(Object.entries(doc.items).map(([k, ids]) => [k, [...new Set(ids.map((x) => (x === from ? into : x)))]])), found: (doc.found ?? []).map((f) => (f.artist === from ? { ...f, artist: into } : f)), ...moveSaid(doc, from, into) }));
       get().remove(from);
       if (get().open === from) set({ open: into });
     },
@@ -497,6 +531,7 @@ export const useArtists = create<ArtistsState>((set, get) => {
         let avatarAt = a.avatarAt;
         if (prof.avatar && !a.avatarChosen) {
           avatar = `artist-${id}.jpg`;
+          if (!mayGoOnline(f.pluginId)) throw new Error(NOT_CONNECTED);
           await api.artistAvatarSave(f.pluginId, root, avatar, prof.avatar, f.imageHeaders);
           avatarAt = Date.now();
         }
@@ -591,12 +626,17 @@ export const useArtists = create<ArtistsState>((set, get) => {
       const d = await get().load();
       if (!d || get().looking) return;
       const finders = Object.values(useFinders.getState().finders);
-      const targets = ids
+      const linked = ids
         .map((id) => d.artists[id])
         .filter(Boolean)
         .flatMap((a) => a.links.flatMap((l) => finders.filter((f) => f.platform === l.platform).map((f) => ({ a, l, f }))));
       const toast = useStore.getState().toast;
-      if (!targets.length) return toast("No artist here is linked to a platform Find has (each comes with its plugin)", "warn");
+      if (!linked.length) return toast("No artist here is linked to a platform Find has (each comes with its plugin)", "warn");
+      // Asked once, not per artist: a platform not connected (Going online) is left out, and said so.
+      const targets = linked.filter((t) => mayGoOnline(t.f.pluginId));
+      const left = [...new Set(linked.filter((t) => !targets.includes(t)).map((t) => t.f.name))];
+      if (!targets.length) return toast(`${left.join(" and ")} ${left.length === 1 ? "isn't" : "aren't"} connected: connect first (Going online), then look again`, "warn");
+      if (left.length) toast(`Not looking on ${left.join(" and ")}: not connected`, "warn");
       set({ looking: true });
       const root = useStore.getState().root;
       const one = new Set(targets.map((t) => t.a.id)).size === 1;
@@ -632,6 +672,7 @@ export const useArtists = create<ArtistsState>((set, get) => {
         // Their works: every page of each kind (drawings, comics…), a second apart (the platform's limits).
         const { useFind } = await import("./findStore");
         await useFind.getState().loadBaskets();
+        const seenWorks = new Set<string>();
         const works: { a: LocalArtist; l: ArtistLink; f: (typeof targets)[number]["f"]; item: Awaited<ReturnType<typeof finder.list>>["items"][number] }[] = [];
         for (const [i, t] of targets.entries()) {
           if (!(await gate.pass())) return;
@@ -641,7 +682,11 @@ export const useArtists = create<ArtistsState>((set, get) => {
             for (let n = 0; n < 100; n++) {
               const page = await finder.list(t.f.pluginId, { section: "artist", author: t.l.id, option, cursor }).catch((e) => (toast(`${t.a.name} on ${t.f.name}: ${String(e).replace(/^Error: /, "")}`, "warn"), null));
               if (!page) break;
-              for (const item of page.items) if (!works.some((w) => w.item.id === item.id && w.a.id === t.a.id)) works.push({ ...t, item });
+              for (const item of page.items) {
+                if (seenWorks.has(`${t.a.id}|${item.id}`)) continue;
+                seenWorks.add(`${t.a.id}|${item.id}`);
+                works.push({ ...t, item });
+              }
               if (!page.next) break;
               cursor = page.next;
               await pace(PACE.list);
@@ -776,6 +821,21 @@ useStore.subscribe((st, prev) => {
     return;
   }
   if (st.library?.albumTranslations !== prev.library?.albumTranslations) useArtists.getState().joinVersions();
+});
+
+// A picture's artists go with it, and let go of it when it is gone for good.
+onLibrary({
+  name: "Artists",
+  async moved({ move, here }) {
+    await useArtists.getState().load();
+    if (here()) useArtists.getState().follow(move);
+  },
+  async forgotten({ gone, here, unlinked }) {
+    // After an album translation whose original went is unlinked: its artist stays on the translation.
+    await unlinked;
+    await useArtists.getState().load();
+    if (here()) useArtists.getState().forget(gone);
+  },
 });
 
 /* ---------- icons: kept with the library, shown from memory ---------- */

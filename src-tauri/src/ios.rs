@@ -48,12 +48,12 @@ pub async fn ios_hold_other_audio(app: AppHandle, hold: bool) -> Result<(), Stri
 /// A site's browser check answered in a sheet of the app's own, for a plugin that may open the site.
 /// Done, its browser view stays, hidden, as the site's session. None when it was cancelled.
 #[tauri::command]
-pub async fn plugin_check(app: AppHandle, id: String, url: String, name: String) -> Result<Option<crate::CheckPassed>, String> {
-    let url = crate::plugins::login_allowed(&crate::registry(&app)?.effective_permissions(&id), &url)?;
-    let site = crate::site_of(&url);
+pub async fn plugin_check(app: AppHandle, id: String, url: String, name: String) -> Result<Option<crate::pluginweb::CheckPassed>, String> {
+    let url = crate::plugins::login_allowed(&crate::plugincmds::registry(&app)?.effective_permissions(&id), &url)?;
+    let site = crate::pluginweb::site_of(&url);
     crate::blocking(move || {
         let passed = app.state::<Bridge<Wry>>().check_site(&format!("{id}|{site}"), url.as_str(), &site, &name)?;
-        Ok(passed.map(|(cookies, user_agent)| crate::CheckPassed { cookies, user_agent }))
+        Ok(passed.map(|(cookies, user_agent)| crate::pluginweb::CheckPassed { cookies, user_agent }))
     })
     .await
 }
@@ -61,12 +61,12 @@ pub async fn plugin_check(app: AppHandle, id: String, url: String, name: String)
 /// A page of a site fetched by its browser session, opened again from the cookies the plugin kept
 /// if it is gone (they all go as the app leaves the screen). For a plugin that may open the site.
 #[tauri::command]
-pub async fn plugin_browse(app: AppHandle, id: String, url: String, cookies: Option<String>) -> Result<crate::Browsed, String> {
-    let url = crate::plugins::login_allowed(&crate::registry(&app)?.effective_permissions(&id), &url)?;
-    let site = crate::site_of(&url);
+pub async fn plugin_browse(app: AppHandle, id: String, url: String, cookies: Option<String>) -> Result<crate::pluginweb::Browsed, String> {
+    let url = crate::plugins::login_allowed(&crate::plugincmds::registry(&app)?.effective_permissions(&id), &url)?;
+    let site = crate::pluginweb::site_of(&url);
     crate::blocking(move || {
-        let json = app.state::<Bridge<Wry>>().browse_site(&format!("{id}|{site}"), url.as_str(), &site, cookies.as_deref(), crate::BROWSE_BODY_CAP)?;
-        crate::browsed_from(&json, &site)
+        let json = app.state::<Bridge<Wry>>().browse_site(&format!("{id}|{site}"), url.as_str(), &site, cookies.as_deref(), crate::pluginweb::BROWSE_BODY_CAP)?;
+        crate::pluginweb::browsed_from(&json, &site)
     })
     .await
 }
@@ -81,16 +81,25 @@ pub fn drop_sites() {
     }
 }
 
-/// How long the frontend gets to write what it still holds, before the vault locks.
-const FRONTEND_GETS: std::time::Duration = std::time::Duration::from_millis(1500);
+/// How long the frontend gets to write what it still holds, at most, before the vault locks: well
+/// inside the few seconds iOS gives an app leaving the screen. It says when it is done sooner
+/// (`ios_flushed`), so a large save isn't cut off and a small one doesn't leave the vault open.
+const FRONTEND_GETS: std::time::Duration = std::time::Duration::from_millis(3500);
 
 /// The app left the screen and its vault isn't locked yet.
 static LOCK_WAITING: AtomicBool = AtomicBool::new(false);
 
 fn lock_if_waiting(app: &AppHandle) {
     if LOCK_WAITING.swap(false, Ordering::SeqCst) {
-        crate::lock_vault_now(&app.state::<crate::VaultState>().share());
+        crate::vaultcmds::lock_vault_now(&app.state::<crate::VaultState>().share());
     }
+}
+
+/// The frontend has written what it held as the app left the screen: the vault locks now.
+#[tauri::command]
+pub async fn ios_flushed(app: AppHandle) -> Result<(), String> {
+    lock_if_waiting(&app);
+    Ok(())
 }
 
 /// Hear the app leaving the screen and coming back. The vault locks as it goes, and here alone: back

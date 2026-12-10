@@ -124,3 +124,9 @@ export function uid(): string {
 export const naturalCompare = new Intl.Collator(undefined, { numeric: true }).compare;
 const plainCollator = new Intl.Collator().compare;
 export const plainCompare = (a: string, b: string) => plainCollator(a, b);
+
+/** What the backend says when an encrypted file's fingerprint isn't the one the vault noted for it. */
+const SWAPPED = "swapped or damaged";
+/** A failed read as text to show: one the vault refused as not its file said plainly, the rest as they come. */
+export const readError = (e: unknown): string =>
+  String(e).includes(SWAPPED) ? "This encrypted file isn't the one the vault put here: it was swapped or damaged on the drive." : String(e);

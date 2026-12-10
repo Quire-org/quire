@@ -13,6 +13,7 @@ import type { MediaItem } from "../lib/types";
 import { notForTarget, pickLibraryFolder } from "./FolderBrowser";
 import { useStore } from "../store";
 import { allSources } from "../lib/sources";
+import { isEnter } from "../lib/hotkeys";
 
 /**
  * The side panel of the tag board: what a clicked folder or tag can do. A folder: rename, "pick
@@ -172,6 +173,7 @@ export function TagInspector({ id, itemFor, onClose, onSee, onOpenTag, onFilter 
   const type = typeOf(id);
   const name = nameOf(id);
   const store = useTags.getState();
+  // The store's reads, made again as what they read changes.
   const related = useMemo(() => store.related(id), [d, t.names, id]); // eslint-disable-line react-hooks/exhaustive-deps
   const covers = useMemo(() => store.coversFor(id, t.mode, 6).map(itemFor).filter((x): x is MediaItem => !!x), [d, t.mode, id, itemFor]); // eslint-disable-line react-hooks/exhaustive-deps
   const count = useMemo(() => Object.entries(d.tags).filter(([k, list]) => k && list.includes(id)).length, [d, id]);
@@ -403,6 +405,7 @@ export function TagInspector({ id, itemFor, onClose, onSee, onOpenTag, onFilter 
 function useWords(q: string, limit: number) {
   const d = useTags((x) => x.data);
   const names = useTags((x) => x.names);
+  // findWords reads the store's data and names: these say when they changed.
   return useMemo(() => (q.trim() ? useTags.getState().findWords(q, limit) : []), [q, limit, d, names]); // eslint-disable-line react-hooks/exhaustive-deps
 }
 
@@ -532,6 +535,7 @@ function SourceLinks({ id }: { id: string }) {
       .filter(([, src]) => allSources(src).some((s) => (s.tags ?? []).some((t) => links.has(`${s.platform}:${t.name}`))))
       .map(([k]) => k);
     return [...new Set(tagKeysFor(keys))].filter((k) => !d.tags[k]?.includes(id));
+    // `linked` is made anew each render, from d and id, which are here.
   }, [sources, d, id, linked.length]); // eslint-disable-line react-hooks/exhaustive-deps
   if (!platforms.length) return null;
   const store = useTags.getState();
@@ -580,7 +584,7 @@ function SourceLinks({ id }: { id: string }) {
               onChange={(e) => setQ(e.target.value)}
               onKeyDown={(e) => {
                 if (e.key === "Escape") (e.stopPropagation(), setQ(""));
-                if (e.key === "Enter" && needle) link(matches[0]?.name ?? q.trim().replace(/^#/, ""));
+                if (isEnter(e) && needle) link(matches[0]?.name ?? q.trim().replace(/^#/, ""));
               }}
             />
             {platforms.length > 1 && <Select compact value={at} options={platforms.map(([value, label]) => ({ value, label }))} onChange={setPlatform} title="Which platform's tag" />}

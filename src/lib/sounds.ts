@@ -1,5 +1,6 @@
 import { useEffect, useRef } from "react";
 import { create } from "zustand";
+import { keptByApp, settingChanged } from "./settingsHome";
 
 /**
  * The app's sounds: off until turned on (Settings → Look and reading), each theme with its own, all
@@ -118,19 +119,20 @@ function loadPrefs(): SoundPrefs {
   return DEFAULTS;
 }
 
-/** The sound settings, kept with the library like the theme (see librarySettings), and on this computer as last used. */
+/** The sound settings: the open library's, or the app's own on this computer (see settingsHome). */
 export const useSounds = create<SoundPrefs & { set: (patch: Partial<SoundPrefs>) => void }>((set, get) => ({
   ...loadPrefs(),
   set(patch) {
     set(patch);
     const { menus, sorting, volume } = get();
-    try {
-      localStorage.setItem(KEY, JSON.stringify({ menus, sorting, volume }));
-    } catch {
-      /* storage unavailable */
+    if (keptByApp()) {
+      try {
+        localStorage.setItem(KEY, JSON.stringify({ menus, sorting, volume }));
+      } catch {
+        /* storage unavailable */
+      }
     }
-    // The store is reached lazily: it imports this.
-    void import("../store").then(({ useStore }) => useStore.getState().keepSettings({ sounds: { menus, sorting, volume } }));
+    settingChanged({ sounds: { menus, sorting, volume } });
   },
 }));
 

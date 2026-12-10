@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { useStore } from "../store";
-import { api, pickFolder } from "../lib/api";
+import { api, pickFolder, VAULT_ENCRYPT_TITLE, VAULT_REMOVE_TITLE } from "../lib/api";
+import { useJobs } from "../lib/jobs";
 import { Modal } from "../components/Modal";
 import { formatBytes } from "../lib/format";
 import { strength } from "../lib/strength";
@@ -23,9 +24,13 @@ export function VaultDialog() {
   const [busy, setBusy] = useState(false);
   const [progress, setProgress] = useState<VaultProgress | null>(null);
   const [confirmRemove, setConfirmRemove] = useState(false);
+  // From Activity, not this window's own state: closed and opened again meanwhile, the job still runs.
+  const jobRuns = useJobs((j) => j.jobs.some((x) => x.source === "Vault" && (x.title === VAULT_ENCRYPT_TITLE || x.title === VAULT_REMOVE_TITLE)));
+  const whyHeld = jobRuns ? "Encrypting or removing is still running: see Activity" : undefined;
 
   useEffect(() => {
     void s.refreshVault();
+    // As it opens: s.refreshVault is the store's.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
@@ -63,12 +68,15 @@ export function VaultDialog() {
       await s.rescan(true);
       await s.loadAll(true);
     } catch (e) {
-      s.toast(String(e), "error");
+      s.toast(said(e), "error");
     } finally {
       setBusy(false);
       setProgress(null);
     }
   };
+
+  /** The backend's refusal while an Encrypt or Remove runs, in plain words. */
+  const said = (e: unknown) => (/in Activity/.test(String(e)) ? "Encrypting or removing is still running: wait for it in Activity, then try again." : String(e));
 
   const changePass = async () => {
     if (pass !== pass2) return s.toast("Passphrases do not match", "warn");
@@ -82,7 +90,7 @@ export function VaultDialog() {
       setPass2("");
       setOldPass("");
     } catch (e) {
-      s.toast(String(e), "error");
+      s.toast(said(e), "error");
     } finally {
       setBusy(false);
     }
@@ -96,7 +104,7 @@ export function VaultDialog() {
       setOldPass("");
       await s.refreshVault();
     } catch (e) {
-      s.toast(String(e), "error");
+      s.toast(said(e), "error");
     } finally {
       setBusy(false);
     }
@@ -131,7 +139,7 @@ export function VaultDialog() {
       await s.rescan(true);
       await s.loadAll(true);
     } catch (e) {
-      s.toast(String(e), "error");
+      s.toast(said(e), "error");
     } finally {
       setBusy(false);
       setProgress(null);
@@ -251,7 +259,7 @@ export function VaultDialog() {
             {v.format === "msdos" && <Fat32Note />}
             {v.plaintextFiles > 0 && (
               <div className="row" style={{ marginTop: 8 }}>
-                <button className="btn primary" disabled={busy} onClick={() => void encryptAll()}>
+                <button className="btn primary" disabled={busy || jobRuns} title={whyHeld} onClick={() => void encryptAll()}>
                   <LockKey /> Encrypt {v.plaintextFiles} new files
                 </button>
                 <span className="dim small">Files the camera or another app wrote since the last time. Plaintext is deleted once encrypted.</span>
@@ -294,7 +302,7 @@ export function VaultDialog() {
               {!s.needsNewPassphrase && <input className="input grow" type="password" placeholder="Current" value={oldPass} onChange={(e) => setOldPass(e.target.value)} />}
               <input className="input grow" type="password" placeholder="New (12+ characters)" value={pass} onChange={(e) => setPass(e.target.value)} />
               <input className="input grow" type="password" placeholder="Repeat" value={pass2} onChange={(e) => setPass2(e.target.value)} />
-              <button className="btn" disabled={busy || !okPass || (!s.needsNewPassphrase && !oldPass)} onClick={() => void changePass()}>
+              <button className="btn" disabled={busy || jobRuns || !okPass || (!s.needsNewPassphrase && !oldPass)} title={whyHeld} onClick={() => void changePass()}>
                 Change
               </button>
             </div>
@@ -309,7 +317,7 @@ export function VaultDialog() {
             <p className="dim small">Issue a new code if you lost the old one. The old code stops working. Needs the passphrase.</p>
             <div className="row">
               <input className="input grow" type="password" placeholder="Passphrase" value={oldPass} onChange={(e) => setOldPass(e.target.value)} />
-              <button className="btn" disabled={busy || !oldPass} onClick={() => void newCode()}>
+              <button className="btn" disabled={busy || jobRuns || !oldPass} title={whyHeld} onClick={() => void newCode()}>
                 New recovery code
               </button>
             </div>
@@ -329,7 +337,7 @@ export function VaultDialog() {
                   <span className="mono small" style={{ color: "var(--danger)" }}>
                     Everything is decrypted back in place and the vault is deleted.
                   </span>
-                  <button className="btn sm danger" disabled={busy} onClick={() => void remove()}>
+                  <button className="btn sm danger" disabled={busy || jobRuns} title={whyHeld} onClick={() => void remove()}>
                     Yes, remove the vault
                   </button>
                   <button className="btn sm ghost" onClick={() => setConfirmRemove(false)}>
@@ -337,7 +345,7 @@ export function VaultDialog() {
                   </button>
                 </>
               ) : (
-                <button className="btn danger" disabled={busy} onClick={() => setConfirmRemove(true)}>
+                <button className="btn danger" disabled={busy || jobRuns} title={whyHeld} onClick={() => setConfirmRemove(true)}>
                   Remove vault…
                 </button>
               )}

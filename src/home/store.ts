@@ -1,9 +1,10 @@
 import { create } from "zustand";
 import { debounced } from "../lib/pending";
 import { api } from "../lib/api";
+import { onLibrary } from "../lib/libraryEvents";
 import { useStore } from "../store";
 import { HOME_DEVICE } from "../lib/platform";
-import { COLS, MOBILE_KINDS, add, emptyDoc, followIds, followMoves, forgetGone, move, phoneCols, presetBlocks, readingOrder, resize, settle, upgrade, type Block, type BlockType, type FolderFilter, type HomeDoc, type HomeSticker, type PresetId } from "./board";
+import { COLS, MOBILE_KINDS, add, chosenAgain, emptyDoc, followIds, followMoves, forgetGone, move, NARROW_COLS, presetBlocks, readingOrder, resize, restoreRefs, settle, upgrade, type Block, type BlockType, type FolderFilter, type HomeDoc, type HomeSticker, type PresetId } from "./board";
 
 /**
  * The Home of the library open: its board (kept with the library, in its vault when it has one),
@@ -48,34 +49,55 @@ interface HomeState {
   follow(pairs: [string, string][]): void;
   /** Folders, albums and pictures gone for good, out of its filters and pins. */
   forget(gone: (key: string) => boolean): void;
-  /** Tags, people or artists renamed, merged or gone: its filters (and its charts' tag folders) go by what they are now. */
-  refer(of: "tags" | "people" | "artists", to: (id: string) => string | null, folder?: (type: string) => string | null): void;
+  /**
+   * Tags, people or artists renamed, merged or gone: its filters (and its charts' tag folders) go by what they are now.
+   * Gives back what takes the change back (on every device's Home).
+   */
+  refer(of: "tags" | "people" | "artists", to: (id: string) => string | null, folder?: (type: string) => string | null): () => void;
 }
 
 /** How many columns this device's board has. */
-export const homeCols = HOME_DEVICE === "phone" ? phoneCols : COLS;
+export const homeCols = HOME_DEVICE === "phone" ? NARROW_COLS : COLS;
 
 /** The Homes a library can have: each device's own. */
 const DEVICES = [undefined, "phone", "tablet"] as const;
 
-/** The Homes of the library's other devices changed too (what they hold follows the library), kept as they are otherwise. */
-async function changeOtherHomes(root: string, change: (d: HomeDoc) => HomeDoc) {
-  for (const device of DEVICES) {
-    if (device === HOME_DEVICE) continue;
-    const raw = await Promise.resolve()
-      .then(() => api.homeLoad(root, device))
-      .catch(() => null);
-    if (!raw || typeof raw !== "object" || !Array.isArray((raw as HomeDoc).blocks)) continue;
-    const doc = upgrade({ ...emptyDoc(), ...(raw as Partial<HomeDoc>), version: 1 });
-    const next = change(doc);
-    if (JSON.stringify(next) !== JSON.stringify(doc)) await Promise.resolve(api.homeSave(root, next, device)).catch(() => {});
-  }
+/** One change of the other devices' Homes at a time: a second, quick one reads what the first wrote. */
+let othersBusy: Promise<unknown> = Promise.resolve();
+
+/**
+ * The Homes of the library's other devices changed too (what they hold follows the library), kept
+ * as they are otherwise. Resolves to what each was before, for taking the change back.
+ */
+function changeOtherHomes(root: string, change: (d: HomeDoc, device: string) => HomeDoc): Promise<Map<string, HomeDoc>> {
+  const run = async () => {
+    const before = new Map<string, HomeDoc>();
+    for (const device of DEVICES) {
+      if (device === HOME_DEVICE) continue;
+      const raw = await Promise.resolve()
+        .then(() => api.homeLoad(root, device))
+        .catch(() => null);
+      if (!raw || typeof raw !== "object" || !Array.isArray((raw as HomeDoc).blocks)) continue;
+      const doc = upgrade({ ...emptyDoc(), ...(raw as Partial<HomeDoc>) });
+      const next = change(doc, device ?? "");
+      if (JSON.stringify(next) === JSON.stringify(doc)) continue;
+      before.set(device ?? "", doc);
+      await Promise.resolve(api.homeSave(root, next, device)).catch(() => {});
+    }
+    return before;
+  };
+  const p = othersBusy.then(run, run);
+  othersBusy = p.catch(() => {});
+  return p;
 }
+
+/** The library whose Home could not be read was already said so. */
+let toldFor: string | null = null;
 
 const homeSave = debounced("home", 400, async (root) => {
   const { doc, docRoot } = useHome.getState();
-  if (doc && docRoot === root) await api.homeSave(root, doc, HOME_DEVICE).catch((e) => useStore.getState().toast(`The Home couldn't be saved: ${String(e)}`, "error"));
-});
+  if (doc && docRoot === root) await api.homeSave(root, doc, HOME_DEVICE);
+}, "The Home");
 
 export const useHome = create<HomeState>((set, get) => {
   /** A change to the board, kept with the library soon; while arranging, one ⌘Z takes back. */
@@ -100,12 +122,20 @@ export const useHome = create<HomeState>((set, get) => {
       const root = opening ?? useStore.getState().root;
       if (!root) return null;
       if (!force && get().docRoot === root && get().doc) return get().doc;
+      let failed: unknown = null;
       const raw = await Promise.resolve()
         .then(() => api.homeLoad(root, HOME_DEVICE))
-        .catch(() => null);
+        .catch((e) => ((failed = e ?? new Error("unreadable")), null));
       if (!opening && useStore.getState().root !== root) return null;
+      // A Home that could not be read stays unread: an empty one in its place would be saved over it.
+      if (failed) {
+        if (toldFor !== root) useStore.getState().toast(`The Home couldn't be read: ${String(failed)}`, "error");
+        toldFor = root;
+        return null;
+      }
       const had = raw && typeof raw === "object" && Array.isArray((raw as HomeDoc).blocks);
-      const doc: HomeDoc = had ? upgrade({ ...emptyDoc(), ...(raw as Partial<HomeDoc>), version: 1 }) : emptyDoc();
+      // Its version stays as read: one made by a newer Quire isn't saved back as this one's.
+      const doc: HomeDoc = had ? upgrade({ ...emptyDoc(), ...(raw as Partial<HomeDoc>) }) : emptyDoc();
       set({ doc, docRoot: root, fresh: !had, arranging: false, history: [] });
       return doc;
     },
@@ -154,7 +184,16 @@ export const useHome = create<HomeState>((set, get) => {
     },
 
     updateBlock(id, patch) {
-      blocks((all) => all.map((b) => (b.id === id ? { ...b, ...patch } : b)));
+      blocks((all) =>
+        all.map((b) => {
+          if (b.id !== id) return b;
+          const next = { ...b, ...patch };
+          // Choosing again what a filter was narrowed by (it had gone) makes it show pictures again.
+          if (patch.filter) next.filter = chosenAgain(b.filter, patch.filter);
+          if (patch.numbers) next.numbers = patch.numbers.map((n) => (n.filter ? { ...n, filter: chosenAgain(b.numbers?.find((o) => o.id === n.id)?.filter, n.filter) } : n));
+          return next;
+        }),
+      );
     },
 
     removeBlock(id) {
@@ -228,13 +267,33 @@ export const useHome = create<HomeState>((set, get) => {
 
     refer(of, to, folder) {
       const root = useStore.getState().root;
-      if (root) void changeOtherHomes(root, (o) => followIds(o, of, to, folder));
+      const others = root ? changeOtherHomes(root, (o) => followIds(o, of, to, folder)) : Promise.resolve(new Map<string, HomeDoc>());
       const d = get().doc;
-      if (!d) return;
-      const next = followIds(d, of, to, folder);
-      if (JSON.stringify(next) !== JSON.stringify(d)) change(() => next, false);
+      if (d) {
+        const next = followIds(d, of, to, folder);
+        if (JSON.stringify(next) !== JSON.stringify(d)) change(() => next, false);
+      }
+      return () => {
+        // What the references were before, put back on the blocks and stickers that held them; the rest of the board as it is now.
+        if (d) change((now) => restoreRefs(now, d), false);
+        if (root)
+          void others.then((before) =>
+            changeOtherHomes(root, (o, device) => {
+              const was = before.get(device);
+              return was ? restoreRefs(o, was) : o;
+            }),
+          );
+      };
     },
   };
+});
+
+// The Home's folders, sources and pinned pictures (this device's and the other devices' Homes) go
+// with the files they are of, and let go of those gone for good.
+onLibrary({
+  name: "The Home",
+  moved: ({ pairs }) => useHome.getState().follow(pairs),
+  forgotten: ({ gone }) => useHome.getState().forget(gone),
 });
 
 /** The screens "Where you were" goes back to. */

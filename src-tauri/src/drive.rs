@@ -7,7 +7,6 @@
 
 use serde::Serialize;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::time::Instant;
 
 #[derive(Debug, Clone, Serialize, Default)]
@@ -60,7 +59,42 @@ pub struct VendorApp {
     pub path: String,
 }
 
+/// What kind of drive a folder is on, without reading its health or asking its USB connection:
+/// enough for its icon, quick at every library open.
+#[derive(Debug, Clone, Serialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct DriveKind {
+    /// As `DriveInfo::bus`.
+    pub bus: String,
+    pub removable: bool,
+    pub file_system: Option<String>,
+    pub device: Option<String>,
+}
+
+pub fn drive_kind(root: &Path) -> DriveKind {
+    let info = basics(root);
+    DriveKind { bus: info.bus, removable: info.removable, file_system: info.file_system, device: info.device }
+}
+
 pub fn drive_info(root: &Path) -> DriveInfo {
+    let mut info = basics(root);
+    #[cfg(target_os = "macos")]
+    {
+        usb_details(&mut info);
+        if let Some(v) = info.vendor.clone() {
+            info.vendor_apps = vendor_apps(&v);
+        }
+    }
+    info.smartctl_available = which("smartctl").is_some();
+    if info.smartctl_available
+        && let Some(dev) = info.device.clone() {
+            info.smart = Some(smartctl(&dev));
+        }
+    info
+}
+
+/// The disk a folder is on, as the system lists it (and on macOS as `diskutil` describes it).
+fn basics(root: &Path) -> DriveInfo {
     let disks = sysinfo::Disks::new_with_refreshed_list();
     let mut best: Option<&sysinfo::Disk> = None;
     for d in disks.list() {
@@ -82,24 +116,13 @@ pub fn drive_info(root: &Path) -> DriveInfo {
         info.mount_point = root.to_string_lossy().into_owned();
     }
     #[cfg(target_os = "macos")]
-    {
-        macos_details(&mut info);
-        usb_details(&mut info);
-        if let Some(v) = info.vendor.clone() {
-            info.vendor_apps = vendor_apps(&v);
-        }
-    }
-    info.smartctl_available = which("smartctl").is_some();
-    if info.smartctl_available
-        && let Some(dev) = info.device.clone() {
-            info.smart = Some(smartctl(&dev));
-        }
+    macos_details(&mut info);
     info
 }
 
 #[cfg(target_os = "macos")]
 fn macos_details(info: &mut DriveInfo) {
-    let Ok(out) = Command::new("diskutil").arg("info").arg(&info.mount_point).output() else { return };
+    let Ok(out) = crate::ops::command("diskutil").arg("info").arg(&info.mount_point).output() else { return };
     let text = String::from_utf8_lossy(&out.stdout);
     let field = |name: &str| -> Option<String> {
         text.lines()
@@ -144,7 +167,7 @@ fn macos_details(info: &mut DriveInfo) {
 #[cfg(target_os = "macos")]
 fn usb_details(info: &mut DriveInfo) {
     let Some(whole) = info.device.as_deref().map(|d| d.trim_start_matches("/dev/").to_string()) else { return };
-    let Ok(out) = Command::new("ioreg").args(["-r", "-c", "IOUSBHostDevice", "-l", "-w0"]).output() else { return };
+    let Ok(out) = crate::ops::command("ioreg").args(["-r", "-c", "IOUSBHostDevice", "-l", "-w0"]).output() else { return };
     let text = String::from_utf8_lossy(&out.stdout);
     if let Some(found) = usb_of(&text, &whole) {
         info.vendor = found.vendor;
@@ -225,7 +248,7 @@ fn vendor_apps(vendor: &str) -> Vec<VendorApp> {
             continue;
         }
         let query = format!("kMDItemContentType == \"com.apple.application-bundle\" && kMDItemFSName == \"*{n}*\"c");
-        let mut cmd = Command::new("mdfind");
+        let mut cmd = crate::ops::command("mdfind");
         cmd.arg("-onlyin").arg("/Applications");
         if let Some(h) = &home {
             cmd.arg("-onlyin").arg(h);
@@ -253,7 +276,7 @@ pub fn open_vendor_app(path: &str) -> Result<(), String> {
     if !in_apps || p.extension().is_none_or(|e| e != "app") || !p.is_dir() || path.contains("..") {
         return Err("that isn't an app in Applications".into());
     }
-    Command::new("open").arg(p).status().map_err(|e| e.to_string()).and_then(|s| if s.success() { Ok(()) } else { Err("the app didn't open".into()) })
+    crate::ops::command("open").arg(p).status().map_err(|e| e.to_string()).and_then(|s| if s.success() { Ok(()) } else { Err("the app didn't open".into()) })
 }
 
 fn which(bin: &str) -> Option<PathBuf> {
@@ -269,7 +292,7 @@ fn which(bin: &str) -> Option<PathBuf> {
 
 fn smartctl(device: &str) -> SmartInfo {
     let Some(bin) = which("smartctl") else { return SmartInfo::default() };
-    let out = Command::new(bin).args(["-j", "-H", "-A", "-i", device]).output();
+    let out = crate::ops::command(bin).args(["-j", "-H", "-A", "-i", device]).output();
     let Ok(out) = out else { return SmartInfo { raw_error: Some("could not run smartctl".into()), ..Default::default() } };
     let text = String::from_utf8_lossy(&out.stdout);
     let Ok(j) = serde_json::from_str::<serde_json::Value>(&text) else {
@@ -398,8 +421,8 @@ pub struct VerifyResult {
 }
 
 /// Read every byte of every file under `root`. Unreadable files are the
-/// earliest visible symptom of a failing card. `go_on` between files: false
-/// stops it (Activity's Stop; it waits there while paused).
+/// earliest visible symptom of a failing card. `go_on` between files and between
+/// pieces of a large one: false stops it (Activity's Stop; it waits there while paused).
 pub fn verify_readability(root: &Path, go_on: impl Fn() -> bool, mut progress: impl FnMut(VerifyProgress)) -> VerifyResult {
     let files: Vec<(u64, PathBuf)> = walkdir::WalkDir::new(root)
         .into_iter()
@@ -424,6 +447,11 @@ pub fn verify_readability(root: &Path, go_on: impl Fn() -> bool, mut progress: i
         match open_uncached(p) {
             Err(e) => errors.push((p.to_string_lossy().into_owned(), e.to_string())),
             Ok(mut f) => loop {
+                // A video of many gigabytes takes minutes: Pause and Stop reach inside it too.
+                if !go_on() {
+                    cancelled = true;
+                    break;
+                }
                 match std::io::Read::read(&mut f, &mut buf) {
                     Ok(0) => break,
                     Ok(k) => bytes += k as u64,
@@ -433,6 +461,9 @@ pub fn verify_readability(root: &Path, go_on: impl Fn() -> bool, mut progress: i
                     }
                 }
             },
+        }
+        if cancelled {
+            break;
         }
         if last_report.elapsed().as_millis() > 150 || i + 1 == total_files {
             last_report = Instant::now();
@@ -511,6 +542,25 @@ mod tests {
         assert_eq!(found.usb_version.as_deref(), Some("3.2"));
         assert_eq!(found.link_gbps, Some(10.0));
         assert_eq!(usb_of(IOREG, "disk9"), None);
+    }
+
+    #[test]
+    fn a_stop_reaches_inside_a_large_file() {
+        let root = std::env::temp_dir().join(format!("ms-verify-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("big.mov"), vec![1u8; 12 * 1024 * 1024]).unwrap();
+        // Stopped after the first piece of the only file: not read to its end.
+        let asked = std::cell::Cell::new(0);
+        let out = verify_readability(&root, || {
+            asked.set(asked.get() + 1);
+            asked.get() <= 2
+        }, |_| {});
+        assert!(out.cancelled);
+        assert_eq!(out.bytes, 4 * 1024 * 1024);
+        let whole = verify_readability(&root, || true, |_| {});
+        assert!(!whole.cancelled && whole.bytes == 12 * 1024 * 1024);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

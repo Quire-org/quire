@@ -9,47 +9,104 @@ import { useStore } from "../store";
 /**
  * The vault locked itself as the app left the screen: nothing of the library shows until it is opened
  * again. `cameBack`: the app is back on the screen with it locked, and Face ID hasn't been asked yet.
+ * `generation` counts the unlocks: what failed to load while it was locked loads again when it changes.
  */
-export const useLock = create<{ locked: boolean; cameBack: boolean }>(() => ({ locked: false, cameBack: false }));
+export const useLock = create<{ locked: boolean; cameBack: boolean; generation: number }>(() => ({ locked: false, cameBack: false, generation: 0 }));
 
 /** The jobs paused as the app left the screen, to go on when it is back. */
 let pausedOnLeaving: string[] = [];
+/** Whether some save didn't get written as the app left: it is written again when the vault is open. */
+let unsaved = false;
 
 function pauseJobs() {
   const jobs = useJobs.getState().jobs.filter((j) => !j.paused && can(j.pause));
-  pausedOnLeaving = jobs.map((j) => j.id);
+  // Leaving twice before coming back: the second finds these already paused, and must not forget them.
+  pausedOnLeaving = [...new Set([...pausedOnLeaving, ...jobs.map((j) => j.id)])];
   for (const j of jobs) if (can(j.pause)) j.pause(true);
 }
 
-export function resumeJobs() {
+function resumeJobs() {
   for (const j of useJobs.getState().jobs) if (pausedOnLeaving.includes(j.id) && can(j.pause)) j.pause(false);
   pausedOnLeaving = [];
 }
 
-async function left() {
-  pauseJobs();
+/** Whether every save waiting was written (`flushAll` names those that weren't). */
+const allSaved = async () => (await flushAll().catch(() => ["all"])).length === 0;
+
+/** What plays or keeps the screen on stops: nothing may carry on behind a locked vault. */
+function stopPlaying() {
+  document.querySelectorAll("video").forEach((v) => v.pause());
   const st = useStore.getState();
-  if (!st.root) return;
-  // What is on show is noted as far as it got: the app may never come back from here.
-  statsClosing();
-  const vaulted = !!st.vault?.exists && st.vault.unlocked;
-  if (vaulted) useLock.setState({ locked: true });
-  // What is still waiting to be saved is saved (into the vault, which the backend locks a moment later).
-  await flushAll().catch(() => {});
+  if (st.slideshow.playing) st.toggleSlideshow();
+  void api.iosKeepAwake(false).catch(() => {});
 }
 
-async function back() {
+/**
+ * What is done as the app leaves the screen, or the vault is locked by hand: jobs paused, what is on
+ * show noted, playing stopped, what waits to be saved written. Resolves with whether all of it was.
+ */
+async function wrapUp(): Promise<boolean> {
+  pauseJobs();
+  stopPlaying();
   const st = useStore.getState();
+  if (!st.root) return true;
+  // What is on show is noted as far as it got: the app may never come back from here.
+  statsClosing();
+  if (st.vault?.exists && st.vault.unlocked) useLock.setState({ locked: true });
+  const ok = await allSaved();
+  if (!ok) unsaved = true;
+  return ok;
+}
+
+/** The app left the screen: wrapped up, then the backend is told, so the vault locks now and not on its timer. */
+export async function leaveScreen() {
+  await wrapUp();
+  await api.iosFlushed().catch(() => {});
+}
+
+/** "Lock now": the same as leaving, then the vault locked. */
+export async function lockNow() {
+  await wrapUp();
+  try {
+    await api.vaultLock();
+  } catch (e) {
+    // Still open: nothing is hidden, and what was paused goes on.
+    useLock.setState({ locked: false });
+    resumeJobs();
+    throw e;
+  }
+  useStore.getState().set({ settingsOpen: false, vaultOpen: false });
+  useLock.setState({ locked: true });
+}
+
+/** The vault is open again: what couldn't be saved as it locked is saved now, and what failed to load loads again. */
+export async function opened() {
+  useLock.setState((l) => ({ locked: false, generation: l.generation + 1 }));
+  resumeJobs();
+  await savedAgain();
+}
+
+async function savedAgain() {
+  if (!unsaved) return;
+  if (!(await allSaved())) return useStore.getState().toast("Some changes still couldn't be saved", "error");
+  unsaved = false;
+}
+
+export async function returnToScreen() {
+  const st = useStore.getState();
+  if (unsaved) st.toast("Some changes weren't saved before the vault locked: saving them now", "warn");
   if (st.root && st.vault?.exists) {
     const vault = await api.vaultStatus(st.root).catch(() => null);
     if (vault) useStore.setState({ vault });
-    if (vault && !vault.unlocked) return useLock.setState({ locked: true, cameBack: true });
+    // Not knowing is not knowing it is open: the lock asks for it, and jobs wait.
+    if (!vault || !vault.unlocked) return useLock.setState({ locked: true, cameBack: true });
   }
   resumeJobs();
+  await savedAgain();
 }
 
 /** Hear the app leave the screen and come back. */
 export function watchApp() {
-  const offs = [listen("app-left-screen", () => void left()), listen("app-back-on-screen", () => void back())];
+  const offs = [listen("app-left-screen", () => void leaveScreen()), listen("app-back-on-screen", () => void returnToScreen())];
   return () => offs.forEach((o) => void o.then((f) => f()));
 }

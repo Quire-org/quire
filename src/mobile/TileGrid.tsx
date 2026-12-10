@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { Thumb } from "../components/Thumb";
+import { visibleRows } from "../lib/justify";
 import { useScrollMemory } from "../lib/scrollMemory";
 import type { MediaItem } from "../lib/types";
 import { useStore } from "../store";
@@ -39,8 +40,7 @@ export function TileGrid({ items, memory, head }: { items: MediaItem[]; memory: 
   };
   const stride = Math.max(1, (view.w - GAP * (cols - 1)) / cols + GAP);
   const rows = Math.ceil(items.length / cols);
-  const firstRow = Math.max(0, Math.floor((view.top - view.head) / stride) - OVERSCAN);
-  const lastRow = Math.min(rows, Math.ceil((view.top - view.head + view.h) / stride) + OVERSCAN);
+  const { first: firstRow, last: lastRow } = visibleRows(view.top - view.head, view.h, stride, rows, OVERSCAN);
   const first = firstRow * cols;
   return (
     <div className="m-tile-scroll" ref={scroller} onScroll={onScroll}>

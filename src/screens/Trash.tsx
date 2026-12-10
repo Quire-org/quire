@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { applyMove, followMoves, useStore } from "../store";
 import { api, storedPath } from "../lib/api";
+import { stoppedLine, wasStopped } from "../lib/jobs";
 import { dirOf } from "../lib/moves";
 import { Modal } from "../components/Modal";
 import { Thumb } from "../components/Thumb";
@@ -22,6 +23,7 @@ export function Trash() {
     if (s.root && s.library) api.scanTrash(s.root, s.library).then(setItems).catch((e) => s.toast(String(e), "error"));
     if (s.root) api.keptOriginals(s.root).then(setKept).catch(() => setKept(null));
   };
+  // As it opens, for its library; what is done here reloads it itself.
   // eslint-disable-next-line react-hooks/exhaustive-deps
   useEffect(reload, [s.root]);
 
@@ -57,7 +59,7 @@ export function Trash() {
     setBusy(true);
     try {
       const parent = dirOf(f.orig);
-      const moved = await api.moveDir(s.root, `${s.root}/${f.key}`, parent ? `${s.root}/${parent}` : s.root).catch(() => (parent ? api.moveDir(s.root!, `${s.root}/${f.key}`, s.root!) : Promise.reject(new Error(`could not restore ${f.name}`))));
+      const moved = await api.moveDir(s.root, `${s.root}/${f.key}`, parent ? `${s.root}/${parent}` : s.root, "Trash").catch((e) => (wasStopped(e) ? Promise.reject(e) : parent ? api.moveDir(s.root!, `${s.root}/${f.key}`, s.root!, "Trash") : Promise.reject(new Error(`could not restore ${f.name}`))));
       const to = storedPath(s.root, moved);
       // The album's rating, tags, language, cover and translation link, and its pages' everything, go back with it.
       followMoves([[f.key, to]]);
@@ -68,18 +70,21 @@ export function Trash() {
       reload();
       void s.rescan();
     } catch (e) {
-      s.toast(String(e), "error");
+      if (wasStopped(e)) s.toast(`Stopped: ${f.name} stays in the trash`, "warn");
+      else s.toast(String(e), "error");
     } finally {
       setBusy(false);
     }
   };
 
   const purge = async () => {
+    if (!s.root || !s.library) return;
     setBusy(true);
     try {
-      const n = await s.emptyTrash();
-      s.toast(`Permanently deleted ${n} files`, "warn");
-      setItems([]);
+      // A job in Activity (Stop ends it between files); what is gone is forgotten everywhere.
+      const { deleted: n, left } = await s.emptyTrash();
+      s.toast(left.length ? `${stoppedLine(n, n + left.length, "deleted")}, the rest are still in the trash` : `Permanently deleted ${n} files`, "warn");
+      setItems(left);
       setConfirm(false);
       reload();
     } catch (e) {

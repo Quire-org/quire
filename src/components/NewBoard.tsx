@@ -4,6 +4,7 @@ import { Plus } from "@phosphor-icons/react";
 import { Modal } from "./Modal";
 import { useScrapbook } from "../scrapbook/store";
 import { BOARD_SIZES } from "../scrapbook/model";
+import { isEnter } from "../lib/hotkeys";
 
 /** A new board: its name and a size to begin with (changed at will in its editor). */
 export function NewBoard({ onClose }: { onClose: () => void }) {
@@ -16,7 +17,7 @@ export function NewBoard({ onClose }: { onClose: () => void }) {
   return (
     <Modal title="New board" onClose={onClose}>
       <div className="new-cover">
-        <input className="input" autoFocus placeholder="Its name: Poses, Lighting, Character…" value={name} onChange={(e) => setName(e.target.value)} onKeyDown={(e) => e.key === "Enter" && make()} />
+        <input className="input" autoFocus placeholder="Its name: Poses, Lighting, Character…" value={name} onChange={(e) => setName(e.target.value)} onKeyDown={(e) => isEnter(e) && make()} />
         <div className="label">Size</div>
         <div className="chips">
           {BOARD_SIZES.map((s) => (

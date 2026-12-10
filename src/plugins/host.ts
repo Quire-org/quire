@@ -7,11 +7,12 @@
 import { convertFileSrc } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { api } from "../lib/api";
+import { onLibrary } from "../lib/libraryEvents";
 import { albumPages, useStore } from "../store";
 import { useEngine } from "./engine";
 import { can, canFetch, canLogin } from "./permissions";
 import { answer as findAnswer, libraryRoot, openLogin, provide as findProvide } from "./find";
-import { usePlugins } from "./store";
+import { revokeImages, revokeShared, usePlugins } from "./store";
 import { useVersions } from "../versionsStore";
 import { mayGoOnline, NOT_CONNECTED } from "../lib/online";
 import { BUTTON_LOCATIONS, type ButtonLocation, type OverlayBox, type PanelControl, type PluginButton, type PluginInfo } from "./types";
@@ -64,10 +65,20 @@ export function sendEvent(id: string, name: string, payload: unknown, transfer: 
   post(id, { type: "event", name, payload }, transfer);
 }
 
-/** An event for every plugin running. */
+/**
+ * An event for every plugin that may see file names: `moved` and `forgotten` carry them, so a plugin
+ * without media:read, or one kept off encrypted folders while a vault is open, hears nothing.
+ */
 export function broadcast(name: string, payload: unknown) {
-  for (const p of usePlugins.getState().list) if (p.state.enabled && p.manifest) sendEvent(p.id, name, payload);
+  for (const p of usePlugins.getState().list) if (p.state.enabled && p.manifest && mayKnowNames(p)) sendEvent(p.id, name, payload);
 }
+
+// Plugins hear of files moved and gone for good (what they keep by key is theirs to follow).
+onLibrary({
+  name: "Plugins",
+  moved: ({ pairs }) => broadcast("moved", { moves: pairs }),
+  forgotten: ({ keys, folders }) => broadcast("forgotten", { keys, folders }),
+});
 
 export async function sendInit(id: string) {
   const p = usePlugins.getState().byId(id);
@@ -99,14 +110,51 @@ async function settingsFor(p: PluginInfo): Promise<Record<string, unknown>> {
 
 /* ---------- helpers exposed to the rest of the app ---------- */
 
-/** What a plugin may learn about an item: everything but the path with media:read, the key otherwise. */
+/** What a plugin may learn about an item: everything but the path with media:read, an opaque token for the item otherwise. */
 export function metaFor(p: PluginInfo, it: MediaItem) {
-  if (!can(p, "media:read") || vaultBlocked(p)) return { key: it.key };
+  if (!mayKnowNames(p)) return { key: keyFor(p, it.key) };
   return { key: it.key, name: it.name, kind: it.kind, dir: it.dir, albumKey: it.albumKey ?? null, size: it.size, modified: it.modified, hasRaw: it.hasRaw, hasVideo: it.hasVideo, encrypted: !!it.vaultId };
 }
 
 function vaultBlocked(p: PluginInfo): boolean {
   return !!useStore.getState().vault?.unlocked && !p.state.allowVault;
+}
+
+/** Whether file and folder names (an item's key is its path) may reach this plugin. */
+function mayKnowNames(p: PluginInfo): boolean {
+  return can(p, "media:read") && !vaultBlocked(p);
+}
+
+/**
+ * A plugin that may not see names still has to address the picture on screen (an overlay on it, say):
+ * it gets a token for the session in place of the key, and the host turns it back where it takes a key.
+ */
+const tokenOf = new Map<string, string>();
+const keyOfToken = new Map<string, string>();
+
+/** The name a plugin is given for an item key or album key: the key itself when it may know names. */
+function keyFor(p: PluginInfo, key: string): string {
+  if (mayKnowNames(p)) return key;
+  let t = tokenOf.get(key);
+  if (!t) {
+    t = `~${crypto.randomUUID()}`;
+    tokenOf.set(key, t);
+    keyOfToken.set(t, key);
+  }
+  return t;
+}
+
+/** A token's key, or the text as it was: for what only names a thing without reading it (a reading direction, a task's picture). */
+function tokenKey(k: string): string {
+  return keyOfToken.get(k) ?? k;
+}
+
+/** The key a plugin means by what it gave: a plugin that may not know names can only name things by its tokens. */
+function realKey(p: PluginInfo, k: string): string {
+  if (mayKnowNames(p)) return k;
+  const key = keyOfToken.get(k);
+  if (!key) throw new Error("unknown item");
+  return key;
 }
 
 function requireMedia(p: PluginInfo, perm: "media:read" | "media:write") {
@@ -123,7 +171,8 @@ function need(p: PluginInfo, perm: string) {
 /** Pages of albums a plugin listed with media.album, which aren't in the queue unless the album is open. */
 const albumItems = new Map<string, MediaItem>();
 
-function findItem(key: string): MediaItem {
+function findItem(p: PluginInfo, given: string): MediaItem {
+  const key = realKey(p, given);
   const s = useStore.getState();
   const it = s.queue.find((i) => i.key === key) ?? s.allItems.find((i) => i.key === key) ?? s.unsorted.find((i) => i.key === key) ?? albumItems.get(key);
   if (!it) throw new Error("unknown item");
@@ -173,8 +222,11 @@ export async function dispatch(p: PluginInfo, method: string, args: Record<strin
   const ps = usePlugins.getState();
   switch (method) {
     case "log":
-      ps.log(p.id, String(a.level ?? "info"), String(a.message ?? ""));
-      void api.pluginLog(p.id, String(a.level ?? "info"), String(a.message ?? "")).catch(() => {});
+      // A plugin that logs in a loop must not fill the log file or the page with long lines.
+      const level = ["debug", "info", "warn", "error"].includes(String(a.level)) ? String(a.level) : "info";
+      const message = String(a.message ?? "").slice(0, 2000);
+      ps.log(p.id, level, message);
+      void api.pluginLog(p.id, level, message).catch(() => {});
       return null;
 
     case "ui.toast":
@@ -222,14 +274,16 @@ export async function dispatch(p: PluginInfo, method: string, args: Record<strin
       const t = a.task as Record<string, unknown>;
       if (!ps.tasks.some((x) => x.pluginId === p.id && x.id === id) && ps.tasks.filter((x) => x.pluginId === p.id).length >= 3) throw new Error("a plugin may show at most 3 tasks");
       const count = (v: unknown) => Math.max(0, Math.floor(Number(v) || 0));
-      const itemKey = typeof t.item === "string" && t.item.length <= 4096 ? t.item : undefined;
+      const itemKey = typeof t.item === "string" && t.item.length <= 4096 ? tokenKey(t.item) : undefined;
       ps.setTask(p.id, id, { label: str(t.label, 80, "label"), done: count(t.done), total: count(t.total), detail: typeof t.detail === "string" ? t.detail.slice(0, 160) : "", pausable: t.pausable === true, ...(itemKey ? { itemKey } : {}) });
       return null;
     }
 
     case "overlay.set": {
       need(p, "overlay");
-      const itemKey = str(a.itemKey, 4096, "itemKey");
+      const itemKey = findItem(p, str(a.itemKey, 4096, "itemKey")).key;
+      const holding = Object.entries(ps.overlays).filter(([, by]) => by[p.id]).map(([k]) => k);
+      if (!holding.includes(itemKey) && holding.length >= MAX_OVERLAY_ITEMS) throw new Error(`a plugin may hold overlays on at most ${MAX_OVERLAY_ITEMS} pictures`);
       const raw = Array.isArray(a.boxes) ? a.boxes : [];
       if (raw.length > 400) throw new Error("at most 400 boxes");
       // Images are checked before any becomes a URL, so a bad box leaves nothing behind.
@@ -245,7 +299,7 @@ export async function dispatch(p: PluginInfo, method: string, args: Record<strin
     }
     case "overlay.clear":
       need(p, "overlay");
-      ps.clearOverlays(p.id, typeof a.itemKey === "string" ? a.itemKey : null);
+      ps.clearOverlays(p.id, typeof a.itemKey === "string" ? tokenKey(a.itemKey) : null);
       return null;
 
     case "viewer.current": {
@@ -311,8 +365,18 @@ export async function dispatch(p: PluginInfo, method: string, args: Record<strin
       const allowed: Record<string, unknown> = {};
       for (const k of ["label", "tooltip", "hint", "text"]) if (typeof patch[k] === "string") allowed[k] = (patch[k] as string).slice(0, k === "text" ? 400 : 160);
       for (const k of ["primary", "active", "busy", "disabled"]) if (patch[k] !== undefined) allowed[k] = !!patch[k];
-      if (patch.value !== undefined) allowed.value = typeof patch.value === "boolean" ? patch.value : String(patch.value);
-      if (typeof patch.mode === "string") allowed.mode = patch.mode;
+      // The value and mode are checked as ui.panel checks them on the control they patch: a colour
+      // ends up in CSS, a choice must be one of its options.
+      const control = ps.panels[p.id]?.controls.find((c) => "id" in c && c.id === id);
+      if (!control) return null;
+      if (patch.value !== undefined) {
+        const v = patch.value;
+        if (control.type === "toggle") allowed.value = !!v;
+        else if (control.type === "colour") allowed.value = typeof v === "string" && HEX.test(v) ? v.toLowerCase() : null;
+        else if (control.type === "input") allowed.value = String(v ?? "").slice(0, 200);
+        else if (control.type === "choice" && typeof v === "string" && control.options.some((o) => o.id === v)) allowed.value = v;
+      }
+      if (typeof patch.mode === "string" && control.type === "brush" && control.modes.some((m) => m.id === patch.mode)) allowed.mode = patch.mode;
       ps.patchControl(p.id, id, allowed as Partial<PanelControl>);
       return null;
     }
@@ -326,7 +390,11 @@ export async function dispatch(p: PluginInfo, method: string, args: Record<strin
     case "viewer.setDirection": {
       need(p, "viewer");
       const dir = a.dir === "rtl" ? "rtl" : "ltr";
-      ps.setDirection(p.id, dir, typeof a.albumKey === "string" ? a.albumKey : null);
+      if (a.albumKey != null && (typeof a.albumKey !== "string" || a.albumKey.length > 4096)) throw new Error("albumKey must be a string of at most 4096 characters");
+      // An album named by its token is the album it stands for.
+      const albumKey = typeof a.albumKey === "string" ? tokenKey(a.albumKey) : null;
+      if (!ps.directions.some((d) => d.pluginId === p.id && d.albumKey === albumKey) && ps.directions.filter((d) => d.pluginId === p.id).length >= MAX_DIRECTIONS) throw new Error(`a plugin may set the direction of at most ${MAX_DIRECTIONS} albums`);
+      ps.setDirection(p.id, dir, albumKey);
       return null;
     }
 
@@ -354,7 +422,7 @@ export async function dispatch(p: PluginInfo, method: string, args: Record<strin
     }
     case "media.readImage": {
       requireMedia(p, "media:read");
-      const it = findItem(str(a.itemKey, 4096, "itemKey"));
+      const it = findItem(p, str(a.itemKey, 4096, "itemKey"));
       if (it.kind === "video") throw new Error("videos are not supported by readImage");
       if (!st.root) throw new Error("no folder is open");
       const bytes = await api.readMediaImage(st.root, it.primary);
@@ -368,25 +436,30 @@ export async function dispatch(p: PluginInfo, method: string, args: Record<strin
       // The plugin's own pipeline (its manifest's "engine": a WebAssembly module) on a picture.
       requireMedia(p, "media:read");
       need(p, "engine");
-      const it = findItem(str(a.itemKey, 4096, "itemKey"));
+      const it = findItem(p, str(a.itemKey, 4096, "itemKey"));
       if (it.kind === "video") throw new Error("the engine works on pictures, not videos");
       if (!st.root) throw new Error("no folder is open");
       const options = plainOptions(a.options ?? {});
       if (JSON.stringify(options).length > 32 << 20) throw new Error("the options are too large (32 MB at most)");
-      const r = await api.pluginEngineRun(p.id, st.root, it.primary, options).catch(needModels);
+      // Counted while it runs, so that Stop on the plugin's task can stop it (see cancelTask).
+      engineRuns.set(p.id, (engineRuns.get(p.id) ?? 0) + 1);
+      const r = await api
+        .pluginEngineRun(p.id, st.root, it.primary, options)
+        .catch(needModels)
+        .finally(() => engineRuns.set(p.id, (engineRuns.get(p.id) ?? 1) - 1));
       return { bytes: r.pngBase64 ? fromBase64(r.pngBase64).buffer : null, mime: r.pngBase64 ? "image/png" : null, width: r.width, height: r.height, result: r.result, seconds: r.seconds };
     }
     case "media.save": {
       requireMedia(p, "media:write");
-      const it = sameItem(findItem(str(a.itemKey, 4096, "itemKey")), a.was);
-      return saveNextTo(it, str(a.name, 200, "name"), String(a.base64 ?? ""), madeBy(p.id, a.note));
+      const it = sameItem(findItem(p, str(a.itemKey, 4096, "itemKey")), a.was);
+      return saveNextTo(it, str(a.name, 200, "name"), resultBytes(a.base64), madeBy(p.id, a.note));
     }
     case "media.keep": {
       // The reader decides in the app's own dialog: a new file, or in place of the original (which is kept, for Revert).
       requireMedia(p, "media:write");
-      const it = sameItem(findItem(str(a.itemKey, 4096, "itemKey")), a.was);
+      const it = sameItem(findItem(p, str(a.itemKey, 4096, "itemKey")), a.was);
       const name = str(a.name, 200, "name");
-      const base64 = String(a.base64 ?? "");
+      const base64 = resultBytes(a.base64);
       if (!base64) throw new Error("nothing to save");
       const by = madeBy(p.id, a.note);
       // A plugin whose own panel offers the two may say which; otherwise the app asks.
@@ -403,7 +476,7 @@ export async function dispatch(p: PluginInfo, method: string, args: Record<strin
       // A version this plugin made, its original kept: the original back in its place, as Revert in
       // Info does. Only its own: a plugin never reverts what the reader or another plugin made.
       requireMedia(p, "media:write");
-      const it = findItem(str(a.itemKey, 4096, "itemKey"));
+      const it = findItem(p, str(a.itemKey, 4096, "itemKey"));
       const root = useStore.getState().root;
       if (!root) throw new Error("no folder is open");
       const v = await api.versionInfo(root, it.primary);
@@ -416,7 +489,7 @@ export async function dispatch(p: PluginInfo, method: string, args: Record<strin
       // What the app knows of an item as a version: what it was made from, and what was made from it
       // (still in the library); `mine` when the asking plugin made it.
       requireMedia(p, "media:read");
-      const it = findItem(str(a.itemKey, 4096, "itemKey"));
+      const it = findItem(p, str(a.itemKey, 4096, "itemKey"));
       const root = useStore.getState().root;
       if (!root) throw new Error("no folder is open");
       const v = await api.versionInfo(root, it.primary);
@@ -637,6 +710,17 @@ function plainOptions(v: unknown, depth = 0): unknown {
 
 const HEX = /^#[0-9a-f]{6}$/i;
 
+/** The most pictures one plugin may hold overlays on, and albums whose reading direction it may set. */
+const MAX_OVERLAY_ITEMS = 200;
+const MAX_DIRECTIONS = 200;
+
+/** A result a plugin saves, as base64 text: up to 256 MB of it (about 190 MB of file). */
+function resultBytes(v: unknown): string {
+  const s = String(v ?? "");
+  if (s.length > 256 << 20) throw new Error("the result is too large (190 MB at most)");
+  return s;
+}
+
 function toBase64(bytes: Uint8Array): string {
   let s = "";
   for (let i = 0; i < bytes.length; i += 0x8000) s += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
@@ -763,7 +847,9 @@ export async function brushChanged(pluginId: string, id: string) {
   for (const s of b.strokes) (shapes[s.mode ?? ""] ??= []).push(s.points);
   // Strokes changed again while painting: that call tells, this one would be stale.
   if (serial !== brushSerial || usePlugins.getState().brush.strokes !== b.strokes) return;
-  sendEvent(pluginId, "stroke", { id, itemKey: b.itemKey, masks, shapes, serial, count: b.strokes.length }, Object.values(masks).map((m) => m.buffer as ArrayBuffer));
+  const p = usePlugins.getState().byId(pluginId);
+  if (!p) return;
+  sendEvent(pluginId, "stroke", { id, itemKey: b.itemKey && keyFor(p, b.itemKey), masks, shapes, serial, count: b.strokes.length }, Object.values(masks).map((m) => m.buffer as ArrayBuffer));
 }
 
 const OVERLAY_MIME = ["image/png", "image/jpeg", "image/webp"];
@@ -875,13 +961,17 @@ export function clickButton(btn: PluginButton, context: { item?: MediaItem; item
   const payload: Record<string, unknown> = { id: btn.id, location: btn.location };
   if (context.item) payload.item = metaFor(p, context.item);
   if (context.items) payload.items = context.items.slice(0, 5000).map((i) => metaFor(p, i));
-  if (context.album) payload.album = can(p, "media:read") && !vaultBlocked(p) ? context.album : { key: context.album.key };
+  if (context.album) payload.album = mayKnowNames(p) ? context.album : { key: keyFor(p, context.album.key) };
   sendEvent(p.id, "button", payload);
 }
 
-/** Cancel on a task's pill: the plugin hears it and stops when it can. */
+/** How many engine runs each plugin has going now. */
+const engineRuns = new Map<string, number>();
+
+/** Cancel on a task's pill: the plugin hears it and stops when it can; a run of its own in the engine is stopped at once (an older backend can't, and it ends when it ends). */
 export function cancelTask(pluginId: string, id: string) {
   usePlugins.getState().setTask(pluginId, id, { stopping: true });
+  if (engineRuns.get(pluginId)) void api.engineCancel().catch(() => {});
   sendEvent(pluginId, "cancel", { id });
 }
 
@@ -915,6 +1005,11 @@ useStore.subscribe((s, prev) => {
     keepWaiting.reject(new Error("another library was opened"));
     keepWaiting = null;
   }
+  // Their blob: URLs are let go before the lists are emptied, or they stay in memory.
+  for (const byPlugin of Object.values(ps.overlays)) for (const boxes of Object.values(byPlugin)) revokeImages(boxes);
+  for (const parts of Object.values(ps.shared)) for (const part of Object.values(parts)) revokeShared(part);
+  tokenOf.clear();
+  keyOfToken.clear();
   usePlugins.setState({ overlays: {}, directions: [], shared: {}, keeping: null, colourPick: null, panelOpen: null, brush: { ...ps.brush, itemKey: null, strokes: [] } });
   if (prev.root) for (const p of ps.list) if (p.state.enabled && p.manifest) ps.reload(p.id);
 });

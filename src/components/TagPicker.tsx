@@ -7,6 +7,8 @@ import { inTarget } from "../lib/filing";
 import type { Target } from "../lib/types";
 import { Plus, RadioButton, X } from "@phosphor-icons/react";
 import { PlaceSelect, adoptWord, whyText } from "./TagBits";
+import { exactTag } from "../lib/tagPick";
+import { fold } from "../lib/names";
 
 const NO_TAGS: Suggestion[] = [];
 /**
@@ -92,8 +94,8 @@ export function TagPicker({ onAdd, placeholder, autoFocus, defaultType }: { onAd
   const d = useTags((s) => s.data);
   const [text, setText] = useState("");
   const known = useMemo(() => (d ? [...new Set(Object.values(d.tags).flat())].sort() : []), [d]);
-  const q = text.trim().toLowerCase();
-  const matches = q ? known.filter((id) => id.toLowerCase().includes(q)).slice(0, 8) : [];
+  const q = fold(text);
+  const matches = q ? known.filter((id) => fold(id).includes(q)).slice(0, 8) : [];
   const commit = (id: string) => {
     const full = tagIdFrom(id, d?.types ?? [], defaultType);
     if (!full) return;
@@ -106,8 +108,8 @@ export function TagPicker({ onAdd, placeholder, autoFocus, defaultType }: { onAd
       className="tags-add"
       onSubmit={(e) => {
         e.preventDefault();
-        const exact = matches.find((id) => id.toLowerCase() === q || id.toLowerCase().endsWith(`/${q}`));
-        commit(exact ?? text);
+        // Looked for in every known tag, not the eight shown: a name that exists is that tag, never a second one.
+        commit(exactTag(known, text, defaultType) ?? text);
       }}
     >
       <input className="input" placeholder={placeholder ?? "Add a tag (type/name or name)…"} value={text} autoFocus={autoFocus} onChange={(e) => setText(e.target.value)} />
@@ -168,6 +170,7 @@ const NO_BUCKETS: Target[] = [];
 export function TagEditor({ keys: rawKeys }: { keys: string[] }) {
   // A page of an album is tagged as the whole album.
   const joined = rawKeys.join("\n");
+  // By what the keys are, not the list they came in (a new one each render).
   const keys = useMemo(() => tagKeysFor(rawKeys), [joined]); // eslint-disable-line react-hooks/exhaustive-deps
   const d = useTags((s) => s.data);
   const setTag = useTags((s) => s.setTag);

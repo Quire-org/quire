@@ -150,8 +150,12 @@ export function useActivity(): Job[] {
   );
 }
 
-/** Done out of total over every job, 0..1, or null when none knows its size yet. */
+/**
+ * How far along everything is, 0..1: each job counts by its own share done (bytes, files and
+ * percent can't be added together), a job of unknown size as running (no share yet, 0). Null when
+ * none of them knows its size.
+ */
 export function overall(jobs: Job[]): number | null {
-  const total = jobs.reduce((a, j) => a + j.total, 0);
-  return total ? Math.min(1, jobs.reduce((a, j) => a + Math.min(j.done, j.total), 0) / total) : null;
+  if (!jobs.some((j) => j.total > 0)) return null;
+  return jobs.reduce((a, j) => a + (j.total > 0 ? Math.min(1, j.done / j.total) : 0), 0) / jobs.length;
 }

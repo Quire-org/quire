@@ -8,7 +8,7 @@ import { mayGoOnline, NOT_CONNECTED, useMayGoOnline, useOnline } from "./lib/onl
 import { useEffect, useState } from "react";
 import { create } from "zustand";
 import { api, type FindDownload } from "./lib/api";
-import { steppedJob } from "./lib/jobs";
+import { steppedJob, stoppedLine, wasStopped } from "./lib/jobs";
 import { findInLibrary, SURE_MATCH, type HaveResult } from "./lib/findCheck";
 import type { ImageHashResult, ItemSource, MediaItem } from "./lib/types";
 import { useStore } from "./store";
@@ -171,6 +171,8 @@ interface FindState {
 }
 
 let serial = 0;
+/** Bumped when "Do I have this?" answers no longer belong on screen (another platform, site or library). */
+let checkEpoch = 0;
 const signedOutError = (e: unknown) => /sign in/i.test(String(e));
 
 /** Whether Find can show the platform: signed in, or it can be browsed without (or has no accounts at all). */
@@ -238,7 +240,8 @@ function shown(pluginId: string) {
   const f = useFinders.getState().finders[pluginId];
   if (!f || useFind.getState().pluginId !== pluginId) return;
   serial++;
-  useFind.setState({ account: null, accountFor: null, items: [], artists: [], artist: null, next: null, title: null, total: null, error: null, loading: false, picks: [], view: { section: f.sections[0].id, query: "", option: f.sections[0].options[0]?.value ?? "", author: null, tag: null }, cameFrom: null });
+  checkEpoch++;
+  useFind.setState({ checks: {}, account: null, accountFor: null, items: [], artists: [], artist: null, next: null, title: null, total: null, error: null, loading: false, picks: [], view: { section: f.sections[0].id, query: "", option: f.sections[0].options[0]?.value ?? "", author: null, tag: null }, cameFrom: null });
   void useFind.getState().refreshAccount(true);
 }
 
@@ -278,8 +281,10 @@ export const useFind = create<FindState>((set, get) => ({
     const f = useFinders.getState().finders[pluginId];
     if (!f) return;
     serial++;
+    checkEpoch++;
     picked = false;
-    set({ pluginId, account: null, accountFor: null, items: [], artists: [], artist: null, next: null, title: null, total: null, error: null, loading: false, picks: [], view: { section: f.sections[0].id, query: "", option: f.sections[0].options[0]?.value ?? "", author: null, tag: null }, cameFrom: null });
+    // A work's id means nothing across platforms: one platform's answer never shows on another's work.
+    set({ checks: {}, pluginId, account: null, accountFor: null, items: [], artists: [], artist: null, next: null, title: null, total: null, error: null, loading: false, picks: [], view: { section: f.sections[0].id, query: "", option: f.sections[0].options[0]?.value ?? "", author: null, tag: null }, cameFrom: null });
     void get().refreshAccount();
   },
 
@@ -475,7 +480,11 @@ export const useFind = create<FindState>((set, get) => ({
     const cameFrom = view.section !== "artist" ? null : was.section === "artist" ? get().cameFrom : was.section ? was : null;
     set({ view, cameFrom, items: [], artists: [], artist: null, next: null, title: null, total: null, error: null, visit: visiting ? visit : null, seenBefore: new Set(f ? seenSet(f.platform) : []) });
     // The basket is kept here, not asked of the platform.
-    if (view.section === BASKET) return void serial++;
+    if (view.section === BASKET) {
+      // A load still on its way is dropped when it comes, so it can't clear this.
+      serial++;
+      return void set({ loading: false });
+    }
     void load(true);
   },
 
@@ -539,16 +548,21 @@ export const useFind = create<FindState>((set, get) => ({
     const works: FindDownload[] = ready.map((r) => ({ key: r.item.id, files: r.files.files, ...(r.files.animation ? { animation: r.files.animation } : {}) }));
     let got: Awaited<ReturnType<typeof api.findDownload>>;
     try {
+      // Asked again right before the download: Disconnect may have come while the files were asked for.
+      if (!mayGoOnline(pluginId)) throw new Error(NOT_CONNECTED);
       got = await api.findDownload(pluginId, f.name, works, f.imageHeaders);
     } catch (e) {
-      st.toast(`The download stopped: ${String(e)}`, "error");
+      if (wasStopped(e)) st.toast("Stopped: nothing was downloaded", "warn");
+      else st.toast(`The download stopped: ${String(e)}`, "error");
       void api.findClear();
       return done();
     }
     const byId = new Map(ready.map((r) => [r.item.id, r]));
-    for (const g of got) if (g.error) failed.push(`${byId.get(g.key)?.item.title || g.key} (${g.error})`);
+    const cut = got.filter((g) => wasStopped(g.error)).length;
+    for (const g of got) if (g.error && !wasStopped(g.error)) failed.push(`${byId.get(g.key)?.item.title || g.key} (${g.error})`);
     if (failed.length) st.toast(`Couldn't download ${failed.join(", ")}`, "warn");
     const fetched = got.filter((g) => !g.error && g.files.length);
+    if (cut) st.toast(stoppedLine(fetched.length, works.length, "downloaded"), "warn");
     if (!fetched.length) {
       void api.findClear();
       return done();
@@ -594,8 +608,10 @@ export const useFind = create<FindState>((set, get) => ({
   async loadBaskets() {
     const root = useStore.getState().root;
     if (!root || get().basketsFor === root) return;
-    const data = (await api.findStateLoad(root).catch(() => null)) as { baskets?: Record<string, unknown>; sigs?: Record<string, ImageHashResult>; saved?: unknown; seen?: Record<string, unknown> } | null;
+    let unread: unknown = null;
+    const data = (await api.findStateLoad(root).catch((e) => ((unread = e), null))) as { baskets?: Record<string, unknown>; sigs?: Record<string, ImageHashResult>; saved?: unknown; seen?: Record<string, unknown> } | null;
     if (useStore.getState().root !== root) return;
+    if (unread) useStore.getState().toast(`Find's data couldn't be read: ${String(unread).replace(/^Error: /, "")}`, "error");
     const baskets: Record<string, BasketItem[]> = {};
     for (const [k, v] of Object.entries(data?.baskets ?? {})) if (Array.isArray(v)) baskets[k] = v.filter((i): i is BasketItem => !!i && typeof i.id === "string" && typeof i.thumb === "string").slice(0, BASKET_MAX);
     const saved = (Array.isArray(data?.saved) ? data.saved : []).filter((s): s is SavedSearch => !!s && typeof s.id === "string" && typeof s.pluginId === "string" && !!s.view && typeof s.view.section === "string");
@@ -699,7 +715,9 @@ export const useFind = create<FindState>((set, get) => ({
     const { pluginId } = get();
     const f = pluginId ? useFinders.getState().finders[pluginId] : null;
     if (!pluginId || !f) return;
-    const put = (c: HaveCheck) => set({ checks: { ...get().checks, [item.id]: c } });
+    const epoch = checkEpoch;
+    // An answer for another platform, site or library than the one on show is dropped.
+    const put = (c: HaveCheck) => epoch === checkEpoch && set({ checks: { ...get().checks, [item.id]: c } });
     put({ state: "checking" });
     try {
       const st = useStore.getState();
@@ -714,8 +732,11 @@ export const useFind = create<FindState>((set, get) => ({
           : [await get().workSig(pluginId, f.platform, item.id, item.thumb, f.imageHeaders)].filter((h): h is ImageHashResult => !!h);
       const now = useStore.getState();
       const found = findInLibrary({ platform: f.platform, id: item.id }, hashes, now.allItems, now.library?.sources ?? {}, useDupes.getState().cache);
-      // Its artist only to copies surely it (a picture less alike is shown, not given one).
-      put({ state: "done", ...found, artist: await credit(f.platform, item, found.matches.filter((m) => m.why !== "picture" || (m.score ?? 0) >= SURE_MATCH).map((m) => m.item)) });
+      // A source and an artist only for copies surely it: ones it was imported as, and pictures that look
+      // alike enough. A picture less alike, or a name with its digits, is shown as a hint, never credited.
+      const sure = found.matches.filter((m) => m.why === "imported" || (m.why === "picture" && (m.score ?? 0) >= SURE_MATCH));
+      put({ state: "done", ...found, artist: await credit(f.platform, item, sure.map((m) => m.item)) });
+      if (epoch !== checkEpoch) return;
       // In the basket: remembered there, so it isn't asked again.
       const basket = get().baskets[pluginId] ?? [];
       if (basket.some((b) => b.id === item.id)) {
@@ -808,16 +829,19 @@ function writePref(key: string, value: string) {
   }
 }
 
+/** What the library just left held, for a save still waiting to write it (the store is emptied at once). */
+let leaving: { root: string; state: Pick<FindState, "basketsFor" | "baskets" | "sigs" | "saved" | "seen" | "icons"> } | null = null;
+
 async function writeFind(root: string) {
-  const { basketsFor, baskets, sigs, saved, seen, icons } = useFind.getState();
-  if (basketsFor === root) await api.findStateSave(root, { version: 1, baskets, sigs, saved, seen, icons }).catch((e) => useStore.getState().toast(`Find's data couldn't be saved: ${String(e)}`, "error"));
+  const { basketsFor, baskets, sigs, saved, seen, icons } = leaving?.root === root ? leaving.state : useFind.getState();
+  if (basketsFor === root) await api.findStateSave(root, { version: 1, baskets, sigs, saved, seen, icons });
 }
-const findSave = debounced("find", 400, writeFind);
+const findSave = debounced("find", 400, writeFind, "Find's data");
 // What has passed the screen is saved more slowly: scrolling marks works seen a few at a time, and
 // the list can hold tens of thousands of ids a platform, so saving it at the usual pace rewrote a
 // large file every half second. Both saves write the whole state, so one landing after the other
 // changes nothing; both are written at once when the library closes.
-const seenSave = debounced("find-seen", 5000, writeFind);
+const seenSave = debounced("find-seen", 5000, writeFind, "Find's data");
 function saveBaskets() {
   const { basketsFor } = useFind.getState();
   if (basketsFor) findSave.schedule(basketsFor);
@@ -1030,7 +1054,18 @@ useOnline.subscribe((s, prev) => {
 useStore.subscribe((s, p) => {
   if (s.root === p.root) return;
   serial++;
-  useFind.setState({ account: null, accountFor: null, items: [], artists: [], artist: null, next: null, title: null, total: null, error: null, loading: false, picks: [], checks: {}, sigs: {}, lookAt: null, visit: null });
+  checkEpoch++;
+  // What waits to be saved of the library left is written first, from what it held; then Find holds nothing of it.
+  const { basketsFor, baskets, sigs, saved, seen, icons } = useFind.getState();
+  if (basketsFor) {
+    leaving = { root: basketsFor, state: { basketsFor, baskets, sigs, saved, seen, icons } };
+    const mine = leaving;
+    void Promise.all([findSave.flush(), seenSave.flush()]).finally(() => {
+      if (leaving === mine) leaving = null;
+    });
+  }
+  seenSets.clear();
+  useFind.setState({ account: null, accountFor: null, items: [], artists: [], artist: null, next: null, title: null, total: null, error: null, loading: false, picks: [], checks: {}, sigs: {}, lookAt: null, visit: null, baskets: {}, basketsFor: null, saved: [], seen: {}, seenBefore: new Set(), icons: {} });
 });
 
 /** Where a sign-in is kept, said plainly before it is made. */

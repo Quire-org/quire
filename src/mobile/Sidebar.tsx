@@ -2,6 +2,7 @@ import { useState } from "react";
 import { GearSix, SidebarSimple } from "@phosphor-icons/react";
 import { ActivityButton } from "../components/Activity";
 import { QuireMark } from "../components/QuireMark";
+import { FOLD_BELOW, useWindowWidth } from "../lib/platform";
 import { useStore, type Screen } from "../store";
 import { usePlaces } from "./groups";
 
@@ -15,14 +16,19 @@ function folded() {
   }
 }
 
-/** A tablet's screens down its side, in the Mac's groups, folding to their icons; Activity and Settings at its foot. */
+/**
+ * A tablet's screens down its side, in the Mac's groups, folding to their icons; Activity and Settings
+ * at its foot. In a window too narrow for the names (Split View) it is folded whatever was chosen.
+ */
 export function Sidebar({ current }: { current: Screen }) {
-  const [fold, setFold] = useState(folded);
+  const [chosen, setFold] = useState(folded);
+  const narrow = useWindowWidth() < FOLD_BELOW;
+  const fold = chosen || narrow;
   const groups = usePlaces(current);
   const toggle = () => {
-    setFold(!fold);
+    setFold(!chosen);
     try {
-      localStorage.setItem(FOLDED, fold ? "0" : "1");
+      localStorage.setItem(FOLDED, chosen ? "0" : "1");
     } catch {
       // A sidebar that forgets is no harm.
     }
@@ -31,7 +37,7 @@ export function Sidebar({ current }: { current: Screen }) {
     <nav className={`m-side ${fold ? "folded" : ""}`} aria-label="Screens">
       <div className="m-side-head">
         {!fold && <QuireMark className="m-side-mark" />}
-        <button className="m-icon" aria-label={fold ? "Show the names" : "Fold to icons"} aria-pressed={fold} onClick={toggle}>
+        <button className="m-icon" aria-label={fold ? "Show the names" : "Fold to icons"} aria-pressed={fold} disabled={narrow} onClick={toggle}>
           <SidebarSimple />
         </button>
       </div>

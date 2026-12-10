@@ -4,7 +4,7 @@ import { albumArtistKey, countsOf, worksOf, useArtists, type LocalArtist } from 
 import { ArtistIcon } from "../components/ArtistIcon";
 import { ask, askText } from "../components/Confirm";
 import { Modal } from "../components/Modal";
-import { HOME_DEVICE } from "../lib/platform";
+import { useShell } from "../lib/platform";
 import { AlbumCard } from "../screens/Albums";
 import { ArtistCard } from "../screens/Artists";
 import { eachOnce, useStore } from "../store";
@@ -24,6 +24,7 @@ export function MobileArtists() {
     void a.load();
     void useStore.getState().loadAll();
     void useStore.getState().loadAlbums();
+    // For each library: a.load is the store's.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [root]);
   const open = a.open && a.doc?.artists[a.open] ? a.doc.artists[a.open] : null;
@@ -51,7 +52,7 @@ function Roster() {
     const id = name ? create(name) : null;
     if (id) setOpen(id);
   };
-  const phone = HOME_DEVICE === "phone";
+  const phone = useShell() === "phone";
   const orderChips = (["pictures", "name", "newest"] as Order[]).map((o) => (
     <button key={o} className={`btn sm ${order === o ? "active" : ""}`} onClick={() => setOrder(o)}>
       {o === "pictures" ? "most works" : o}

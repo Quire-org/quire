@@ -3,9 +3,10 @@ import { MagnifyingGlass } from "@phosphor-icons/react";
 import { Modal } from "./Modal";
 import { ArtistIcon } from "./ArtistIcon";
 import { countsOf, useArtists, type LocalArtist } from "../artistsStore";
+import { isEnter } from "../lib/hotkeys";
 
 /** A name as names are compared: its letters and digits, in any case. */
-const bare = (s: string) => s.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, "");
+const bare = (s: string) => s.normalize("NFC").toLowerCase().replace(/[^\p{L}\p{N}]+/gu, "");
 
 /** How much two names look like one person's: the same, one inside the other, or the same beginning. */
 function alike(a: string, b: string): number {
@@ -36,7 +37,7 @@ export function ArtistLinkPicker({ name, title, onPick, onClose, without }: { na
     <Modal title={title} onClose={onClose}>
       <div className="row search-field">
         <MagnifyingGlass className="dim" />
-        <input className="input grow" autoFocus placeholder="Find one of your artists" value={q} onChange={(e) => setQ(e.target.value)} onKeyDown={(e) => e.key === "Enter" && list[0] && onPick(list[0].a)} />
+        <input className="input grow" autoFocus placeholder="Find one of your artists" value={q} onChange={(e) => setQ(e.target.value)} onKeyDown={(e) => isEnter(e) && list[0] && onPick(list[0].a)} />
       </div>
       <div className="pick-list artist-link-list">
         {list.slice(0, 60).map(({ a, like, n }) => (

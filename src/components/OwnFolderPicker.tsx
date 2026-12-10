@@ -5,6 +5,7 @@ import { useStore } from "../store";
 import { api } from "../lib/api";
 import { folderUnder, fromRoot, ownFolders, typedFolders } from "../lib/filing";
 import type { Target } from "../lib/types";
+import { isEnter } from "../lib/hotkeys";
 
 /**
  * The folders of yours from `base` down (it first), as paths from the root; null while they are
@@ -70,7 +71,7 @@ export function OwnFolderPicker({ target, onPick, onClose }: { target: Target; o
             if (e.key === "ArrowDown" || e.key === "ArrowUp") {
               e.preventDefault();
               setAt(Math.max(0, Math.min(rows.length - 1, pickAt + (e.key === "ArrowDown" ? 1 : -1))));
-            } else if (e.key === "Enter" && rows[pickAt]) onPick(rows[pickAt].path);
+            } else if (isEnter(e) && rows[pickAt]) onPick(rows[pickAt].path);
             else if (e.key === "Escape") onClose();
           }}
         />

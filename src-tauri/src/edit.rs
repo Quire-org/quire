@@ -18,7 +18,7 @@ use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader};
 use serde::{Deserialize, Serialize};
 use std::io::{BufRead, BufReader, Cursor, Read};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 #[derive(Debug, Clone, Serialize, Default)]
 #[serde(rename_all = "camelCase")]
@@ -48,13 +48,13 @@ pub fn tools() -> Tools {
 
 fn find_tools() -> Tools {
     let Some(ffmpeg) = which("ffmpeg") else { return Tools::default() };
-    let version = Command::new(&ffmpeg)
+    let version = crate::ops::command(&ffmpeg)
         .arg("-version")
         .output()
         .ok()
         .and_then(|o| String::from_utf8(o.stdout).ok())
         .and_then(|s| s.lines().next().map(|l| l.split_whitespace().take(3).collect::<Vec<_>>().join(" ")));
-    let encoders = Command::new(&ffmpeg)
+    let encoders = crate::ops::command(&ffmpeg)
         .args(["-hide_banner", "-encoders"])
         .output()
         .ok()
@@ -190,7 +190,7 @@ fn jpeg_quality(q: &str) -> u8 {
 /// How long the input runs, for progress: from ffprobe (a path, or the address a vault item is served at).
 fn duration_us(tools: &Tools, input: &str) -> Option<f64> {
     tools.ffprobe.as_ref().and_then(|p| {
-        Command::new(p)
+        crate::ops::command(p)
             .args(["-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0"])
             .arg(input)
             .output()
@@ -220,7 +220,7 @@ fn progress_line(line: &str, duration: Option<f64>, progress: &mut impl FnMut(f3
 fn run_ffmpeg(tools: &Tools, args: &[String], input: &str, ctl: &Arc<Control>, mut progress: impl FnMut(f32)) -> Result<(), String> {
     let ffmpeg = tools.ffmpeg.as_ref().ok_or("ffmpeg is not installed. On macOS: brew install ffmpeg")?;
     let duration = duration_us(tools, input);
-    let mut child = Command::new(ffmpeg)
+    let mut child = crate::ops::command(ffmpeg)
         .args(["-hide_banner", "-nostdin", "-nostats", "-loglevel", "error", "-progress", "pipe:1", "-y"])
         .args(args)
         .stdout(Stdio::piped())
@@ -289,7 +289,7 @@ type Piped<T> = (Result<T, String>, Result<(), String>);
 fn run_ffmpeg_to<T: Send>(tools: &Tools, args: &[String], input: &str, ctl: &Arc<Control>, mut progress: impl FnMut(f32), take: impl FnOnce(&mut dyn Read) -> Result<T, String> + Send) -> Result<Piped<T>, String> {
     let ffmpeg = tools.ffmpeg.as_ref().ok_or("ffmpeg is not installed. On macOS: brew install ffmpeg")?;
     let duration = duration_us(tools, input);
-    let mut child = Command::new(ffmpeg)
+    let mut child = crate::ops::command(ffmpeg)
         .args(["-hide_banner", "-nostdin", "-nostats", "-loglevel", "error", "-progress", "pipe:2", "-y"])
         .args(args)
         .stdout(Stdio::piped())
@@ -586,7 +586,7 @@ pub fn apply(ctx: &mut Ctx, tools: &Tools, primary: &Path, files: &[PathBuf], op
 /// piece, never decrypted to a file).
 enum Source {
     File(PathBuf),
-    Vault { keys: Arc<Keys>, id: String, size: u64 },
+    Vault { keys: Arc<Keys>, entry: crate::vault::Entry },
 }
 
 /// An edit's input, ready. A vault open for the folder takes the result straight in, encrypted.
@@ -640,8 +640,8 @@ pub fn prepare(ctx: &Ctx, primary: &Path, op: &Pipeline) -> Result<Prepared, Str
     let sink = vault.map(|v| Arc::new(v.keys()));
     let src = match (vault, ctx.vault_id(primary)) {
         (Some(v), Some(id)) => {
-            let size = v.entry_by_id(&id).ok_or("unknown object")?.size;
-            Source::Vault { keys: Arc::new(v.keys()), id, size }
+            let entry = v.entry_by_id(&id).ok_or("unknown object")?.clone();
+            Source::Vault { keys: Arc::new(v.keys()), entry }
         }
         _ => Source::File(primary.to_path_buf()),
     };
@@ -670,8 +670,8 @@ impl Prepared {
     fn input(&self) -> Result<Input, String> {
         Ok(match &self.src {
             Source::File(p) => Input { arg: p.to_string_lossy().into_owned(), _served: None },
-            Source::Vault { keys, id, size } => {
-                let served = crate::serve::serve(keys.clone(), id.clone(), *size, &self.ext)?;
+            Source::Vault { keys, entry } => {
+                let served = crate::serve::serve(keys.clone(), entry.clone(), &self.ext)?;
                 Input { arg: served.url.clone(), _served: Some(served) }
             }
         })
@@ -681,7 +681,7 @@ impl Prepared {
     fn bytes(&self) -> Result<Vec<u8>, String> {
         match &self.src {
             Source::File(p) => std::fs::read(p).map_err(|e| e.to_string()),
-            Source::Vault { keys, id, size } => keys.read_range(id, *size, 0, *size),
+            Source::Vault { keys, entry } => keys.read_range(entry, 0, entry.size),
         }
     }
 
@@ -899,7 +899,7 @@ mod tests {
         let root = tmp("vaultvid");
         // A video with its index at the end (ffmpeg's default for MP4): ffmpeg has to jump to read it.
         let vid = root.join("clip.mp4");
-        let st = Command::new(tools.ffmpeg.as_ref().unwrap())
+        let st = std::process::Command::new(tools.ffmpeg.as_ref().unwrap())
             .args(["-hide_banner", "-v", "error", "-f", "lavfi", "-i", "testsrc=duration=2:size=64x48:rate=10", "-f", "lavfi", "-i", "sine=duration=2", "-pix_fmt", "yuv420p", "-shortest", "-y"])
             .arg(&vid)
             .status()
@@ -994,7 +994,7 @@ mod tests {
         }
         let root = tmp("ctl");
         let src = root.join("long.mp4");
-        let st = Command::new(tools.ffmpeg.as_ref().unwrap())
+        let st = std::process::Command::new(tools.ffmpeg.as_ref().unwrap())
             .args(["-hide_banner", "-v", "error", "-f", "lavfi", "-i", "testsrc=duration=30:size=640x360:rate=25", "-pix_fmt", "yuv420p", "-y"])
             .arg(&src)
             .status()
@@ -1002,7 +1002,7 @@ mod tests {
         assert!(st.success());
         // Heavy enough to still be running while the test pauses and stops it.
         let op = Pipeline { upscale: Some(4), quality: "high".into(), ..Default::default() };
-        let job = crate::jobctl::register("edit-ctl-test");
+        let job = crate::jobctl::register("edit-ctl-test", None, None);
         let ctl = job.ctl.clone();
         let p = prepare(&Ctx::new(&root, None), &src, &op).unwrap();
         let work = p.work_dir().unwrap().to_path_buf();
@@ -1046,7 +1046,7 @@ mod tests {
         }
         let root = tmp("vid");
         let src = root.join("c.mp4");
-        let st = Command::new(tools.ffmpeg.as_ref().unwrap())
+        let st = std::process::Command::new(tools.ffmpeg.as_ref().unwrap())
             .args(["-hide_banner", "-v", "error", "-f", "lavfi", "-i", "testsrc=duration=1:size=64x48:rate=10", "-pix_fmt", "yuv420p", "-y"])
             .arg(&src)
             .status()

@@ -102,4 +102,22 @@ describe("Find source", () => {
     expect(lookup).not.toHaveBeenCalled();
     lookup.mockRestore();
   });
+
+  it("looks only on platforms that may go online, and says so up front when none may", async () => {
+    useFinders.setState({ finders: { look: { pluginId: "look", platform: "example", name: "Example", lookup: true } as never, other: { pluginId: "other", platform: "other", name: "Other", lookup: true } as never } });
+    usePlugins.setState({ list: [{ id: "look", state: { enabled: true, allowVault: false } }, { id: "other", state: { enabled: true, allowVault: false } }] } as never);
+    const lookup = vi.spyOn(finder, "lookup").mockResolvedValue([]);
+    const toast = vi.fn();
+    useStore.setState({ toast } as never);
+    useOnline.setState({ settings: { ask: true, each: true, keep: false }, connected: { all: false, platforms: [] } } as never);
+    await findSources([pic("a.jpg")]);
+    expect(lookup).not.toHaveBeenCalled();
+    expect(asked.titles).toEqual([]);
+    expect(toast).toHaveBeenCalledWith(expect.stringMatching(/aren't connected/), "warn");
+    useOnline.setState({ connected: { all: false, platforms: ["other"] } } as never);
+    await findSources([pic("a.jpg")]);
+    expect(lookup.mock.calls.map((c) => c[0])).toEqual(["other"]);
+    expect(asked.titles[0]).toMatch(/to Other\?/);
+    lookup.mockRestore();
+  });
 });

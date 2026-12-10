@@ -161,7 +161,7 @@ The official plugins, made alongside Quire:
 
 ## Build from source
 
-You need Node 20 or newer, Rust, and [Tauri's prerequisites](https://tauri.app/start/prerequisites/)
+You need Node 24 (the version the workflows use), Rust, and [Tauri's prerequisites](https://tauri.app/start/prerequisites/)
 for your system.
 
 ```sh

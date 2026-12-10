@@ -6,7 +6,7 @@ Plugins live in repositories of their own; nothing in Quire is any one plugin's.
 
 ## How plugins run
 
-Each enabled plugin runs in its own sandboxed frame with an opaque origin. The frame has no access to the app's page, its storage, Tauri, or the network: its content security policy blocks every connection. The only way out is the global `ms` object, which sends messages to the app. The app checks every call against the permissions the user approved before doing anything.
+Each enabled plugin runs in its own sandboxed frame with an opaque origin. The frame has no access to the app's page, its storage, Tauri, or the network: its content security policy blocks every connection, and the SDK takes WebRTC (`RTCPeerConnection` and the like) away before the plugin's script runs, since a content security policy does not govern it in WebKit. That is a best effort: it keeps a plugin from reaching for them, and it is not a promise about the web view. The only way out is the global `ms` object, which sends messages to the app. The app checks every call against the permissions the user approved before doing anything.
 
 Plugins are added by pasting a GitHub link or a folder path in Settings → Plugins. There is no plugin store. Plugins from GitHub are downloaded into the app's data folder on this computer. Plugins from a folder run from that folder. Plugin data and settings stay on this computer, never on the card or folder being sorted, except what a plugin keeps with the library (`library:storage`, such as a sign-in), which stays with the library on its drive instead. The core app makes no network requests. A plugin can only reach the hosts named in its `network:` permissions, over https, through the app.
 
@@ -43,13 +43,13 @@ Plugins are added by pasting a GitHub link or a folder path in Settings → Plug
 | `icon` | no | The plugin's logo, a picture in its folder: PNG, JPEG, WebP, GIF or SVG, up to 256 KB, square at best. Shown with its name in Settings → Plugins, and on its Find tab when the platform brings no icon of its own. Without one, a Find platform shows its site's icon there, and other plugins the plugin mark. |
 | `engine` | no | The plugin's own image pipeline, a WebAssembly module in its folder (`engine.wasm`), run with `ms.engine.run` (below). |
 | `models` | no | Ids of the local engine's models the plugin uses, its own included. Listed under it in Settings → Local models; a pipeline can only run these. |
-| `ownModels` | no | Models the plugin brings (up to 10): `id`, `name`, `note`, `runtimes: true` when they need the Torch runtime, and `files` (up to 20), each `{ repository, revision, name, size }` on Hugging Face. Each must also be in `models`. |
+| `ownModels` | no | Models the plugin brings (up to 10): `id`, `name`, `note`, `runtimes: true` when they need the Torch runtime, and `files` (up to 20), each `{ repository, revision, name, size }` on Hugging Face. Each must also be in `models`. A model's `repository` is `owner/name` and its `revision` is 40 hex characters (a full commit); a model put in by hand (`"repository": ""`) may leave both empty. Two plugins can't declare the same model id. |
 
 ## Permissions
 
 | Permission | Allows |
 | --- | --- |
-| `media:read` | File names, folders and other details of items, and reading image pixels. Without it a plugin only sees opaque item keys. |
+| `media:read` | File names, folders and other details of items, and reading image pixels. Without it a plugin sees no file or folder names at all: items come as `{ key }` with an opaque token for the session in place of the key (good for `overlay.set` on the picture shown, and nothing else), and it hears no `moved` or `forgotten`. The same holds while an encrypted folder is open and the plugin is not allowed on encrypted folders. |
 | `media:write` | Saving new files next to an item. An existing file is replaced only when the reader chooses Overwrite (`media.keep`); the app keeps the original, and Revert in Info brings it back. |
 | `overlay` | Drawing text and images over images. |
 | `viewer` | Next and previous page, the reading direction, and asking the reader to mark part of an image. |
@@ -84,7 +84,7 @@ ms.on("panelopen", ({ open }) => {}); // your panel opened or closed (start it a
 
 A `button` event carries `{ id, location }` and the context of the button: `item` in the viewer, `items` for a Browse selection, `album: { key, name, count }` for an album (its buttons are entries of the album's right-click menu). In the viewer every plugin sits behind one Plugins button in the bar, so the bar stays the same however many are installed: its menu lists a plugin's buttons (under the plugin's name when it has several) and, for a plugin with a panel, the panel.
 
-Items look like `{ key, name, kind, dir, albumKey, size, modified, hasRaw, hasVideo, encrypted }`. Without `media:read` they are just `{ key }`. `kind` is `image`, `raw` or `video`. `albumKey` is set when the item is inside an album.
+Items look like `{ key, name, kind, dir, albumKey, size, modified, hasRaw, hasVideo, encrypted }`. Without `media:read` they are just `{ key }`, and the key is a token for this session, not the path (also in the `item`, `button` and `stroke` events, and for an album's `key`). `kind` is `image`, `raw` or `video`. `albumKey` is set when the item is inside an album.
 
 ## API
 
@@ -216,4 +216,4 @@ Private repositories are not supported. Downloads use https, are limited to 50 M
 
 A plugin that runs its own pipeline names the local engine's models it uses in its manifest, `"models": ["manga-ocr", "qwen3.5-4b"]` (ids as Local models lists them). They are shown under the plugin in Settings → Local models, where the user downloads them and chooses where models are kept (the app's data folder, the opened folder, or a folder of their choice). A model no installed plugin names is only shown there while it is downloaded.
 
-A plugin can bring models of its own with `ownModels`: they join the engine's catalogue while the plugin is installed and download from the Hugging Face repository at the revision given (a commit, so the files can't change under it; the sizes are for the progress). A model whose files aren't published yet (`"repository": ""`) is looked for in the model store's `local/<id>/` folder, or in the folder the environment variable `QUIRE_MODEL_<ID>` names (`QUIRE_MODEL_MY_MODEL` for `my-model`), for trying a model out before publishing it. An id the engine already has can't be taken.
+A plugin can bring models of its own with `ownModels`: they join the engine's catalogue while the plugin is installed and download from the Hugging Face repository at the revision given (a commit, so the files can't change under it; the sizes are for the progress). A model whose files aren't published yet (`"repository": ""`) is looked for in the model store's `local/<id>/` folder, or in the folder the environment variable `QUIRE_MODEL_<ID>` names (`QUIRE_MODEL_MY_MODEL` for `my-model`), for trying a model out before publishing it. An id the engine already has can't be taken. Nor can an id another installed plugin declares. `QUIRE_MODEL_<ID>` (and `QUIRE_ENGINE`, `QUIRE_GPU_MODELS`, `QUIRE_PDFIUM`, `QUIRE_PASSPHRASE`) work in development builds only: a release build ignores them. A pipeline may define at most one memory and eight tables.

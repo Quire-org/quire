@@ -1,12 +1,14 @@
 import { memo, useEffect, useMemo, useRef, useState } from "react";
 import { useShallow } from "zustand/react/shallow";
+import { invoke } from "@tauri-apps/api/core";
 import { api } from "../lib/api";
-import { SENSITIVITY, alignVideos, planExact, videoStrip } from "../lib/dupes";
+import { backendJob, childPause, wasStopped } from "../lib/jobs";
+import { SENSITIVITY, alignVideos, alikeDirectly, planExact, videoStrip, type MatchOptions } from "../lib/dupes";
 import { useTags, tagKeysFor } from "../tagsStore";
 import { mediaUrl } from "../lib/api";
 import { Modal } from "../components/Modal";
 import { useStore } from "../store";
-import { linkedHints, useDupes, versionHints, withParents, type Sensitivity } from "../dupesStore";
+import { carryOnto, linkedHints, sameBytes, useDupes, versionHints, withParents, type Sensitivity } from "../dupesStore";
 import { useVersions } from "../versionsStore";
 import { usePlugins } from "../plugins/store";
 import { Thumb } from "../components/Thumb";
@@ -16,7 +18,7 @@ import { TopNav, SideToggle } from "../components/TopNav";
 import { FolderPicker } from "../components/FolderPicker";
 import { fmtEta, useCountdown } from "../lib/eta";
 import { dialogOpen, isTypingTarget } from "../lib/hotkeys";
-import { formatBytes, formatDate } from "../lib/format";
+import { basename, formatBytes, formatDate, uid } from "../lib/format";
 import { fmtTime, versionOf, type DupeGroup, type DupeMember, type VersionHint } from "../lib/dupes";
 import type { MediaItem } from "../lib/types";
 import { Stat } from "../components/Stat";
@@ -84,6 +86,7 @@ export function Dupes() {
   const versionChecks = useMemo(() => Object.values(dupeVersions), [dupeVersions]);
   // And the versions linked to their pictures (edits, plugins' results): badged and first in their group too.
   const links = useVersions((v) => v.links);
+  // versionHints() reads the stores: these say when what it reads changed.
   const versions = useMemo(() => [...versionHints(), ...linkedHints(links, d.cache)], [dupeVersions, d.versionsOn, links, d.cache]); // eslint-disable-line react-hooks/exhaustive-deps
   const pluginName = (id: string) => pluginList.find((p) => p.id === id)?.manifest?.name ?? id;
 
@@ -92,6 +95,7 @@ export function Dupes() {
       await d.loadCache();
       void d.refreshCandidates();
     });
+    // s.loadAll and d's are the stores' own.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [s.root, s.allStale]);
 
@@ -115,11 +119,53 @@ export function Dupes() {
     return () => window.removeEventListener("keydown", onKey);
   }, []);
 
-  const trash = async (m: DupeMember) => {
-    if (await s.trashItem(m.item)) d.removeItem(m.item.key);
+  /** `batch`: trashed with others as one (a Keep, one group of Remove exact duplicates), one Undo for them. */
+  const trash = async (m: DupeMember, quiet = false, batch?: string) => {
+    if (await s.trashItem(m.item, quiet, batch)) {
+      d.removeItem(m.item.key);
+      return true;
+    }
+    return false;
   };
-  const keepOnly = async (g: DupeGroup, keep: DupeMember) => {
-    for (const m of g.members) if (m !== keep) await trash(m);
+  /**
+   * The rest of a group to the trash, the kept one (the highest rated of those kept) first taking
+   * over what they carry. Left alone, and said: album pages (a hole would break the album, as Remove
+   * exact duplicates spares them); in a group of look-alikes, one not like any kept (grouped only
+   * through another: A like B, B like C); in an exact group, a copy not the same byte for byte.
+   */
+  const trashRest = async (g: DupeGroup, keep: DupeMember[]) => {
+    const kept = new Set(keep);
+    let rest = g.members.filter((m) => !kept.has(m));
+    const left: string[] = [];
+    const albums = [...new Set(rest.filter((m) => m.item.albumKey).map((m) => basename(m.item.albumKey!)))];
+    if (albums.length) left.push(`album pages left alone (${albums.join(", ")})`);
+    rest = rest.filter((m) => !m.item.albumKey);
+    if (g.kind === "image" && keep.length) {
+      const unlike = rest.filter((m) => !keep.some((k) => alikeDirectly(k, m, SENSITIVITY[d.sensitivity])));
+      if (unlike.length) left.push(`${unlike.length} not like the one kept left alone`);
+      rest = rest.filter((m) => !unlike.includes(m));
+    }
+    const ratings = s.library?.ratings ?? {};
+    const keeper = [...keep].sort((a, b) => (ratings[b.item.key] ?? -1) - (ratings[a.item.key] ?? -1))[0];
+    if (keeper && g.kind === "exact") {
+      const same = new Set(await sameBytes(keeper.item, rest.map((m) => m.item)));
+      const differ = rest.length - same.size;
+      if (differ) left.push(`${differ} not the same byte for byte left alone`);
+      rest = rest.filter((m) => same.has(m.item));
+    }
+    const carried = keeper ? await carryOnto(keeper.item, rest.map((m) => m.item)) : [];
+    let n = 0;
+    const batch = uid();
+    for (const m of rest) if (await trash(m, true, batch)) n++;
+    const said = [`${n} moved to the trash`, ...(carried.length ? [`${carried.join(", ")} carried onto ${keeper!.item.name}`] : []), ...left];
+    s.toast(said.join("; "), left.length || n < rest.length ? "warn" : "ok");
+  };
+  const keepOnly = (g: DupeGroup, keep: DupeMember) => trashRest(g, [keep]);
+  /** One file of a group trashed by hand; in an exact group only once it is the same byte for byte as one that stays. */
+  const trashOne = async (g: DupeGroup, m: DupeMember) => {
+    const other = g.kind === "exact" ? g.members.find((x) => x !== m) : undefined;
+    if (other && !(await sameBytes(other.item, [m.item])).length) return s.toast(`${m.item.name} isn't the same byte for byte as ${other.item.name}: left alone`, "warn");
+    await trash(m);
   };
   const openGroup = (g: DupeGroup, idx: number) =>
     s.openViewer(
@@ -148,7 +194,7 @@ export function Dupes() {
   const keepTicked = async (g: DupeGroup, asSeries = false) => {
     const keep = new Set(keepSel[g.id] ?? []);
     if (asSeries && keep.size > 1) useStore.getState().makeSeries(g.members.map((m) => m.item.key).filter((k) => keep.has(k)));
-    for (const m of g.members) if (!keep.has(m.item.key)) await trash(m);
+    await trashRest(g, g.members.filter((m) => keep.has(m.item.key)));
     untick(g);
     // What was kept is no duplicate set any more (a series never is one).
     const left = useDupes.getState().groups.find((x) => x.members.every((mm) => keep.has(mm.item.key)));
@@ -158,17 +204,17 @@ export function Dupes() {
   };
   const trashAll = async (g: DupeGroup) => {
     setArmed(null);
-    for (const m of g.members) await trash(m);
+    await trashRest(g, []);
   };
-  // Remove exact duplicates: per exact group the copy with the most pixels (then the most tags) stays,
-  // taking over the tags of the copies that go.
+  // Remove exact duplicates: per exact group the copy with the most pixels (then a rated one, then the
+  // most tags) stays, taking over what the copies that go carry.
   const tagData = useTags((t) => t.data);
   useEffect(() => {
     void useTags.getState().load();
   }, []);
   const exactPlan = useMemo(
-    () => planExact(d.groups, (m) => ({ tags: tagData?.tags[tagKeysFor([m.item.key])[0]] ?? [], fp: d.cache[m.item.key]?.fp })),
-    [d.groups, d.cache, tagData],
+    () => planExact(d.groups, (m) => ({ tags: tagData?.tags[tagKeysFor([m.item.key])[0]] ?? [], fp: d.cache[m.item.key]?.fp, rating: s.library?.ratings[m.item.key] })),
+    [d.groups, d.cache, tagData, s.library?.ratings],
   );
   const exactDrop = exactPlan.reduce((a, p) => a + p.drop.length, 0);
   const exactSpared = exactPlan.reduce((a, p) => a + p.spared.length, 0);
@@ -179,32 +225,34 @@ export function Dupes() {
     const total = plans.reduce((a, p) => a + p.drop.length, 0);
     let done = 0;
     let gone = 0;
-    let moved = 0;
+    let carried = 0;
+    let differ = 0;
     setExactRun({ done, total });
     const { job, gate } = steppedJob({ title: "Removing exact duplicates", source: "Duplicates", total });
     try {
-    for (const p of plans) {
-      // A group is done whole (tags moved, then its copies trashed): paused or stopped between groups.
-      if (!(await gate.pass())) break;
-      // Tags first: if a trash fails, the worst left behind is a tag on both copies.
-      if (p.tags.length) {
-        for (const t of p.tags) useTags.getState().setTag([p.keep.item.key], t, true);
-        moved++;
-      }
-      for (const m of p.drop) {
-        if (await s.trashItem(m.item)) {
-          d.removeItem(m.item.key);
-          gone++;
+      for (const p of plans) {
+        // A group is done whole (checked, what they carry moved, then its copies trashed): paused or stopped between groups.
+        if (!(await gate.pass())) break;
+        // "Exact" was said by a fingerprint of parts of each file: each is read whole against the kept one first.
+        const same = new Set(await sameBytes(p.keep.item, p.drop.map((m) => m.item)));
+        const drop = p.drop.filter((m) => same.has(m.item));
+        differ += p.drop.length - drop.length;
+        done += p.drop.length - drop.length;
+        // What they carry first: if a trash fails, the worst left behind is a tag on both copies.
+        if ((await carryOnto(p.keep.item, drop.map((m) => m.item))).length) carried++;
+        const batch = uid();
+        for (const m of drop) {
+          if (await trash(m, true, batch)) gone++;
+          setExactRun({ done: ++done, total });
+          job.update({ done, detail: m.item.name, items: [{ key: p.keep.item.key, name: `keeping ${p.keep.item.name}` }] });
         }
-        setExactRun({ done: ++done, total });
-        job.update({ done, detail: m.item.name, items: [{ key: p.keep.item.key, name: `keeping ${p.keep.item.name}` }] });
       }
-    }
     } finally {
       job.finish();
     }
     setExactRun(null);
-    s.toast(`${gone} exact cop${gone === 1 ? "y" : "ies"} moved to the trash${moved ? `; tags carried over to ${moved} kept file${moved === 1 ? "" : "s"}` : ""}`, gone === total ? "ok" : "warn");
+    const said = [`${gone} exact cop${gone === 1 ? "y" : "ies"} moved to the trash`, ...(carried ? [`what they carried kept with ${carried} file${carried === 1 ? "" : "s"}`] : []), ...(differ ? [`${differ} not the same byte for byte left alone`] : [])];
+    s.toast(said.join("; "), gone === total ? "ok" : "warn");
   };
   const chip = (active: boolean) => `btn sm ${active ? "active" : ""}`;
   const shown = useMemo(() => (d.show === "all" ? d.groups : d.groups.filter((g) => g.kind === d.show)), [d.groups, d.show]);
@@ -224,14 +272,15 @@ export function Dupes() {
     const io = new IntersectionObserver((es) => es.some((e) => e.isIntersecting) && setLimit((n) => n + PAGE), { rootMargin: "800px" });
     io.observe(el);
     return () => io.disconnect();
+    // Watched while there is more to show (the end marker is there then), not again at each step.
   }, [shown.length > limit]); // eslint-disable-line react-hooks/exhaustive-deps
   const est = d.estimate;
   // Stable across renders, so a card only re-renders when its own group, ticks or arming change.
-  const live = useRef({ trash, keepOnly, keepTicked, trashAll, tick, untick, openGroup, setArmed, setTimelineOf });
-  live.current = { trash, keepOnly, keepTicked, trashAll, tick, untick, openGroup, setArmed, setTimelineOf };
+  const live = useRef({ trashOne, keepOnly, keepTicked, trashAll, tick, untick, openGroup, setArmed, setTimelineOf });
+  live.current = { trashOne, keepOnly, keepTicked, trashAll, tick, untick, openGroup, setArmed, setTimelineOf };
   const act = useMemo<CardActions>(
     () => ({
-      trash: (m) => void live.current.trash(m),
+      trash: (g, m) => void live.current.trashOne(g, m),
       keepOnly: (g, m) => void live.current.keepOnly(g, m),
       keepTicked: (g, asSeries) => void live.current.keepTicked(g, asSeries),
       trashAll: (g) => void live.current.trashAll(g),
@@ -373,7 +422,7 @@ export function Dupes() {
         )}
         {notDupes && <NotDuplicates onClose={() => setNotDupes(false)} />}
         <div className="label">Remove exact duplicates</div>
-        <div className="dim small">In every exact group the copy with the most pixels stays; on a tie, the one with the most tags. Tags of the copies that go move onto it. Videos and album pages are left alone.</div>
+        <div className="dim small">In every exact group the copy with the most pixels stays; on a tie, a rated one, then the one with the most tags. What the copies that go carry moves onto it: the highest rating, a source, an artist, the people in them, a place in a series, and tags. Each is checked byte for byte first. Videos and album pages are left alone.</div>
         {exactSpared > 0 && (
           <div className="dim small">
             <span className="mono">{exactSpared}</span> cop{exactSpared === 1 ? "y" : "ies"} left alone because they are album pages.
@@ -390,8 +439,8 @@ export function Dupes() {
               title: `Trash ${exactDrop} exact cop${exactDrop === 1 ? "y" : "ies"}?`,
               message: (
                 <>
-                  In each of {exactPlan.length} group{exactPlan.length === 1 ? "" : "s"} the copy with the most pixels stays (on a tie, the one with the most tags); the other {copies} go to the trash folder, where they can be restored.
-                  {exactTagged > 0 && ` Tags of the copies that go move onto the kept file (${exactTagged} of them).`} Videos and album pages are left alone.
+                  In each of {exactPlan.length} group{exactPlan.length === 1 ? "" : "s"} the copy with the most pixels stays (on a tie, a rated one, then the one with the most tags); the other {copies} go to the trash folder, where they can be restored.
+                  {" "}The kept file takes over what they carry: the highest rating, and the source, artist, people, place in a series and tags it lacks{exactTagged > 0 ? ` (tags for ${exactTagged} of them)` : ""}. A copy not the same byte for byte is left alone. Videos and album pages are left alone.
                 </>
               ),
               confirm: `Trash ${copies}`,
@@ -436,7 +485,7 @@ export function Dupes() {
         )}
         <div className="dupe-list">
           {shown.slice(0, limit).map((g) => (
-            <GroupCard key={g.id} g={g} kept={keepSel[g.id]} armed={armed === g.id} busy={s.busy} ratings={s.library?.ratings} targetName={targetName} act={act} versions={versions} whole={whole} />
+            <GroupCard key={g.id} g={g} kept={keepSel[g.id]} armed={armed === g.id} busy={s.busy} ratings={s.library?.ratings} targetName={targetName} act={act} versions={versions} whole={whole} opts={SENSITIVITY[d.sensitivity]} />
           ))}
           {shown.length > limit && (
             <div ref={more} className="dim small dupe-more">
@@ -517,13 +566,16 @@ function VideoTimeline({ g, big, onOpen }: { g: DupeGroup; big?: boolean; onOpen
     const tailFrom = over > 0.5 ? Ld - tr.offset : null;
     const stem = base.item.name.replace(/\.[^.]+$/, "");
     setBusy(tr.m.item.key);
+    // A job in Activity (Stop ends ffmpeg); the command is handed its id, and one that ignores it just runs through.
+    const { job, id } = backendJob({ title: "Combining two videos", source: "Duplicates", total: { unknown: "ffmpeg doesn't say how far it has got" }, ...childPause() });
     try {
-      const out = await api.videoCombine(root, base.item.primary, tr.m.item.primary, head, tailFrom, `${stem} combined.mp4`);
+      const out = await invoke<string>("video_combine", { root, base: base.item.primary, other: tr.m.item.primary, head, tailFrom, name: `${stem} combined.mp4`, job: id });
       useStore.getState().toast(`Written ${out.split("/").pop()}`, "ok");
       useStore.getState().set({ allStale: true });
     } catch (e) {
-      useStore.getState().toast(String(e), "error");
+      useStore.getState().toast(wasStopped(e) ? "Stopped: nothing was written" : String(e), wasStopped(e) ? "warn" : "error");
     } finally {
+      job.finish();
       setBusy(null);
     }
   };
@@ -703,7 +755,7 @@ function ScanProgress() {
 const PAGE = 30;
 
 interface CardActions {
-  trash(m: DupeMember): void;
+  trash(g: DupeGroup, m: DupeMember): void;
   keepOnly(g: DupeGroup, m: DupeMember): void;
   keepTicked(g: DupeGroup, asSeries?: boolean): void;
   trashAll(g: DupeGroup): void;
@@ -738,10 +790,16 @@ function shapeOf(m: DupeMember): number | undefined {
 }
 
 const GroupCard = memo(
-  function GroupCard({ g, kept, armed, busy, ratings, targetName, act, versions, whole }: { g: DupeGroup; kept?: string[]; armed: boolean; busy: boolean; ratings?: Record<string, number>; targetName: Record<string, string>; act: CardActions; versions: VersionHint[]; whole: boolean }) {
+  function GroupCard({ g, kept, armed, busy, ratings, targetName, act, versions, whole, opts }: { g: DupeGroup; kept?: string[]; armed: boolean; busy: boolean; ratings?: Record<string, number>; targetName: Record<string, string>; act: CardActions; versions: VersionHint[]; whole: boolean; opts: MatchOptions }) {
     // A version a plugin made first, with a badge: usually the one to keep.
     const members = g.members.map((m, idx) => ({ m, idx, version: versions.length ? versionOf(m.item, versions) : undefined }));
     if (versions.length) members.sort((a, b) => Number(!!b.version) - Number(!!a.version) || a.idx - b.idx);
+    // Look-alikes are grouped pair by pair (A like B, B like C): those not like any about to be kept
+    // (the ticked, else the first shown) are marked, and no Keep trashes them.
+    const ticked = g.members.filter((m) => kept?.includes(m.item.key));
+    const leads = ticked.length ? ticked : members.slice(0, 1).map((x) => x.m);
+    const unlike = g.kind === "image" ? new Set(g.members.filter((m) => !leads.includes(m) && !leads.some((l) => alikeDirectly(l, m, opts)))) : null;
+    const leadName = leads.length === 1 ? leads[0].item.name : "the ticked ones";
     // Some of a group of pictures ticked (two at least, not all): those can be a series.
     const someTicked = g.kind === "image" && (kept?.length ?? 0) > 1 && kept!.length < g.members.length;
     return (
@@ -751,7 +809,7 @@ const GroupCard = memo(
           <span className="dim mono">{g.members.length} files</span>
           <span className="grow" />
           {(kept?.length ?? 0) > 0 && (
-            <button className="btn sm primary" disabled={busy} onClick={() => act.keepTicked(g)} title="Keep the ticked files, trash the rest of this group">
+            <button className="btn sm primary" disabled={busy} onClick={() => act.keepTicked(g)} title="Keep the ticked files, trash the rest of this group (album pages and ones not like those kept stay). The highest rated kept one takes over their highest rating, and the source, artist, people, place in a series and tags it lacks">
               Keep {kept!.length} ticked, trash {g.members.length - kept!.length}
             </button>
           )}
@@ -775,7 +833,7 @@ const GroupCard = memo(
               </button>
             )
           )}
-          <button className={`btn sm ${armed ? "danger" : "ghost"}`} disabled={busy} onClick={() => (armed ? act.trashAll(g) : act.arm(g))} title="Trash every file in this group (press twice)">
+          <button className={`btn sm ${armed ? "danger" : "ghost"}`} disabled={busy} onClick={() => (armed ? act.trashAll(g) : act.arm(g))} title="Trash every file in this group (press twice); album pages stay">
             {armed ? `Sure? Trash all ${g.members.length}` : "Trash all"}
           </button>
         </div>
@@ -795,6 +853,11 @@ const GroupCard = memo(
                 </div>
                 <div className="faint">{formatDate(m.item.modified)}</div>
                 {version && <span className="badge accent2">{version.note}</span>}
+                {unlike?.has(m) && (
+                  <span className="badge warn" title={`Grouped through another picture: it doesn't look like ${leadName} itself, so keeping ${leads.length === 1 ? "that one" : "them"} leaves this one alone`}>
+                    not like {leadName}
+                  </span>
+                )}
                 {m.notes.slice(0, 2).map((n) => (
                   <div key={n} className="note">
                     {n}
@@ -805,10 +868,10 @@ const GroupCard = memo(
                 <label className="check small" title="Tick the ones to keep, then press Keep … ticked above">
                   <input type="checkbox" checked={!!kept?.includes(m.item.key)} onChange={(e) => act.tick(g, m.item.key, e.target.checked)} /> keep
                 </label>
-                <button className="btn sm" onClick={() => act.keepOnly(g, m)} disabled={busy} title="Keep this file, trash the others in the group">
+                <button className="btn sm" onClick={() => act.keepOnly(g, m)} disabled={busy} title="Keep this file, trash the others in the group (album pages and ones not like it stay). It takes over their highest rating, and the source, artist, people, place in a series and tags it lacks">
                   Keep this
                 </button>
-                <button className="btn sm danger" onClick={() => act.trash(m)} disabled={busy}>
+                <button className="btn sm danger" onClick={() => act.trash(g, m)} disabled={busy}>
                   Trash
                 </button>
               </div>
@@ -818,5 +881,5 @@ const GroupCard = memo(
       </section>
     );
   },
-  (a, b) => sameGroup(a.g, b.g) && a.kept === b.kept && a.armed === b.armed && a.busy === b.busy && a.ratings === b.ratings && a.targetName === b.targetName && a.act === b.act && a.versions === b.versions && a.whole === b.whole,
+  (a, b) => sameGroup(a.g, b.g) && a.kept === b.kept && a.armed === b.armed && a.busy === b.busy && a.ratings === b.ratings && a.targetName === b.targetName && a.act === b.act && a.versions === b.versions && a.whole === b.whole && a.opts === b.opts,
 );

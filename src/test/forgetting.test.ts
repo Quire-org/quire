@@ -32,6 +32,11 @@ const { useDupes } = await import("../dupesStore");
 const { usePlugins } = await import("../plugins/store");
 const { loadViews, setView, view } = await import("../lib/views");
 const { flushAll } = await import("../lib/pending");
+const { LIBRARY_PARTS } = await import("../lib/libraryParts");
+// Every part loaded before the tests, not by the first test's forgetting (which doesn't wait for them):
+// one still loading when the second test resets the modules would sign up with new copies of the
+// stores, not these. The last test needs the plugins' host listening to this store.
+await Promise.all(LIBRARY_PARTS.map((load) => load()));
 
 afterAll(() => vi.dynamicImportSettled());
 
@@ -44,12 +49,14 @@ describe("an album folder deleted for good", () => {
     await useDupes.getState().loadCache();
     forgetGone({ keys: [], folders: ["Old"] });
     const lib = useStore.getState().library!;
-    expect([lib.ratings, lib.albumRatings, lib.albumLanguages, lib.albumCovers, lib.albumTranslations, lib.albumNotVersions, lib.sources]).toEqual([{ "Keep/2.jpg": 3 }, {}, {}, {}, {}, [], {}]);
+    // Its translation (Other) was unlinked first: it keeps the album's rating.
+    expect([lib.ratings, lib.albumRatings, lib.albumLanguages, lib.albumCovers, lib.albumTranslations, lib.albumNotVersions, lib.sources]).toEqual([{ "Keep/2.jpg": 3 }, { Other: 4 }, {}, {}, {}, [], {}]);
     expect(useStore.getState().viewed).toEqual({});
-    await vi.waitFor(() => expect(Object.keys(useTags.getState().data!.tags)).toEqual(["Keep/2.jpg"]));
+    // The translation took a copy of the album's tags and artist before the album's went.
+    await vi.waitFor(() => expect(Object.keys(useTags.getState().data!.tags).sort()).toEqual(["Keep/2.jpg", "album:Other"]));
     expect(Object.keys(useTags.getState().data!.indexed)).toEqual(["Keep/2.jpg"]);
     expect(be.forgotten).toEqual([["Old/1.jpg"]]);
-    await vi.waitFor(() => expect(Object.keys(useArtists.getState().doc!.items)).toEqual(["Keep/2.jpg"]));
+    await vi.waitFor(() => expect(Object.keys(useArtists.getState().doc!.items).sort()).toEqual(["Keep/2.jpg", "album:Other"]));
     expect(useArtists.getState().doc!.notTheirs).toEqual([]);
     await vi.waitFor(() => expect(useHome.getState().doc!.blocks[0]).toMatchObject({ filter: { folders: ["Keep"] }, pinned: undefined }));
     expect(useHome.getState().doc!.blocks[0].filter!.album).toBeUndefined();
@@ -81,7 +88,6 @@ describe("another library opened", () => {
     useStore.setState({ root: "/a" } as never);
     useArtists.setState({ doc: { version: 1, artists: { x: { id: "x", name: "From A" } }, items: {} }, docRoot: "/a" } as never);
     usePlugins.setState({ overlays: { "Pics/1.jpg": { p: [] } } as never, directions: [{ pluginId: "p", dir: "rtl", albumKey: "Manga" }] as never });
-    await import("../plugins/host");
     useStore.setState({ root: "/b" } as never);
     expect(useArtists.getState().docRoot).not.toBe("/a");
     expect(usePlugins.getState().overlays).toEqual({});

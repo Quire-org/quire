@@ -56,8 +56,9 @@ export async function findSources(items: MediaItem[]) {
   if (!todo.length) return st.toast(pictures.length ? `${had === 1 ? "It has" : "They all have"} a source there already` : "Find source looks pictures up, not videos", "warn");
 
   // Your own pictures leave this computer: asked first, wherever it was started (a slip of the
-  // finger sends nothing). A platform not connected (Going online) sends nothing anyway.
+  // finger sends nothing). Only a platform connected (Going online) is asked at all.
   const online = allowed.filter((f) => mayGoOnline(f.pluginId));
+  if (!online.length) return st.toast(`${allowed.map((f) => f.name).join(" and ")} ${allowed.length === 1 ? "isn't" : "aren't"} connected: connect ${allowed.length === 1 ? "it" : "one"} first (Going online), then look again.`, "warn");
   const count = `${todo.length} picture${todo.length === 1 ? "" : "s"}`;
   if (
     online.length &&
@@ -71,11 +72,13 @@ export async function findSources(items: MediaItem[]) {
     return;
 
   useSources.setState({ running: true });
-  const names = allowed.map((f) => f.name).join(" and ");
+  const names = online.map((f) => f.name).join(" and ");
   const { job, gate } = steppedJob({ title: `Finding sources of ${todo.length} picture${todo.length === 1 ? "" : "s"} on ${names}`, source: "Find source", total: todo.length, open: { label: "Review", go: () => useSources.setState({ open: true }) } });
   let found = 0;
   let unreadable = 0;
-  let stopped: string | null = null;
+  const failures: string[] = [];
+  // A platform that can't (signed out, say) is left out of the rest of the run, the others go on.
+  const live = [...online];
   try {
     for (const [n, it] of todo.entries()) {
       // Another library opened: this one's pictures are looked up no further.
@@ -89,16 +92,15 @@ export async function findSources(items: MediaItem[]) {
         continue;
       }
       const matches: SourceMatch[] = [];
-      for (const f of allowed) {
+      for (const f of [...live]) {
         try {
           for (const m of await finder.lookup(f.pluginId, image)) if (m.similarity >= MAYBE) matches.push({ ...m, pluginId: f.pluginId, platform: f.platform, name: f.name });
         } catch (e) {
-          // A platform that can't (signed out, say) can't for the next one either.
-          stopped = `${f.name}: ${String(e).replace(/^Error: /, "")}`;
+          failures.push(`${f.name}: ${String(e).replace(/^Error: /, "")}`);
+          live.splice(live.indexOf(f), 1);
         }
-        if (stopped) break;
       }
-      if (stopped) break;
+      if (!live.length) break;
       if (matches.length) {
         found++;
         const one = { key: it.key, matches: matches.sort((a, b) => b.similarity - a.similarity).slice(0, 4) };
@@ -111,7 +113,7 @@ export async function findSources(items: MediaItem[]) {
   }
   // What was found is of the library that is gone: nothing of it opens over another.
   if (useStore.getState().root !== root) return;
-  if (stopped) st.toast(stopped, "error");
+  if (failures.length) st.toast(failures.join("; "), "error");
   const notes = [had ? `${had} had a source already` : "", unreadable ? `${unreadable} couldn't be read` : ""].filter(Boolean).join(", ");
   st.toast(`${found ? `Found ${found} source${found === 1 ? "" : "s"}: say yes to the right ones` : "No sources found"}${notes ? ` (${notes})` : ""}`, found ? "ok" : "warn");
   if (found) useSources.setState({ open: true });

@@ -23,6 +23,9 @@ export const VIEWER_KEYS: { keys: string[]; label: string }[] = [
   { keys: ["R"], label: "Surprise me: a random item you haven't seen lately" },
   { keys: ["⏎"], label: "Slideshow: auto-advance on a timer (videos play to the end)" },
   { keys: ["S"], label: "Shuffle queue" },
+  { keys: ["L"], label: "Tags: the tag folders and what carries them" },
+  { keys: ["K"], label: "Scrapbook: album covers, boards and stickers" },
+  { keys: ["?"], label: "Show this help" },
   { keys: ["⇧H"], label: "Home: the library's board (or click QUIRE in the top bar)" },
   { keys: ["B"], label: "Browse everything" },
   { keys: ["D"], label: "Find duplicates" },
@@ -56,10 +59,21 @@ export function suggestHotkey(name: string, taken: string[]): string {
 }
 
 /**
+ * What counts as open over the screen. A panel of its own (Activity's list, the tag filter) marks
+ * itself `data-layer`; the check panel in Find has its class here because Find draws it.
+ */
+const LAYERS = ".modal-backdrop, .context-menu, .pop, .sel-pop, .find-check-pop, [data-layer]";
+
+/**
  * Something is open over the screen that the keys belong to: a dialog, a menu, a popover, a list.
  * Each screen's keys stay out of the way then (⌫ over an Import dialog must not trash a picture).
  */
-export const dialogOpen = () => !!document.querySelector(".modal-backdrop, .context-menu, .pop, .sel-pop");
+export const dialogOpen = () => !!document.querySelector(LAYERS);
+
+/** Enter that submits or picks: not the Enter that ends an IME conversion (Japanese and other composed input). */
+export function isEnter(e: { key: string; keyCode?: number; isComposing?: boolean; nativeEvent?: { isComposing?: boolean } }): boolean {
+  return e.key === "Enter" && !e.nativeEvent?.isComposing && !e.isComposing && e.keyCode !== 229;
+}
 
 const NON_TEXT_INPUTS = new Set(["checkbox", "radio", "range", "button", "submit", "reset", "color", "file"]);
 

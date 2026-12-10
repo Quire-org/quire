@@ -34,14 +34,16 @@ export function EditStage({ item }: { item: MediaItem }) {
 
 function useSourceUrl(item: MediaItem) {
   const [url, setUrl] = useState<string | null>(null);
+  // What the URL is made of, so a page of a PDF read again (its time changed) is drawn again too.
+  const { primary, kind, vaultId, modified } = item;
   useEffect(() => {
     let alive = true;
     setUrl(null);
-    (item.kind === "raw" ? rawPreviewUrl(item.primary) : Promise.resolve(mediaUrl(item))).then((u) => alive && setUrl(u)).catch(() => {});
+    (kind === "raw" ? rawPreviewUrl(primary) : Promise.resolve(mediaUrl({ primary, vaultId, modified }))).then((u) => alive && setUrl(u)).catch(() => {});
     return () => {
       alive = false;
     };
-  }, [item.primary, item.kind, item.vaultId]);
+  }, [primary, kind, vaultId, modified]);
   return url;
 }
 
@@ -107,6 +109,9 @@ function Preview({ item }: { item: MediaItem }) {
     ctx.restore();
     setNat({ w: c.width, h: c.height });
   };
+  // The latest of it, for a picture that finishes loading after the edit was changed (rotated, cropped).
+  const drawNow = useRef(draw);
+  drawNow.current = draw;
 
   // Publish the post-rotation source size for the Size / Format popovers.
   useEffect(() => {
@@ -115,6 +120,7 @@ function Preview({ item }: { item: MediaItem }) {
     const w = isVideo ? v?.videoWidth : img?.naturalWidth;
     const h = isVideo ? v?.videoHeight : img?.naturalHeight;
     if (w && h) setEditState({ frame: rotated ? { w: h, h: w } : { w, h } });
+    // When what is shown changes size (another item's, rotated): setEditState is the store's.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [rotated, nat]);
 
@@ -126,17 +132,17 @@ function Preview({ item }: { item: MediaItem }) {
     img.onload = () => {
       if (!alive) return;
       imgRef.current = img;
-      draw();
+      drawNow.current();
     };
     img.src = url;
     return () => {
       alive = false;
     };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [url, isVideo]);
 
   useEffect(() => {
     if (!isVideo) draw();
+    // Drawn again as the edit changes: these are what draw() reads of it.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [p.rotate, p.flipH, p.flipV, p.crop, showWhole]);
 
@@ -232,6 +238,7 @@ function Preview({ item }: { item: MediaItem }) {
       window.removeEventListener("mousemove", onMove);
       window.removeEventListener("mouseup", onUp);
     };
+    // clampRect and withAspect read only cropAspect and frameAspect; setP is the store's.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [dragging, cropAspect, frameAspect]);
 
@@ -251,12 +258,14 @@ function Preview({ item }: { item: MediaItem }) {
     } else if (!p.crop) {
       setP({ crop: [0, 0, 1, 1] });
     }
+    // As the tool is armed or an aspect chosen only: the window moved, or the frame resized, keeps the crop made.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [cropping, cropAspect]);
 
   // Leaving the tool with a full-frame window means "no crop".
   useEffect(() => {
     if (!cropping && p.crop && p.crop[0] <= 0.001 && p.crop[1] <= 0.001 && p.crop[2] >= 0.999 && p.crop[3] >= 0.999) setP({ crop: null });
+    // As the tool is left only.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [cropping]);
 

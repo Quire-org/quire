@@ -61,7 +61,14 @@ export function LocalModels() {
   if (!c) {
     return (
       <Modal title="Local models" onClose={close} wide>
-        <div className="dim small">Loading…</div>
+        {e.catalogError ? (
+          <>
+            <p className="small backup-problem">The models can't be listed: {e.catalogError}</p>
+            <KeepIn busy={false} />
+          </>
+        ) : (
+          <div className="dim small">Loading…</div>
+        )}
       </Modal>
     );
   }
@@ -91,9 +98,6 @@ export function LocalModels() {
   const orphans = c.models.filter(
     (m) => m.kind !== "base" && !claimed.has(m.id) && m.downloaded,
   );
-  const here = s.root ? `${s.root}/.quire/models` : null;
-  const where = e.store?.path ?? null;
-  const mode = where == null ? "app" : where === here ? "here" : "custom";
 
   return (
     <Modal title="Local models" onClose={close} wide>
@@ -193,75 +197,7 @@ export function LocalModels() {
       )}
 
       <hr className="rule" />
-      <section>
-        <h3>Keep models in</h3>
-        <div className="model-store">
-          <label className="check side-row">
-            <input
-              type="radio"
-              name="store"
-              checked={mode === "app"}
-              disabled={busy}
-              onChange={() => void e.setStore(null)}
-            />{" "}
-            The app's data folder{" "}
-            <span className="mono dim small ellipsis">{e.store?.default}</span>
-          </label>
-          <label
-            className={`check side-row ${here ? "" : "dim"}`}
-            title={here ? undefined : "Open a folder first"}
-          >
-            <input
-              type="radio"
-              name="store"
-              checked={mode === "here"}
-              disabled={busy || !here}
-              onChange={() => here && void e.setStore(here)}
-            />{" "}
-            The opened folder{" "}
-            <span className="mono dim small ellipsis">
-              {here ?? "(none open)"}
-            </span>
-          </label>
-          <label className="check side-row">
-            <input
-              type="radio"
-              name="store"
-              checked={mode === "custom"}
-              disabled={busy}
-              onChange={() =>
-                void pickFolder("Choose where to keep the models").then(
-                  (dir) => {
-                    if (dir) void e.setStore(dir);
-                  },
-                )
-              }
-            />{" "}
-            A folder of my choice{" "}
-            {mode === "custom" ? (
-              <span className="mono dim small ellipsis">{where}</span>
-            ) : null}
-            <button
-              className="btn sm ghost"
-              disabled={busy}
-              onClick={(ev) => (
-                ev.preventDefault(),
-                void pickFolder("Choose where to keep the models").then(
-                  (dir) => {
-                    if (dir) void e.setStore(dir);
-                  },
-                )
-              )}
-            >
-              <FolderOpen /> Browse…
-            </button>
-          </label>
-          <p className="dim small">
-            Models already downloaded stay where they are: download them again
-            here, or move the folder's contents yourself.
-          </p>
-        </div>
-      </section>
+      <KeepIn busy={busy} />
 
       <hr className="rule" />
       <section className="row">
@@ -307,6 +243,86 @@ export function LocalModels() {
         )}
       </section>
     </Modal>
+  );
+}
+
+/** Where the models are kept: shown too when the catalogue can't be read, so the folder can be switched back. */
+function KeepIn({ busy }: { busy: boolean }) {
+  const s = useStore();
+  const e = useEngine();
+  const here = s.root ? `${s.root}/.quire/models` : null;
+  const where = e.store?.path ?? null;
+  const mode = where == null ? "app" : where === here ? "here" : "custom";
+  return (
+    <section>
+      <h3>Keep models in</h3>
+      <div className="model-store">
+        <label className="check side-row">
+          <input
+            type="radio"
+            name="store"
+            checked={mode === "app"}
+            disabled={busy}
+            onChange={() => void e.setStore(null)}
+          />{" "}
+          The app's data folder{" "}
+          <span className="mono dim small ellipsis">{e.store?.default}</span>
+        </label>
+        <label
+          className={`check side-row ${here ? "" : "dim"}`}
+          title={here ? undefined : "Open a folder first"}
+        >
+          <input
+            type="radio"
+            name="store"
+            checked={mode === "here"}
+            disabled={busy || !here}
+            onChange={() => here && void e.setStore(here)}
+          />{" "}
+          The opened folder{" "}
+          <span className="mono dim small ellipsis">
+            {here ?? "(none open)"}
+          </span>
+        </label>
+        <label className="check side-row">
+          <input
+            type="radio"
+            name="store"
+            checked={mode === "custom"}
+            disabled={busy}
+            onChange={() =>
+              void pickFolder("Choose where to keep the models").then(
+                (dir) => {
+                  if (dir) void e.setStore(dir);
+                },
+              )
+            }
+          />{" "}
+          A folder of my choice{" "}
+          {mode === "custom" ? (
+            <span className="mono dim small ellipsis">{where}</span>
+          ) : null}
+          <button
+            className="btn sm ghost"
+            disabled={busy}
+            onClick={(ev) => (
+              ev.preventDefault(),
+              void pickFolder("Choose where to keep the models").then(
+                (dir) => {
+                  if (dir) void e.setStore(dir);
+                },
+              )
+            )}
+          >
+            <FolderOpen /> Browse…
+          </button>
+        </label>
+        <p className="dim small">
+          Models already downloaded stay where they are: download them again
+          here, or move the folder's contents yourself.
+        </p>
+      </div>
+    </section>
   );
 }
 

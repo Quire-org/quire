@@ -48,6 +48,8 @@ export interface PluginInfo {
   error?: string | null;
   /** Its logo (plugin.json's `icon`), as a `data:` picture ready to show. */
   icon?: string | null;
+  /** Models it brings whose ids another plugin has already (so the engine isn't given them): one line each, saying which. */
+  clashes?: string[];
 }
 
 export interface UpdateInfo {

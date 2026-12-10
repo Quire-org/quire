@@ -74,7 +74,6 @@
 }
 [data-theme="sunset"] .thumb:hover {
   outline-color: var(--accent);
-  box-shadow: var(--glow);
 }
 [data-theme="sunset"] .rating-seg {
   border-radius: 8px;

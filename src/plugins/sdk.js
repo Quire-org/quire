@@ -6,6 +6,21 @@
  */
 (function () {
   "use strict";
+  // WebRTC reaches the network without the frame's content policy (in WebKit), around "no network":
+  // these are taken away before the plugin's script runs. Best effort: it keeps a plugin from using
+  // them by name, and a frame that gets a clean window some other way is not stopped by this.
+  ["RTCPeerConnection", "webkitRTCPeerConnection", "RTCDataChannel", "RTCSessionDescription", "RTCIceCandidate"].forEach(function (name) {
+    try {
+      delete window[name];
+    } catch (err) {
+      /* not deletable here: the define below is tried next */
+    }
+    try {
+      Object.defineProperty(window, name, { value: undefined, writable: false, configurable: false });
+    } catch (err) {
+      /* a global that cannot be redefined stays as it is */
+    }
+  });
   var pending = new Map();
   var nextId = 1;
   var listeners = Object.create(null);

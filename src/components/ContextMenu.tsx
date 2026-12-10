@@ -2,6 +2,7 @@ import { useEffect, useRef, type ReactNode } from "react";
 import { useOpenSound } from "../lib/sounds";
 import { FLOAT_EDGE as EDGE, inFloating, usePlaceAt } from "./floating";
 import { createPortal } from "react-dom";
+import { useLayer } from "./layers";
 
 export interface MenuItem {
   label?: ReactNode;
@@ -19,6 +20,7 @@ export function ContextMenu({ at, items, onClose }: { at: { x: number; y: number
   // Where it sits, from its own size once it is there (a tag editor in it makes it taller than its entries).
   const place = usePlaceAt(ref, at);
   useOpenSound(!!at);
+  const isTop = useLayer(!!at);
   useEffect(() => {
     if (!at) return;
     // Seen before anything else handles the press (capture), so a tile or a canvas that stops
@@ -28,7 +30,7 @@ export function ContextMenu({ at, items, onClose }: { at: { x: number; y: number
     };
     const onBlur = () => onClose();
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
+      if (e.key === "Escape" && isTop()) {
         e.stopImmediatePropagation();
         onClose();
       }
@@ -45,7 +47,7 @@ export function ContextMenu({ at, items, onClose }: { at: { x: number; y: number
       window.removeEventListener("blur", onBlur);
       window.removeEventListener("keydown", onKey, true);
     };
-  }, [at, onClose]);
+  }, [at, onClose, isTop]);
   if (!at) return null;
   return createPortal(
     <div ref={ref} className="context-menu panel" style={{ left: place?.left ?? at.x, top: place?.top ?? at.y, width: 260, maxHeight: `calc(100vh - ${EDGE * 2}px)` }} onContextMenu={(e) => e.preventDefault()}>

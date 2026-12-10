@@ -30,6 +30,10 @@ function sayIfDateNamed(root: string, abs: string, isDir = true) {
   if (name) s.toast(`“${name}” reads as one of the year or day folders filing makes, so Import and Sort won't offer it as a folder of yours`, "warn");
 }
 import { ask } from "../components/Confirm";
+import { steppedJob, stoppedLine, wasStopped } from "../lib/jobs";
+
+/** The most a dropped file may be: the page reads it whole (see importDropped). Bigger ones come in with Import. */
+const DROP_MAX = 64 * 1024 * 1024;
 
 /**
  * A plain file manager over the opened folder: every file (not only media),
@@ -64,6 +68,7 @@ export function Files() {
   useEffect(() => {
     void s.loadAll();
     void useTags.getState().load();
+    // For each library: s.loadAll is the store's.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [root]);
   /** Right-click on an entry: it, or the selection it is part of. */
@@ -122,6 +127,7 @@ export function Files() {
     } catch (e) {
       s.toast(String(e), "error");
     }
+    // s.toast is the store's.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [root, dir]);
 
@@ -144,36 +150,65 @@ export function Files() {
     setSelected(new Set([show]));
     anchor.current = { path: show, base: new Set() };
     requestAnimationFrame(() => Array.from(document.querySelectorAll<HTMLElement>("[data-path]")).find((n) => n.dataset.path === show)?.scrollIntoView?.({ block: "center" }));
+    // s.toast is the store's.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [show, showIn, listed, entries]);
 
   // Files dropped from the desktop come in through the web drop event (the window's own drop
-  // handling is off, or in-page drags never fire on macOS): their bytes are read here and written
-  // through the app, encrypted on the way in when the folder is a vault.
+  // handling is off, or in-page drags never fire on macOS): the page gets their bytes, not their
+  // paths, so each is read whole here and written through the app, encrypted on the way in when the
+  // folder is a vault. That is for small files: a big one would sit in memory several times over,
+  // so it is left for Import, which copies from the path as a job of its own.
   const importDropped = async (files: FileList, dest: string) => {
     if (!root || !files.length) return;
     setBusy(true);
+    const list = Array.from(files);
+    const big = list.filter((f) => f.size > DROP_MAX);
+    const { job, gate } = steppedJob({ title: `Adding ${list.length - big.length} dropped file${list.length - big.length === 1 ? "" : "s"}`, source: "Files", total: list.length - big.length });
     let n = 0;
     try {
       const rel = dest.startsWith(root) ? dest.slice(root.length).replace(/^\/+/, "") : dest;
-      for (let i = 0; i < files.length; i++) {
-        const f = files[i];
-        setProgress({ done: i, total: files.length, bytes: 0, totalBytes: 0, current: f.name });
+      for (const f of list) {
+        if (f.size > DROP_MAX) continue;
+        if (!(await gate.pass())) break;
+        setProgress({ done: n, total: list.length - big.length, bytes: 0, totalBytes: 0, current: f.name });
+        job.update({ done: n, detail: f.name });
         const bytes = new Uint8Array(await f.arrayBuffer());
         let b64 = "";
         for (let o = 0; o < bytes.length; o += 0x8000) b64 += String.fromCharCode(...bytes.subarray(o, o + 0x8000));
         await api.writeMediaFile(root, rel, f.name, btoa(b64));
         n++;
       }
-      s.toast(`${s.vault?.unlocked ? "Encrypted and added" : "Added"} ${n} file${n === 1 ? "" : "s"}`, "ok");
+      if (n) s.toast(`${s.vault?.unlocked ? "Encrypted and added" : "Added"} ${n} file${n === 1 ? "" : "s"}`, "ok");
+      if (big.length) s.toast(`${big.length} file${big.length === 1 ? " is" : "s are"} too big to drop in (over ${formatBytes(DROP_MAX)}): add ${big.length === 1 ? "it" : "them"} with Import`, "warn");
       s.set({ allStale: true, albumsLoaded: false });
       await load();
     } catch (e) {
-      s.toast(String(e), "error");
+      s.toast(`${n ? `Added ${n}, then stopped: ` : ""}${String(e)}`, "error");
     } finally {
+      job.finish();
       setBusy(false);
       setProgress(null);
       setDropTarget(null);
+    }
+  };
+
+  const rename = async (x: DirEntryInfo) => {
+    if (!root) return;
+    const name = renameTo.trim();
+    if (name === x.name) return setRenaming(null);
+    // A name with a dot first is hidden by the system: the file would vanish from the list.
+    if (name.startsWith(".")) return s.toast("A name can't start with a dot: the file would be hidden", "warn");
+    try {
+      // A change of letter case alone (photo.JPG to photo.jpg) is a rename like any other.
+      const renamed = await api.fsRename(root, x.path, name);
+      s.relocatePaths([[x.path, renamed]]);
+      sayIfDateNamed(root, renamed, x.isDir);
+      setRenaming(null);
+      s.set({ allStale: true, albumsLoaded: false });
+      await load();
+    } catch (err) {
+      s.toast(String(err), "error");
     }
   };
 
@@ -186,16 +221,18 @@ export function Files() {
         const m = /^MovedSome:(\[.*\]):([\s\S]*)$/.exec(String(e).replace(/^Error: /, ""));
         if (!m) throw e;
         const done = JSON.parse(m[1]) as string[];
-        s.toast(m[2], "error");
+        if (!wasStopped(m[2])) s.toast(m[2], "error");
         return done;
       });
       // The app's lists and the viewer keep pointing at the files, under their new paths.
       s.relocatePaths(paths.map((from, i) => [from, moved[i]] as [string, string]).filter(([, to]) => !!to));
       s.set({ allStale: true, albumsLoaded: false });
       await load();
-      s.toast(`Moved ${paths.length} item${paths.length === 1 ? "" : "s"}`, "ok");
+      const n = moved.filter(Boolean).length;
+      s.toast(n === paths.length ? `Moved ${n} item${n === 1 ? "" : "s"}` : stoppedLine(n, paths.length, "moved"), n === paths.length ? "ok" : "warn");
     } catch (e) {
-      s.toast(String(e), "error");
+      if (wasStopped(e)) s.toast("Stopped: nothing was moved", "warn");
+      else s.toast(String(e), "error");
     } finally {
       setBusy(false);
       setDropTarget(null);
@@ -229,8 +266,12 @@ export function Files() {
     try {
       await api.fsDelete(root, paths);
       // Gone for good: what is known of them (and of everything in a folder deleted) is forgotten,
-      // rather than waiting for a later file of the same name to inherit it.
-      forgetGone({ keys: [], folders: paths.map((p) => storedPath(root, p)) });
+      // rather than waiting for a later file of the same name to inherit it. Stopped halfway, what is
+      // still there keeps what is known of it.
+      const still = new Set((await api.listDir(root, dir)).map((e) => e.path));
+      const gone = paths.filter((p) => !still.has(p));
+      forgetGone({ keys: [], folders: gone.map((p) => storedPath(root, p)) });
+      if (gone.length < paths.length) s.toast(stoppedLine(gone.length, paths.length, "deleted"), "warn");
       s.set({ allStale: true, albumsLoaded: false });
       await load();
     } catch (e) {
@@ -316,6 +357,7 @@ export function Files() {
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
+    // del reads only what is listed here (and load, made from root and dir).
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [entries, selected, dir, root, s]);
 
@@ -590,17 +632,7 @@ export function Files() {
               renameTo={renameTo}
               setRenameTo={setRenameTo}
               commitRename={async () => {
-                if (!root) return;
-                try {
-                  const renamed = await api.fsRename(root, x.path, renameTo);
-                  s.relocatePaths([[x.path, renamed]]);
-                  sayIfDateNamed(root, renamed, x.isDir);
-                  setRenaming(null);
-                  s.set({ allStale: true, albumsLoaded: false });
-                  await load();
-                } catch (err) {
-                  s.toast(String(err), "error");
-                }
+                await rename(x);
               }}
               cancelRename={() => setRenaming(null)}
             />
@@ -635,17 +667,7 @@ export function Files() {
                     className="grow row"
                     onSubmit={async (e) => {
                       e.preventDefault();
-                      if (!root) return;
-                      try {
-                        const renamed = await api.fsRename(root, x.path, renameTo);
-                        s.relocatePaths([[x.path, renamed]]);
-                        sayIfDateNamed(root, renamed, x.isDir);
-                        setRenaming(null);
-                        s.set({ allStale: true, albumsLoaded: false });
-                        await load();
-                      } catch (err) {
-                        s.toast(String(err), "error");
-                      }
+                      await rename(x);
                     }}
                   >
                     <input className="input grow" autoFocus value={renameTo} onChange={(e) => setRenameTo(e.target.value)} onKeyDown={(e) => e.key === "Escape" && setRenaming(null)} />
@@ -748,7 +770,7 @@ function FileTile(props: {
     return () => {
       alive = false;
     };
-  }, [visible, kind, x.path, x.encrypted, x.modified]);
+  }, [visible, kind, x.path, x.vaultId, x.modified]);
 
   const Glyph = x.isDir ? Folder : kind === "video" ? FilmStrip : /\.(mp3|wav|flac|m4a|aac|ogg)$/i.test(x.name) ? FileAudio : /\.(pdf)$/i.test(x.name) ? FilePdf : /\.(zip|rar|7z|gz|tar|dmg)$/i.test(x.name) ? FileZip : /\.(json|xml|js|ts|py|rs|html|css|sh|yml|yaml|toml)$/i.test(x.name) ? FileCode : /\.(txt|md|rtf|csv|log)$/i.test(x.name) ? FileText : FileIcon;
 
