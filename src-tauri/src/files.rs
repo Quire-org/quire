@@ -444,7 +444,8 @@ mod tests {
             std::fs::remove_file(root.join(f)).unwrap();
         }
         let vs: VaultLock = RwLock::new(Some(v));
-        let s = |p: &str| root.join(p).to_string_lossy().into_owned();
+        // Joined a part at a time, as the code joins them: "Keep/c.jpg" whole would keep its "/" on Windows.
+        let s = |p: &str| p.split('/').fold(root.clone(), |at, part| at.join(part)).to_string_lossy().into_owned();
         let out = move_paths(&vs, &root, &[s("c.jpg"), s("Trip"), s("d.jpg")], "Keep", &jobctl::none(), |_, _, _| {}).unwrap();
         assert_eq!(out, [s("Keep/c.jpg"), s("Keep/Trip"), s("Keep/d.jpg")]);
         let read = |p: &str| with_ctx_read(&vs, &root, |ctx| ctx.read_all(&root.join(p)));
