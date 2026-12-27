@@ -349,6 +349,12 @@ impl<'a> Ctx<'a> {
         p.strip_prefix(&self.root).ok().map(|r| media::rel_key(Path::new(""), r))
     }
 
+    /// Whether a path is in the opened folder (and so may be in its vault): a sort target or album
+    /// folder the library keeps elsewhere is not.
+    pub fn in_root(&self, p: &Path) -> bool {
+        self.rel(p).is_some()
+    }
+
     /// Vault entry id for a logical path, when it is encrypted.
     pub fn vault_id(&self, p: &Path) -> Option<String> {
         let v = self.vault.as_deref()?;
@@ -364,8 +370,11 @@ impl<'a> Ctx<'a> {
         // Files changed in place under the opened folder are noticed from here on.
         crate::listing::watch(&self.root);
         let mut out = media::walk_files(dir, exclude);
-        if let Some(v) = self.vault.as_deref() {
-            let dir_rel = self.rel(dir).unwrap_or_default();
+        // A folder outside the library (a sort target kept elsewhere) holds nothing of the vault: taken
+        // for its top, it would list every encrypted file a second time.
+        if let Some(v) = self.vault.as_deref()
+            && let Some(dir_rel) = self.rel(dir)
+        {
             let prefix = if dir_rel.is_empty() { String::new() } else { format!("{dir_rel}/") };
             let ex_rels: Vec<String> = exclude.iter().filter_map(|e| self.rel(e)).map(|r| format!("{r}/")).collect();
             for e in v.entries_under(&prefix) {
@@ -468,8 +477,10 @@ impl<'a> Ctx<'a> {
                     .collect()
             })
             .unwrap_or_default();
-        if let Some(v) = self.vault.as_deref() {
-            let dir_rel = self.rel(dir).unwrap_or_default();
+        // None of the vault's folders are in a folder outside the library (see `list_files`).
+        if let Some(v) = self.vault.as_deref()
+            && let Some(dir_rel) = self.rel(dir)
+        {
             let prefix = if dir_rel.is_empty() { String::new() } else { format!("{dir_rel}/") };
             for e in v.entries_under(&prefix) {
                 if let Some(rest) = e.rel.strip_prefix(&prefix)
@@ -515,11 +526,31 @@ impl<'a> Ctx<'a> {
         if src == dst {
             return Ok(());
         }
-        if let (Some(from), Some(to)) = (self.rel(src), self.rel(dst))
-            && let Some(v) = self.vault.as_deref_mut()
-                && v.entry_by_rel(&from).is_some() {
-                    return v.rename(&from, &to);
+        let (from, to) = (self.rel(src), self.rel(dst));
+        if let Some(v) = self.vault.as_deref_mut() {
+            match (from, to) {
+                (Some(from), Some(to)) if v.entry_by_rel(&from).is_some() => return v.rename(&from, &to),
+                // Out of the library's folder (a sort target kept elsewhere, which the vault doesn't
+                // reach): decrypted there as a plain file, written whole and brought to the disk, and
+                // only then taken out of the vault. A vault entry that can't go takes the copy back.
+                (Some(from), None) if v.entry_by_rel(&from).is_some() => {
+                    let id = v.entry_by_rel(&from).map(|e| e.id.clone()).unwrap_or_default();
+                    v.export(&id, dst)?;
+                    return v.remove(&from).inspect_err(|_| {
+                        let _ = fs::remove_file(dst);
+                    });
                 }
+                // Into it from outside (back from such a target, an Undo): encrypted as it comes in, as
+                // an import is, never left in the clear beside the vault; the plain file goes after.
+                (None, Some(to)) if src.is_file() => {
+                    v.add_file(src, &to)?;
+                    return fs::remove_file(src).map_err(|e| format!("remove {}: {e}", src.display())).inspect_err(|_| {
+                        let _ = v.remove(&to);
+                    });
+                }
+                _ => {}
+            }
+        }
         if let Some(p) = dst.parent() {
             fs::create_dir_all(p).map_err(|e| format!("create {}: {e}", p.display()))?;
         }
@@ -536,9 +567,11 @@ impl<'a> Ctx<'a> {
         fs::remove_file(p).map_err(|e| format!("remove {}: {e}", p.display()))
     }
 
-    /// Move a whole folder (disk part and vault part). Copied onto another drive, it is paused and
-    /// stopped with `ctl` between files (stopped: "stopped", and nothing moved).
-    pub fn move_dir(&mut self, dir: &Path, dest_dir: &Path, ctl: &crate::jobctl::Control) -> Result<PathBuf, String> {
+    /// A whole folder moving into `dest_dir` (see `files::move_folder`), its first step: a free name
+    /// for it there, on the drive and in the vault, and the folder on the drive renamed to it. Onto
+    /// another drive, where it has to be copied, the name is only taken (an empty folder, so no other
+    /// move picks it meanwhile) and `true` comes back: the copy is the caller's, made holding nothing.
+    pub fn move_dir_start(&self, dir: &Path, dest_dir: &Path) -> Result<(PathBuf, bool), String> {
         let _one_at_a_time = moves_lock();
         let name = dir.file_name().ok_or("folder has no name")?.to_string_lossy().into_owned();
         let mut target = dest_dir.join(&name);
@@ -547,25 +580,32 @@ impl<'a> Ctx<'a> {
             target = dest_dir.join(format!("{name} ({n})"));
             n += 1;
         }
-        if dir.is_dir() {
-            fs::create_dir_all(dest_dir).map_err(|e| e.to_string())?;
-            crate::albums::move_dir_to(dir, &target, ctl)?;
+        if !dir.is_dir() {
+            return Ok((target, false));
         }
-        if let (Some(from), Some(to)) = (self.rel(dir), self.rel(&target))
-            && let Some(v) = self.vault.as_deref_mut() {
-                v.rename_prefix(&from, &to)?;
-            }
-        Ok(target)
+        fs::create_dir_all(dest_dir).map_err(|e| e.to_string())?;
+        crate::albums::rename_or_take(dir, &target).map(|copy| (target, copy))
+    }
+
+    /// A whole folder moved, its last step: what the vault holds of it follows it.
+    pub fn move_dir_end(&mut self, dir: &Path, target: &Path) -> Result<(), String> {
+        if let (Some(from), Some(to)) = (self.rel(dir), self.rel(target))
+            && let Some(v) = self.vault.as_deref_mut()
+        {
+            v.rename_prefix(&from, &to)?;
+        }
+        Ok(())
     }
 
     /// Rename a folder in place (disk part and vault part). A new name differing only in letter case
-    /// is the same folder on a drive that doesn't tell case apart, not another one in the way.
+    /// is the same folder on a drive that doesn't tell case apart, not another one in the way. A name
+    /// taken on the drive or in the vault is refused: the two folders would quietly become one.
     pub fn rename_dir(&mut self, from: &Path, to: &Path) -> Result<(), String> {
         let _one_at_a_time = moves_lock();
+        if from != to && ((to.exists() && !same_entry(from, to)) || self.taken_in_vault(to)) {
+            return Err(format!("{} already exists", to.display()));
+        }
         if from.is_dir() {
-            if to.exists() && !same_entry(from, to) {
-                return Err(format!("{} already exists", to.display()));
-            }
             fs::rename(from, to).map_err(|e| format!("rename {}: {e}", from.display()))?;
         }
         if let (Some(f), Some(t)) = (self.rel(from), self.rel(to))
@@ -573,6 +613,13 @@ impl<'a> Ctx<'a> {
                 v.rename_prefix(&f, &t)?;
             }
         Ok(())
+    }
+
+    /// Whether a name is taken in the vault: a file there by that name, or a folder with files in it.
+    fn taken_in_vault(&self, p: &Path) -> bool {
+        let (Some(v), Some(rel)) = (self.vault.as_deref(), self.rel(p)) else { return false };
+        let prefix = format!("{rel}/");
+        v.entry_by_rel(&rel).is_some() || v.entries_under(&prefix).next().is_some()
     }
 
     /// A file's size and modified time (ms), on disk or in the vault.
@@ -604,7 +651,7 @@ impl<'a> Ctx<'a> {
     }
 
     /// A file's size, and a way to read it at any offset (decrypted when needed).
-    fn reader(&self, p: &Path) -> Result<Reader<'_>, String> {
+    pub(crate) fn reader(&self, p: &Path) -> Result<Reader<'_>, String> {
         if let Some(id) = self.vault_id(p) {
             let v = self.vault.as_deref().unwrap();
             let size = v.entry_by_id(&id).map(|e| e.size).unwrap_or(0);
@@ -855,6 +902,97 @@ mod tests {
         assert_eq!(ctx.keep_empty_dirs().unwrap(), 0);
         drop(ctx);
         fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_folder_outside_the_library_shows_nothing_of_its_vault() {
+        let base = std::env::temp_dir().join(format!("ms-outside-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let (root, target) = (base.join("lib"), base.join("Elsewhere"));
+        fs::create_dir_all(root.join("Trip")).unwrap();
+        fs::create_dir_all(&target).unwrap();
+        fs::write(root.join("Trip/a.jpg"), b"aaaa").unwrap();
+        fs::write(target.join("b.jpg"), b"bb").unwrap();
+        let mut v = Vault::create(&root, "passphrase-123").unwrap();
+        v.add_file(&root.join("Trip/a.jpg"), "Trip/a.jpg").unwrap();
+        fs::remove_file(root.join("Trip/a.jpg")).unwrap();
+        let ctx = Ctx::new(&root, Some(&mut v));
+        // Only what is on the drive there: not the vault's files and folders again.
+        assert_eq!(ctx.list_files(&target, &[]).into_iter().map(|f| f.path).collect::<Vec<_>>(), vec![target.join("b.jpg")]);
+        assert!(ctx.subdirs(&target).is_empty());
+        assert_eq!(ctx.scan(&target, &[]).len(), 1);
+        // The library's own folder still has them.
+        assert_eq!(ctx.list_files(&root, &[]).len(), 1);
+        assert_eq!(ctx.subdirs(&root), vec![root.join("Trip")]);
+        drop(ctx);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn an_encrypted_picture_sorted_outside_the_library_comes_out_plain_and_goes_back_in_sealed() {
+        let base = std::env::temp_dir().join(format!("ms-sort-outside-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let (root, target) = (base.join("lib"), base.join("Elsewhere"));
+        fs::create_dir_all(root.join("DCIM")).unwrap();
+        fs::create_dir_all(&target).unwrap();
+        fs::write(root.join("DCIM/a.jpg"), b"jpeg of a").unwrap();
+        fs::write(root.join("DCIM/a.cr2"), b"raw of a").unwrap();
+        let when = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        fs::File::options().write(true).open(root.join("DCIM/a.jpg")).unwrap().set_modified(when).unwrap();
+        let mut v = Vault::create(&root, "passphrase-123").unwrap();
+        for f in ["DCIM/a.jpg", "DCIM/a.cr2"] {
+            v.add_file(&root.join(f), f).unwrap();
+            fs::remove_file(root.join(f)).unwrap();
+        }
+        let mut ctx = Ctx::new(&root, Some(&mut v));
+        let pair = [root.join("DCIM/a.jpg"), root.join("DCIM/a.cr2")];
+        // Out: plain files there, with their own time, and gone from the vault.
+        let out = ctx.move_group(&pair, &target).unwrap();
+        assert_eq!(out, [target.join("a.jpg"), target.join("a.cr2")]);
+        assert_eq!(fs::read(target.join("a.jpg")).unwrap(), b"jpeg of a");
+        assert_eq!(fs::read(target.join("a.cr2")).unwrap(), b"raw of a");
+        assert_eq!(fs::metadata(target.join("a.jpg")).unwrap().modified().unwrap(), when);
+        assert!(ctx.vault.as_deref().unwrap().entries().is_empty());
+        assert!(fs::read_dir(&target).unwrap().count() == 2, "no part file left");
+        // Back in (an Undo): sealed again, nothing of it in the clear in the library or left outside.
+        assert_eq!(ctx.move_group(&out, &root.join("DCIM")).unwrap(), pair);
+        assert!(ctx.vault_id(&pair[0]).is_some() && ctx.vault_id(&pair[1]).is_some());
+        assert_eq!(ctx.read_all(&pair[0]).unwrap(), b"jpeg of a");
+        assert!(!pair[0].exists() && !pair[1].exists() && fs::read_dir(&target).unwrap().count() == 0);
+        drop(ctx);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn a_folder_is_not_renamed_onto_one_the_vault_has() {
+        let root = std::env::temp_dir().join(format!("ms-renamevault-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("A")).unwrap();
+        fs::create_dir_all(root.join("B")).unwrap();
+        fs::write(root.join("A/a.jpg"), b"a").unwrap();
+        fs::write(root.join("B/b.jpg"), b"b").unwrap();
+        fs::create_dir_all(root.join("Plain")).unwrap();
+        let mut v = Vault::create(&root, "passphrase-123").unwrap();
+        for (f, rel) in [("A/a.jpg", "A/a.jpg"), ("B/b.jpg", "B/b.jpg")] {
+            v.add_file(&root.join(f), rel).unwrap();
+        }
+        fs::remove_dir_all(root.join("A")).unwrap();
+        fs::remove_dir_all(root.join("B")).unwrap();
+        let mut ctx = Ctx::new(&root, Some(&mut v));
+        // Encrypted onto encrypted, and encrypted onto a plain folder on the drive: refused, nothing moved.
+        assert!(ctx.rename_dir(&root.join("A"), &root.join("B")).is_err());
+        assert!(ctx.rename_dir(&root.join("A"), &root.join("Plain")).is_err());
+        assert!(ctx.vault_id(&root.join("A/a.jpg")).is_some());
+        // Onto a free name, and back by letter case only: fine.
+        ctx.rename_dir(&root.join("A"), &root.join("C")).unwrap();
+        ctx.rename_dir(&root.join("C"), &root.join("c")).unwrap();
+        assert!(ctx.vault_id(&root.join("c/a.jpg")).is_some());
+        // Album names put right the same way skip one the vault has.
+        let plan = [crate::albums::Rename { from: root.join("c").to_string_lossy().into_owned(), to: root.join("B").to_string_lossy().into_owned(), from_key: "c".into(), to_key: "B".into() }];
+        assert!(crate::albums::rename_apply(&mut ctx, &plan).is_empty());
+        assert!(ctx.vault_id(&root.join("c/a.jpg")).is_some() && ctx.vault_id(&root.join("B/b.jpg")).is_some());
+        drop(ctx);
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

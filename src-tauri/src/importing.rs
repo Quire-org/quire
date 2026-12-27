@@ -136,9 +136,10 @@ pub(crate) fn import_all(vs: &VaultLock, root: PathBuf, items: Vec<ImportItem>, 
         }
         let dest_dir = library::lexical(&resolve(&root, &it.dest));
         // Moved when it is in the library already (judged with `..` taken out: never a file from
-        // outside it), else copied.
+        // outside it, and nothing hidden there, as the vault or the originals kept for Revert), else
+        // copied.
         let placed = if library::inside(&root, &src) && !staged::is_staged(&src) {
-            with_ctx(vs, &root, |ctx| ctx.not_beside_a_locked_vault().and_then(|_| ctx.move_group(&[library::lexical(&src)], &dest_dir))).map(|v| v[0].clone())
+            library::movable(&root, &src).and_then(|src| with_ctx(vs, &root, |ctx| ctx.not_beside_a_locked_vault().and_then(|_| ctx.move_group(&[src], &dest_dir)))).map(|v| v[0].clone())
         } else {
             let group: Vec<PathBuf> = items[i..].iter().filter(|o| library::lexical(&resolve(&root, &o.dest)) == dest_dir).map(|o| PathBuf::from(&o.src)).filter(|o| o.parent() == src.parent() && stem_of(o) == stem_of(&src)).collect();
             let key = (src.parent().map(Path::to_path_buf).unwrap_or_default(), stem_of(&src), dest_dir.clone());
@@ -193,11 +194,13 @@ pub(crate) fn copy_in(vs: &VaultLock, root: &Path, src: &Path, dest_dir: &Path, 
         };
         (dest_dir.join(ops::with_suffix(&target, k)), k)
     };
-    let vaulted = vs.read().unwrap_or_else(|p| p.into_inner()).as_ref().is_some_and(|v| v.root == root);
-    if !vaulted && vault::exists(root) {
+    let open = vs.read().unwrap_or_else(|p| p.into_inner()).as_ref().is_some_and(|v| v.root == root);
+    if !open && vault::exists(root) {
         return Err(fsx::LOCKED.into());
     }
-    if vaulted {
+    // Into the vault only in the library's own folder: a sort target kept elsewhere takes it plain, as
+    // everything there is (sealed under a name outside the library, it would be lost from sight).
+    if open && library::inside(root, dest_dir) {
         let sealed = {
             let g = vs.read().unwrap_or_else(|p| p.into_inner());
             let v = g.as_ref().filter(|v| v.root == root).ok_or(fsx::LOCKED)?;
@@ -250,4 +253,30 @@ pub(crate) fn copy_plain(src: &Path, t: &Path) -> Result<(), String> {
         let _ = f.set_modified(m);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::RwLock;
+
+    #[test]
+    fn an_import_into_a_place_outside_the_library_stays_plain_there() {
+        let base = std::env::temp_dir().join(format!("ms-import-outside-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (root, target, card) = (base.join("lib"), base.join("Elsewhere"), base.join("card"));
+        for d in [&root, &target, &card] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        std::fs::write(card.join("a.jpg"), b"aaaa").unwrap();
+        let vs: VaultLock = RwLock::new(Some(vault::Vault::create(&root, "passphrase-123").unwrap()));
+        let (at, _) = copy_in(&vs, &root, &card.join("a.jpg"), &target, &[], None).unwrap();
+        assert_eq!(at, target.join("a.jpg"));
+        assert_eq!(std::fs::read(&at).unwrap(), b"aaaa");
+        assert!(vs.read().unwrap().as_ref().unwrap().entries().is_empty(), "nothing sealed under a name outside the library");
+        // In the library's own folder: sealed, as before.
+        let (inside, _) = copy_in(&vs, &root, &card.join("a.jpg"), &root.join("In"), &[], None).unwrap();
+        assert!(!inside.exists() && vs.read().unwrap().as_ref().unwrap().entry_by_rel("In/a.jpg").is_some());
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }

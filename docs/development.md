@@ -158,7 +158,7 @@ src-tauri/src/                The backend: Tauri commands and what they work on
   pluginweb.rs   A plugin's windows onto a site: sign-in, browser check, reading pages
   downloads.rs   Find's downloads and the pictures fetched for a plugin
   enginecmds.rs  Commands for the local engine: a plugin's run, hardware, the models
-  protocols.rs   What thumb:// and vault:// answer, and that only the app's own window may ask
+  protocols.rs   What thumb://, media:// and vault:// answer, and that only the app's own window may ask
   assets.rs      Which folders the window may load pictures from directly
   jobs.rs        Backend jobs as Activity sees them: the control a command runs under, batches
   dpapi.rs       Windows only: sealing a secret to the user's account

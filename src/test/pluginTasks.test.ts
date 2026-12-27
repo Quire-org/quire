@@ -2,7 +2,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { Album, MediaItem } from "../lib/types";
 import type { PluginInfo } from "../plugins/types";
 
-const calls = vi.hoisted(() => ({ scan: [] as string[], read: [] as string[], cancels: 0, finishRun: null as null | (() => void) }));
+const calls = vi.hoisted(() => ({ scan: [] as string[], read: [] as string[], runs: [] as string[], stops: [] as string[], finishRun: null as null | (() => void) }));
 
 const page = (name: string): MediaItem =>
   ({ key: `Albums/Book/${name}.png`, primary: `/vol/Albums/Book/${name}.png`, files: [`/vol/Albums/Book/${name}.png`], kind: "image", name, dir: "Albums/Book", size: 1, modified: 0, hasRaw: false, hasVideo: false }) as MediaItem;
@@ -13,8 +13,12 @@ vi.mock("../lib/api", () => ({
       calls.scan.push(dir);
       return [page("10"), page("2"), page("1")];
     }),
-    pluginEngineRun: vi.fn(() => new Promise((resolve) => (calls.finishRun = () => resolve({ pngBase64: null, width: 0, height: 0, result: null, seconds: 0 })))),
-    engineCancel: vi.fn(async () => void (calls.cancels += 1)),
+    pluginEngineRun: vi.fn((_id: string, _root: string, _path: string, _options: unknown, job: string) => {
+      calls.runs.push(job);
+      return new Promise((resolve) => (calls.finishRun = () => resolve({ pngBase64: null, width: 0, height: 0, result: null, seconds: 0 })));
+    }),
+    pluginEngineStop: vi.fn(async (job: string) => void calls.stops.push(job)),
+    pluginSettingsGet: vi.fn(async () => ({})),
     readMediaImage: vi.fn(async (_root: string, path: string) => {
       calls.read.push(path);
       return new ArrayBuffer(4);
@@ -24,8 +28,9 @@ vi.mock("../lib/api", () => ({
   mediaUrl: (i: { primary: string }) => "file://" + i.primary,
 }));
 vi.mock("@tauri-apps/api/core", () => ({ convertFileSrc: (p: string) => p, invoke: vi.fn() }));
+vi.mock("@tauri-apps/api/app", () => ({ getVersion: vi.fn(async () => "1.1.0") }));
 
-const { dispatch, cancelTask, pauseTask, registerFrame } = await import("../plugins/host");
+const { dispatch, cancelTask, pauseTask, registerFrame, sendInit } = await import("../plugins/host");
 const { useStore } = await import("../store");
 const { usePlugins } = await import("../plugins/store");
 
@@ -63,6 +68,17 @@ describe("album pages", () => {
 
   it("refuses albums it doesn't know", async () => {
     await expect(dispatch(plugin(["media:read"]), "media.album", { albumKey: "Albums/Nope" })).rejects.toThrow(/unknown album/);
+  });
+});
+
+describe("a plugin starting", () => {
+  it("is told the app's real version", async () => {
+    const posted: { type: string; info?: { appVersion: string } }[] = [];
+    registerFrame("demo", { contentWindow: { postMessage: (m: never) => posted.push(m) } } as unknown as HTMLIFrameElement);
+    usePlugins.setState({ list: [plugin([])] } as never);
+    await sendInit("demo");
+    expect(posted[0]).toMatchObject({ type: "init", info: { appVersion: "1.1.0" } });
+    registerFrame("demo", null);
   });
 });
 
@@ -122,14 +138,18 @@ describe("tasks", () => {
     await dispatch(p, "ui.progress", { id: "job", task: { label: "Cleaning", done: 0, total: 1 } });
     // Nothing of its own running: Cancel only tells the plugin.
     cancelTask("demo", "job");
-    expect(calls.cancels).toBe(0);
+    expect(calls.stops).toEqual([]);
+    // A run goes as a job of its own, and Cancel stops that job alone (not the engine, whoever is in it).
     const run = dispatch(p, "engine.run", { itemKey: "Albums/Book/run.png" });
+    await vi.waitFor(() => expect(calls.runs).toHaveLength(1));
+    cancelTask("other", "job");
+    expect(calls.stops).toEqual([]);
     cancelTask("demo", "job");
-    expect(calls.cancels).toBe(1);
+    expect(calls.stops).toEqual(calls.runs);
     calls.finishRun!();
     await run;
     cancelTask("demo", "job");
-    expect(calls.cancels).toBe(1);
+    expect(calls.stops).toHaveLength(1);
   });
 
   it("pauses a job the plugin says can pause, and says why for one that can't", async () => {

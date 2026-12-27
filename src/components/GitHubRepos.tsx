@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { GithubLogo, LockKey } from "@phosphor-icons/react";
 import { api, type GitHubRepo } from "../lib/api";
 import { isSource, offeredRepos } from "../lib/githubRepos";
+import { afterGitHubError } from "./GitHubSignIn";
 
 /** How long after the last key GitHub is asked (its search allows a few a minute), and how many are listed. */
 const SEARCH_AFTER_MS = 400;
@@ -22,6 +23,7 @@ export function GitHubRepos({ typed, disabled, onPick }: { typed: string; disabl
     api.githubMyRepos().then(setMine, (e) => {
       setMine([]);
       setProblem(String(e));
+      afterGitHubError(e);
     });
   }, []);
   useEffect(() => {
@@ -36,6 +38,7 @@ export function GitHubRepos({ typed, disabled, onPick }: { typed: string; disabl
         },
         (e) => {
           if (!stale) setProblem(String(e));
+          afterGitHubError(e);
         },
       );
     }, SEARCH_AFTER_MS);

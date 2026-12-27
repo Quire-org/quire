@@ -120,8 +120,9 @@ pub fn plan(src: &Path, dest: &Path, skip_trash: Option<&Path>) -> Result<Plan, 
     // Unless it is under a folder of the source that couldn't be read: it may well be there still.
     let mut leftovers: Vec<&FileEntry> = in_backup.into_values().filter(|b| !under_any(&b.rel, &unread_source)).collect();
     for f in missing {
-        let name = Path::new(&f.rel).file_name().map(|n| n.to_os_string());
-        let found = leftovers.iter().position(|b| b.size == f.size && same_time(b.mtime, f.mtime) && Path::new(&b.rel).file_name().map(|n| n.to_os_string()) == name);
+        // The same name, or one renamed by letter case only.
+        let name = Path::new(&f.rel).file_name().map(|n| n.to_string_lossy().to_lowercase());
+        let found = leftovers.iter().position(|b| b.size == f.size && same_time(b.mtime, f.mtime) && Path::new(&b.rel).file_name().map(|n| n.to_string_lossy().to_lowercase()) == name);
         match found {
             Some(i) => {
                 let b = leftovers.remove(i);
@@ -133,7 +134,21 @@ pub fn plan(src: &Path, dest: &Path, skip_trash: Option<&Path>) -> Result<Plan, 
             }
         }
     }
-    p.extra = leftovers.into_iter().cloned().collect();
+    // A name in the backup that differs from one in the source only in letter case is that very file
+    // on a backup drive that doesn't tell case apart (exFAT, APFS as formatted by default; a file or a
+    // folder renamed by case only): never an extra, or a mirror run would delete what it just copied
+    // there. It takes the source's name, and a copy (when it changed) goes over it after.
+    let by_case: HashMap<String, &str> = source.iter().map(|f| (f.rel.to_lowercase(), f.rel.as_str())).collect();
+    for b in leftovers {
+        match by_case.get(&b.rel.to_lowercase()) {
+            Some(s) if crate::fsx::same_entry(&dest.join(&b.rel), &dest.join(s)) => {
+                if !p.moves.iter().any(|(_, to)| to == s) {
+                    p.moves.push((b.rel.clone(), s.to_string()));
+                }
+            }
+            _ => p.extra.push(b.clone()),
+        }
+    }
     p.copy.sort_by(|a, b| a.rel.cmp(&b.rel));
     p.update.sort_by(|a, b| a.rel.cmp(&b.rel));
     p.extra.sort_by(|a, b| a.rel.cmp(&b.rel));
@@ -221,6 +236,7 @@ pub fn run(src: &Path, dest: &Path, plan: &Plan, mirror: bool, verify: bool, ctl
             break;
         }
         let (a, b) = (dest.join(from), dest.join(to));
+        follow_folder_case(dest, from, to);
         if let Some(parent) = b.parent() {
             let _ = fs::create_dir_all(parent);
         }
@@ -286,6 +302,25 @@ pub fn run(src: &Path, dest: &Path, plan: &Plan, mirror: bool, verify: bool, ctl
     report("done", "", done_files, out.bytes, out.errors.len(), true, &mut progress);
     out.millis = start.elapsed().as_millis() as u64;
     out
+}
+
+/// A folder renamed by letter case only, on a backup drive that doesn't tell case apart: the folder in
+/// the backup takes the new name itself (moving the files in it can't change it, and the next plan
+/// would move them again).
+fn follow_folder_case(dest: &Path, from: &str, to: &str) {
+    let (mut old, mut new) = (dest.to_path_buf(), dest.to_path_buf());
+    let (from_dirs, to_dirs) = (Path::new(from).parent().unwrap_or(Path::new("")), Path::new(to).parent().unwrap_or(Path::new("")));
+    for (a, b) in from_dirs.components().zip(to_dirs.components()) {
+        let (a, b) = (a.as_os_str().to_string_lossy(), b.as_os_str().to_string_lossy());
+        if a.to_lowercase() != b.to_lowercase() {
+            return;
+        }
+        old.push(a.as_ref());
+        new.push(b.as_ref());
+        if a != b && crate::fsx::same_entry(&old, &new) && fs::rename(&old, &new).is_ok() {
+            old.clone_from(&new);
+        }
+    }
 }
 
 fn prune_empty_dirs(dir: &Path) {
@@ -396,6 +431,43 @@ mod tests {
         }
         assert!(!dst.join("a.jpg").exists());
         assert_eq!(fs::read(base.join("elsewhere.jpg")).unwrap(), b"keep");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn a_mirror_keeps_files_and_folders_renamed_only_in_letter_case() {
+        let base = std::env::temp_dir().join(format!("ms-backup-case-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let (src, dst) = (base.join("card"), base.join("backup"));
+        // Renamed by case alone; a folder renamed by case with a file in it changed; one truly gone.
+        write(src.join("photo.jpg"), b"pppp", 1_700_000_000);
+        write(src.join("trip/a.jpg"), b"new a", 1_700_000_500);
+        write(dst.join("photo.JPG"), b"pppp", 1_700_000_000);
+        write(dst.join("Trip/a.jpg"), b"old", 1_700_000_000);
+        write(dst.join("gone.jpg"), b"g", 1_700_000_000);
+        // Whether the drive here tells case apart: the test holds either way.
+        let folds_case = dst.join("PHOTO.JPG").exists();
+        let rels = |v: &[FileEntry]| v.iter().map(|f| f.rel.clone()).collect::<Vec<_>>();
+        let pair = |a: &str, b: &str| (a.to_string(), b.to_string());
+        let p = plan(&src, &dst, None).unwrap();
+        assert_eq!(rels(&p.copy), ["trip/a.jpg"]);
+        if folds_case {
+            // Trip/a.jpg is the very file the copy goes to: renamed to the source's name, never an extra.
+            assert_eq!(p.moves, vec![pair("photo.JPG", "photo.jpg"), pair("Trip/a.jpg", "trip/a.jpg")]);
+            assert_eq!(rels(&p.extra), ["gone.jpg"]);
+        } else {
+            assert_eq!(p.moves, vec![pair("photo.JPG", "photo.jpg")]);
+            assert_eq!(rels(&p.extra), ["Trip/a.jpg", "gone.jpg"]);
+        }
+        let out = run(&src, &dst, &p, true, false, &crate::jobctl::Control::default(), |_| {});
+        assert!(out.errors.is_empty(), "{:?}", out.errors);
+        assert_eq!(fs::read(dst.join("photo.jpg")).unwrap(), b"pppp");
+        assert_eq!(fs::read(dst.join("trip/a.jpg")).unwrap(), b"new a");
+        assert!(!dst.join("gone.jpg").exists());
+        // The backup's names are the source's now, folders too: nothing more to do.
+        let again = plan(&src, &dst, None).unwrap();
+        assert!(again.copy.is_empty() && again.update.is_empty() && again.moves.is_empty() && again.extra.is_empty(), "{again:?}");
+        assert_eq!(again.unchanged, 2);
         let _ = fs::remove_dir_all(&base);
     }
 

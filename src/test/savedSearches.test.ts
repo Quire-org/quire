@@ -30,13 +30,18 @@ const view = (query: string) => ({ section: "search", query, option: "new", auth
 
 describe("what is new in a saved search", () => {
   it("is what came after the newest work it showed, by the number its id ends with", () => {
-    expect(idNumber("site.example/1234")).toBe(1234);
+    expect(idNumber("site.example/1234")).toBe("1234");
+    expect(idNumber("007")).toBe("7");
     expect(idNumber("abc")).toBeNull();
     expect(newer("site.example/120", "site.example/99")).toBe(true);
     expect(newer("98", "99")).toBe(false);
     expect(newer("anything", null)).toBe(true);
     expect(newer("abc", "99")).toBe(false);
     expect(newestOf(["5", "12", "7"], "9")).toBe("12");
+    // Past what a number holds exactly: one apart still counts.
+    expect(newer("1234567890123456790", "1234567890123456789")).toBe(true);
+    expect(newer("1234567890123456789", "1234567890123456790")).toBe(false);
+    expect(newer("10000000000000000000", "9999999999999999999")).toBe(true);
     expect(freshIn(["12", "11", "10", "9"], "9", new Set(["11"]))).toBe(2);
   });
 

@@ -50,6 +50,18 @@ struct Header {
     recovery_wrapped: Option<String>,
 }
 
+/// What a wrong passphrase or recovery code says as a vault is unlocked (counted as wrong tries).
+pub const WRONG_PASSPHRASE: &str = "wrong passphrase";
+pub const WRONG_CODE: &str = "recovery code is wrong";
+
+/// A new passphrase long enough, asked before anything else is (a Touch ID prompt, say).
+pub fn check_new_passphrase(new: &str) -> Result<(), String> {
+    if new.chars().count() < 12 {
+        return Err("use a passphrase of at least 12 characters".into());
+    }
+    Ok(())
+}
+
 /// Crockford base32 without the ambiguous letters; 32 chars = 160 bits.
 const CODE_ALPHABET: &[u8] = b"ABCDEFGHJKMNPQRSTVWXYZ0123456789";
 
@@ -423,22 +435,39 @@ impl Vault {
 
     /// Unlock with the recovery code instead of the passphrase.
     pub fn unlock_with_recovery(root: &Path, code: &str) -> Result<Vault, String> {
-        let header = Self::read_header(root)?;
-        let (Some(salt), Some(nonce), Some(wrapped)) = (&header.recovery_salt, &header.recovery_nonce, &header.recovery_wrapped) else {
-            return Err("this vault has no recovery code".into());
-        };
-        let kek = derive_kek(&normalize_code(code), &hex::decode(salt).map_err(|e| e.to_string())?, header.m_cost, header.t_cost, header.p_cost)?;
-        let key = unwrapped(&kek, &hex::decode(nonce).map_err(|e| e.to_string())?, &hex::decode(wrapped).map_err(|e| e.to_string())?, "recovery code is wrong")?;
+        let key = Self::recovery_key(root, code, WRONG_CODE)?;
         let mut v = Vault { root: root.to_path_buf(), key, index: Index::default(), by_rel: BTreeMap::new(), by_id: BTreeMap::new(), unsaved: false };
         v.load_index()?;
         Ok(v)
     }
 
-    /// Set a new passphrase without knowing the old one (after a recovery unlock).
-    pub fn reset_passphrase(&self, new: &str) -> Result<(), String> {
-        if new.chars().count() < 12 {
-            return Err("use a passphrase of at least 12 characters".into());
+    /// The data key the recovery code unwraps from the header, or `wrong`.
+    fn recovery_key(root: &Path, code: &str, wrong: &str) -> Result<DataKey, String> {
+        let header = Self::read_header(root)?;
+        let (Some(salt), Some(nonce), Some(wrapped)) = (&header.recovery_salt, &header.recovery_nonce, &header.recovery_wrapped) else {
+            return Err("this vault has no recovery code".into());
+        };
+        let kek = derive_kek(&normalize_code(code), &hex::decode(salt).map_err(|e| e.to_string())?, header.m_cost, header.t_cost, header.p_cost)?;
+        unwrapped(&kek, &hex::decode(nonce).map_err(|e| e.to_string())?, &hex::decode(wrapped).map_err(|e| e.to_string())?, wrong)
+    }
+
+    /// Whether the recovery code is this vault's, asked of the header alone (as `check_passphrase`).
+    pub fn check_recovery_code(&self, code: &str, wrong: &str) -> Result<(), String> {
+        if Self::recovery_key(&self.root, code, wrong)?.0 != self.key.0 {
+            return Err(wrong.to_string());
         }
+        Ok(())
+    }
+
+    /// Whether `key` is this vault's data key (one a device kept for quick unlock).
+    pub fn is_key(&self, key: &[u8; 32]) -> bool {
+        self.key.0 == *key
+    }
+
+    /// Set a new passphrase. Whoever asks has shown the vault is theirs first (see
+    /// `vaultcmds::after_proof`): the old passphrase, the recovery code or this device's key.
+    pub fn reset_passphrase(&self, new: &str) -> Result<(), String> {
+        check_new_passphrase(new)?;
         let mut header = Self::read_header(&self.root)?;
         let salt = random(16);
         let kek = derive_kek(new, &salt, header.m_cost, header.t_cost, header.p_cost)?;
@@ -451,7 +480,7 @@ impl Vault {
     }
 
     pub fn unlock(root: &Path, passphrase: &str) -> Result<Vault, String> {
-        let key = Self::passphrase_key(root, passphrase, "wrong passphrase")?;
+        let key = Self::passphrase_key(root, passphrase, WRONG_PASSPHRASE)?;
         let mut v = Vault { root: root.to_path_buf(), key, index: Index::default(), by_rel: BTreeMap::new(), by_id: BTreeMap::new(), unsaved: false };
         v.load_index()?;
         Ok(v)
@@ -488,22 +517,6 @@ impl Vault {
         let mut v = Vault { root: root.to_path_buf(), key: DataKey(key), index: Index::default(), by_rel: BTreeMap::new(), by_id: BTreeMap::new(), unsaved: false };
         v.load_index().map_err(|_| "stored key does not open this vault".to_string())?;
         Ok(v)
-    }
-
-    pub fn change_passphrase(&self, old: &str, new: &str) -> Result<(), String> {
-        if new.chars().count() < 12 {
-            return Err("use a passphrase of at least 12 characters".into());
-        }
-        self.check_passphrase(old, "current passphrase is wrong")?;
-        let mut header = Self::read_header(&self.root)?;
-        let new_salt = random(16);
-        let kek_new = derive_kek(new, &new_salt, header.m_cost, header.t_cost, header.p_cost)?;
-        let new_nonce = random(24);
-        let new_wrapped = cipher(&kek_new).encrypt(&new_nonce, self.key.0.as_slice(), &[]).map_err(|e| e.to_string())?;
-        header.salt = hex::encode(&new_salt);
-        header.wrap_nonce = hex::encode(&new_nonce);
-        header.wrapped_key = hex::encode(&new_wrapped);
-        Self::write_header(&self.root, &header)
     }
 
     /* ---------- index ---------- */
@@ -1184,7 +1197,8 @@ mod tests {
         assert_eq!(v2.read_meta("library").unwrap().unwrap(), b"{\"ratings\":{}}");
         assert!(fs::read(root.join(".vault/meta/library.enc")).unwrap().windows(7).all(|w| w != b"ratings"));
 
-        v2.change_passphrase("correct horse battery", "new passphrase!").unwrap();
+        v2.check_passphrase("correct horse battery", "wrong").unwrap();
+        v2.reset_passphrase("new passphrase!").unwrap();
         assert!(Vault::unlock(&root, "correct horse battery").is_err());
         assert!(Vault::unlock(&root, "new passphrase!").is_ok());
         let _ = fs::remove_dir_all(&root);
@@ -1203,6 +1217,9 @@ mod tests {
         let sloppy = code.to_lowercase().replace('-', "").replace('0', "o");
         let r = Vault::unlock_with_recovery(&root, &sloppy).unwrap();
         assert!(Vault::unlock_with_recovery(&root, "AAAA-BBBB-CCCC-DDDD-EEEE-FFFF-GGGG-HHHH").is_err());
+        r.check_recovery_code(&sloppy, "wrong").unwrap();
+        assert!(r.check_recovery_code("AAAA-BBBB-CCCC-DDDD-EEEE-FFFF-GGGG-HHHH", "wrong").is_err());
+        assert!(r.is_key(&r.data_key()) && !r.is_key(&[0; 32]));
         r.reset_passphrase("second passphrase").unwrap();
         assert!(Vault::unlock(&root, "first passphrase").is_err());
         assert!(Vault::unlock(&root, "second passphrase").is_ok());
@@ -1255,7 +1272,9 @@ mod tests {
         v.note_pending(s.id()).unwrap();
         assert_eq!(v.check_passphrase("not the passphrase", "wrong").unwrap_err(), "wrong");
         v.check_passphrase(pass, "wrong").unwrap();
-        v.change_passphrase(pass, "another long passphrase").unwrap();
+        let code = v.set_recovery_code().unwrap();
+        v.check_recovery_code(&code, "wrong").unwrap();
+        v.reset_passphrase("another long passphrase").unwrap();
         assert!(v.object_path(s.id()).exists(), "the waiting object is still there");
         let _ = fs::remove_dir_all(&root);
     }

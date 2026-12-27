@@ -92,14 +92,25 @@ async function savedAgain() {
   unsaved = false;
 }
 
+/** Once what was set before it is drawn on the screen. */
+const painted = () => new Promise<void>((done) => requestAnimationFrame(() => requestAnimationFrame(() => done())));
+
 export async function returnToScreen() {
   const st = useStore.getState();
+  // The vault locked as the app left: the lock goes up at once, before anything is asked, and the
+  // cover over the app (iOS keeps it on) comes off only once it is drawn, so the library never shows
+  // for a moment first. (Leaving puts it up too, when the page had time to hear of it then.)
+  const vaulted = !!st.root && !!st.vault?.exists;
+  if (vaulted) useLock.setState({ locked: true });
+  await painted();
+  void api.iosUncover().catch(() => {});
   if (unsaved) st.toast("Some changes weren't saved before the vault locked: saving them now", "warn");
-  if (st.root && st.vault?.exists) {
-    const vault = await api.vaultStatus(st.root).catch(() => null);
+  if (vaulted) {
+    const vault = await api.vaultStatus(st.root!).catch(() => null);
     if (vault) useStore.setState({ vault });
     // Not knowing is not knowing it is open: the lock asks for it, and jobs wait.
     if (!vault || !vault.unlocked) return useLock.setState({ locked: true, cameBack: true });
+    useLock.setState({ locked: false });
   }
   resumeJobs();
   await savedAgain();

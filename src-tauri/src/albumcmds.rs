@@ -38,6 +38,13 @@ pub(crate) async fn album_rename_apply(vs: VS<'_>, root: String, plan: Vec<album
     let vs = vs.share();
     blocking(move || {
         let root = PathBuf::from(root);
+        // Each a folder of the library renamed where it is: nothing hidden, nothing outside it, nowhere else.
+        for r in &plan {
+            let (from, to) = (library::movable(&root, Path::new(&r.from))?, library::movable(&root, Path::new(&r.to))?);
+            if from.parent() != to.parent() {
+                return Err(format!("{} is not a new name for {}", to.display(), from.display()));
+            }
+        }
         Ok(with_ctx(&vs, &root, |ctx| albums::rename_apply(ctx, &plan)))
     })
     .await

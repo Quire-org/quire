@@ -2357,6 +2357,25 @@ button.badge-button:hover {
 .viewer.hud-hidden .slide-progress {
   top: 0;
 }
+/* An album's last page with → pressed: "End", over the picture above the bottom bar. */
+.album-end {
+  position: absolute;
+  left: 50%;
+  bottom: calc(var(--hud-bottom-h, 130px) + 12px);
+  transform: translateX(-50%);
+  z-index: 11;
+  padding: 8px 14px;
+  background: var(--bg-2);
+  border: 1px solid var(--accent-2);
+  font-family: var(--font-mono);
+  font-size: 13px;
+  clip-path: var(--clip-btn);
+  pointer-events: none;
+  animation: toast-in 160ms ease-out;
+}
+.viewer.hud-hidden .album-end {
+  bottom: 16px;
+}
 @keyframes slide-progress {
   from {
     width: 0;
@@ -2382,6 +2401,59 @@ button.badge-button:hover {
   display: flex;
   flex-direction: column;
   gap: 6px;
+}
+/* How the owner shows it's them before a new passphrase or code: the choice, then what it needs typed. */
+.vault-proof {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin: 4px 0 10px;
+}
+.vault-proof .input {
+  flex-basis: 100%;
+}
+.vault-proof.compact {
+  align-self: stretch;
+  margin: 0;
+}
+/* The vault's log of who got in: a device, what and how, and when. */
+.vault-log {
+  list-style: none;
+  margin: 6px 0 8px;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  align-self: stretch;
+}
+.vault-log li {
+  display: grid;
+  grid-template-columns: auto 1fr auto;
+  align-items: start;
+  gap: 10px;
+  padding: 8px 0;
+  border-bottom: 1px solid var(--border);
+}
+.vault-log li:last-child {
+  border-bottom: 0;
+}
+.vault-log-icon {
+  color: var(--fg-dim);
+  font-size: 18px;
+  line-height: 1;
+  padding-top: 1px;
+}
+.vault-log-what {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+.vault-log-wrong {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: var(--warn);
 }
 
 /* ---------- Files ---------- */
@@ -8328,6 +8400,23 @@ button.source-pic:focus-visible {
 .find-preview.bare .find-strip {
   display: none;
 }
+/* With only the page showing: where the reading is, and picking it, in a corner over the page. */
+.find-reader-corner {
+  display: none;
+}
+.find-preview.bare .find-reader-corner {
+  position: absolute;
+  top: 12px;
+  right: 12px;
+  z-index: 3;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 4px 4px 10px;
+  background: var(--hud-bg);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+}
 .find-preview-side {
   display: flex;
   flex-direction: column;
@@ -8519,9 +8608,23 @@ button.source-pic:focus-visible {
 }
 .find-artist-head {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 14px;
   margin-bottom: 16px;
+}
+/* The name takes the room left and gives way (cut short) before the buttons, which wrap below when
+   even that isn't enough: a long name in the display face once ran under Follow. */
+.find-artist-head .find-artist-names {
+  flex: 1 1 12rem;
+}
+.find-artist-tabs {
+  margin-bottom: 14px;
+}
+.find-taken-out {
+  display: flex;
+  align-items: center;
+  gap: 6px;
 }
 .find-artist-head img {
   width: 56px;
@@ -9282,6 +9385,7 @@ button.source-pic:focus-visible {
 /* A work of an album platform, read as an album: the page (turned as the theme's book turns
    them), a bar saying where and which way, and its pages small, each kept or left out. */
 .find-reader {
+  position: relative;
   display: flex;
   flex-direction: column;
   height: 100%;
@@ -11384,4 +11488,144 @@ html.show-keys .home-block-head .kbd {
 }
 .home-stat-filter summary {
   cursor: pointer;
+}
+
+/* Bursts: shots a moment apart, to choose from (lib/bursts.ts). Sort's strip borrows the series strip's look. */
+.burst-row-shots {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  overflow-x: auto;
+}
+.burst-row-shots .series-mini {
+  width: 88px;
+  height: 88px;
+  cursor: default;
+}
+/* The picker: one frame large, the burst in a strip under it, over everything. */
+.burst-pick {
+  position: fixed;
+  inset: 0;
+  z-index: 90;
+  display: grid;
+  grid-template-rows: auto minmax(0, 1fr) auto auto;
+  background: var(--bg);
+}
+.burst-head,
+.burst-foot {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 10px 16px;
+  min-width: 0;
+}
+.burst-head {
+  border-bottom: 1px solid var(--border);
+}
+.burst-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--accent-2);
+  font-family: var(--font-display);
+  white-space: nowrap;
+}
+.burst-stage {
+  position: relative;
+  overflow: hidden;
+  cursor: zoom-in;
+  background: var(--bg-2);
+}
+.burst-stage.zoomed {
+  cursor: zoom-out;
+}
+.burst-stage img {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  user-select: none;
+  transition: transform var(--transition);
+}
+.burst-stage.zoomed img {
+  transition: none;
+}
+.burst-kept-mark {
+  position: absolute;
+  top: 12px;
+  left: 12px;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  border-radius: var(--radius);
+  background: var(--accent-2);
+  color: var(--accent-fg);
+  font-size: 13px;
+}
+.burst-zoom-hint {
+  position: absolute;
+  right: 12px;
+  bottom: 10px;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.burst-strip {
+  display: flex;
+  gap: 8px;
+  padding: 10px 16px;
+  overflow-x: auto;
+  border-top: 1px solid var(--border);
+}
+.burst-frame {
+  position: relative;
+  flex: none;
+  width: 96px;
+  height: 72px;
+  padding: 0;
+  overflow: hidden;
+  border: 2px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--bg-3);
+  cursor: pointer;
+}
+.burst-frame img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+.burst-frame.current {
+  border-color: var(--accent);
+}
+.burst-frame.on .series-mini-tick {
+  border-color: var(--accent-2);
+  background: var(--accent-2);
+}
+.burst-frame:not(.on):not(.current) img {
+  opacity: 0.7;
+}
+.burst-frame-n {
+  position: absolute;
+  left: 4px;
+  bottom: 2px;
+  font-size: 11px;
+  color: var(--fg);
+  text-shadow: 0 0 3px var(--bg);
+}
+.burst-sharpest {
+  position: absolute;
+  right: 3px;
+  bottom: 3px;
+  padding: 0 4px;
+  border-radius: 3px;
+  background: color-mix(in srgb, var(--bg) 80%, transparent);
+  color: var(--ok);
+  font-size: 10px;
+}
+.burst-foot {
+  border-top: 1px solid var(--border);
+}
+.burst-foot .btn.primary .kbd {
+  margin-left: 6px;
 }

@@ -249,7 +249,8 @@ pub fn move_out(v: &Vault, root: &Path) -> Result<usize, String> {
 
 fn write_out(v: &Vault, root: &Path, written: &mut Vec<(PathBuf, Option<PathBuf>)>) -> Result<usize, String> {
     let mut n = 0;
-    for (name, log) in v.meta_docs() {
+    // The vault's own log of who got in means nothing without a vault: it goes with it.
+    for (name, log) in v.meta_docs().into_iter().filter(|(name, _)| name != crate::unlocks::DOC) {
         let (bytes, kind) = if log {
             let mut out = Vec::new();
             for r in v.read_meta_records(&name)? {
@@ -358,7 +359,8 @@ mod tests {
         assert_eq!(v.read_meta("library").unwrap().unwrap(), br#"{"version":1,"ratings":{"a.jpg":5}}"#);
         assert_eq!(v.read_meta("home.broken").unwrap().unwrap(), b"{ not json");
 
-        // Taken apart: all of it back in the clear, read as before.
+        // Taken apart: all of it back in the clear, read as before; the vault's log of unlocks goes with it.
+        v.write_meta(crate::unlocks::DOC, b"[]").unwrap();
         let n = move_out(&v, &root).unwrap();
         assert!(n >= 13, "{n}");
         // Nothing is read in the clear beside a vault: as Remove vault does, its folder goes first.
@@ -367,6 +369,7 @@ mod tests {
         assert_eq!(fs::read(root.join(LIBRARY_FILE)).unwrap(), br#"{"version":1,"ratings":{"a.jpg":5}}"#);
         assert_eq!(fs::read(root.join(".quire.home.broken")).unwrap(), b"{ not json");
         assert!(root.join(".quire.tagvectors.bin").is_file() && root.join(".quire.faces.bin").is_file());
+        assert!(!root.join(".quire.unlocks.json").exists());
         let _ = fs::remove_dir_all(&root);
     }
 

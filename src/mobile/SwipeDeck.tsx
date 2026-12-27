@@ -3,8 +3,10 @@ import { createPortal } from "react-dom";
 import { ArrowCounterClockwise, ArrowUp, Check, X } from "@phosphor-icons/react";
 import { canThumb, faceUrl, mediaUrl, thumbUrl } from "../lib/api";
 import { haptic } from "../lib/haptics";
+import { dialogOpen } from "../lib/hotkeys";
 import type { MediaItem } from "../lib/types";
 import { useStore } from "../store";
+import { useLock } from "./lifecycle";
 
 /** One thing asked about: the picture it is (a face in it outlined), and what is said under it. */
 export interface SwipeCard {
@@ -176,6 +178,8 @@ export function SwipeDeck({
   keys.current = { answer, onClose };
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
+      // A dialog over the deck, or the lock, has the keys: typing a passphrase must not answer a card.
+      if (dialogOpen() || useLock.getState().locked) return;
       if (e.key === "Escape") keys.current.onClose();
       // A key held down repeats: one press is one answer.
       else if (e.key === "ArrowRight" && !e.repeat) keys.current.answer("yes");

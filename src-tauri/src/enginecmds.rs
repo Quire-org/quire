@@ -1,5 +1,5 @@
 //! The local engine as the window and plugins use it: a plugin's run, this computer's hardware, the
-//! models (downloaded, chosen, removed, where they are kept) and stopping a run or a download.
+//! models (downloaded, chosen, removed, where they are kept) and stopping a download.
 
 use crate::jobs::control;
 use crate::plugincmds::registry;
@@ -12,6 +12,10 @@ use tauri::Manager;
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn plugin_engine_run(app: tauri::AppHandle, vs: VS<'_>, id: String, root: String, path: String, options: serde_json::Value, job: Option<String>) -> Result<engine::Ran, String> {
+    // As an Activity job (`job`), its Stop is heard from the start: while the picture is read, while
+    // it waits for the engine's turn behind another's work, and while it runs (the engine is ended in
+    // the middle of it, and only then: see `engine::exchange`).
+    let (job, ctl) = control(job.as_deref(), "Running a plugin's pipeline", "Plugins");
     let reg = registry(&app)?;
     if !reg.effective_permissions(&id).iter().any(|p| p == "engine") {
         return Err("permission \"engine\" was not granted".into());
@@ -19,28 +23,19 @@ pub(crate) async fn plugin_engine_run(app: tauri::AppHandle, vs: VS<'_>, id: Str
     let (module, models, own) = reg.engine_of(&id)?;
     let vs = vs.share();
     blocking(move || {
+        // Registered until the run ends.
+        let _job = job;
         // What a plugin's pipeline is given is a picture of the library, nothing else of the computer.
         let p = library::in_library(Path::new(&root), Path::new(&path))?;
         let mut bytes = with_ctx_read(&vs, Path::new(&root), |ctx| ctx.read_all(&p))?;
         if media::classify(&p) == Some(media::MediaKind::Raw) {
             bytes = preview::embedded_jpeg_bytes(&bytes)?;
         }
-        // As an Activity job (`job`), its Stop is heard while it waits for the engine's turn; once it
-        // runs, `engine_cancel` ends it.
-        let (_job, ctl) = control(job.as_deref(), "Running a plugin's pipeline", "Plugins");
+        if !ctl.go_on() {
+            return Err("stopped".into());
+        }
         let state = app.state::<engine::EngineState>();
         engine::run(&app, &state, &ctl, &id, &module, &models, &own, bytes, options)
-    })
-    .await
-}
-
-/// Ends the serving engine in the middle of what it runs (a plugin's pipeline that is taking too long,
-/// say): whoever waits on it hears "The local engine stopped", and it starts afresh at the next request.
-#[tauri::command]
-pub(crate) async fn engine_cancel(app: tauri::AppHandle) -> Result<(), String> {
-    blocking(move || {
-        engine::cancel(&app.state::<engine::EngineState>());
-        Ok(())
     })
     .await
 }

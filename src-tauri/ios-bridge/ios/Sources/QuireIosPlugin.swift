@@ -31,6 +31,9 @@ class QuireIosPlugin: Plugin, UIDocumentPickerDelegate {
   private var opened: URL?
   private var changed: Channel?
   private var cover: UIView?
+  /// Counts the times the app left the screen; odd while it is away. Back from there, the cover stays
+  /// until the page has drawn what it shows now (the lock, with a vault): it says so (`uncover`).
+  private var trips = 0
   private var feel: [String: UIFeedbackGenerator] = [:]
   /// The audio taken and given back in the order asked: a video left at once mustn't be given back before it was taken.
   private let audio = DispatchQueue(label: "quire.audio", qos: .userInitiated)
@@ -148,14 +151,39 @@ class QuireIosPlugin: Plugin, UIDocumentPickerDelegate {
     cover = view
   }
 
+  /// Back on the screen. From the app switcher or Control Centre the page is as it was, and the cover
+  /// goes. Back from having left the screen, the page may still show the library for a moment before
+  /// it draws the lock over it: the cover stays till the page says it is drawn, and goes by itself a
+  /// moment later in case it never does.
   @objc private func show() {
+    guard trips % 2 == 1 else { return lift() }
+    let trip = trips
+    DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
+      guard self.trips == trip, UIApplication.shared.applicationState == .active else { return }
+      self.trips += 1
+      self.lift()
+    }
+  }
+
+  private func lift() {
     cover?.removeFromSuperview()
     cover = nil
+  }
+
+  /// The page has drawn what it shows on coming back: the cover comes off (once the app is active).
+  @objc public func uncover(_ invoke: Invoke) {
+    DispatchQueue.main.async {
+      if self.trips % 2 == 1 { self.trips += 1 }
+      if UIApplication.shared.applicationState == .active { self.lift() }
+      invoke.resolve()
+    }
   }
 
   /// iOS gives a moment after the app goes: enough to write what is waiting and lock the vault.
   @objc private func left() {
     hide()
+    // A new odd count each time: a cover's fallback from an earlier trip lifts nothing.
+    trips += trips % 2 == 0 ? 1 : 2
     var task = UIBackgroundTaskIdentifier.invalid
     let finish = {
       guard task != .invalid else { return }

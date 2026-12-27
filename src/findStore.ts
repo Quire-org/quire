@@ -54,16 +54,44 @@ export type ImportAs = "album" | "series" | "singles";
  * before there was a choice of three, `album` said it), and, its pages coming in as single pictures,
  * which of them are series (`series`: page numbers, each list one series).
  */
-export type BasketItem = FindItem & { only?: number[]; album?: boolean; as?: ImportAs; series?: number[][]; seen?: { at: number; have: boolean } };
+export type BasketItem = FindItem & { only?: number[]; album?: boolean; as?: ImportAs; series?: number[][]; seen?: { at: number; have: boolean }; picked?: PagesPicked };
 
-/** How a work comes in, as said in the basket, else as its platform's works do (an album platform's as albums). */
-export function importAsOf(entry: Pick<BasketItem, "as" | "album"> | undefined, albums: boolean): ImportAs {
-  return entry?.as ?? ((entry?.album ?? albums) ? "album" : "singles");
+/**
+ * The pages kept (`only`) were picked while reading (P), not left out in the grid: what picking did
+ * besides, to undo when its last page is taken out again (`into`: it put the work into the basket,
+ * `chose`: it chose the work to import).
+ */
+export type PagesPicked = { into: boolean; chose: boolean };
+
+/**
+ * The pages a work brings in once page `i` is picked or taken out again (`only`: the pages picked so
+ * far, none before the first): the first pick makes it that page alone; taking out the last, none.
+ */
+export function pagesPicked(only: number[] | undefined, i: number): number[] | null {
+  const next = !only ? [i] : only.includes(i) ? only.filter((k) => k !== i) : [...only, i];
+  return next.length ? next : null;
+}
+
+/**
+ * How a work comes in, as said in the basket, else as its platform's works do (an album platform's
+ * as albums), and a comic of several pages (as its platform says) as an album too.
+ */
+export function importAsOf(entry: (Pick<BasketItem, "as" | "album"> & { comic?: boolean; pages?: number }) | undefined, albums: boolean): ImportAs {
+  if (entry?.as) return entry.as;
+  if (entry?.album !== undefined) return entry.album ? "album" : "singles";
+  return albums || (entry?.comic && (entry.pages ?? 1) > 1) ? "album" : "singles";
 }
 
 /** Series of pages with the pages not kept gone from them; one of a single page is none. */
 const seriesKept = (series: number[][] | undefined, kept: (i: number) => boolean) => (series ?? []).map((g) => g.filter(kept)).filter((g) => g.length > 1);
 const BASKET_MAX = 1000;
+
+/** A full basket takes nothing more (said once a try): what is in it is never pushed out. */
+function basketFull(list: BasketItem[]) {
+  if (list.length < BASKET_MAX) return false;
+  useStore.getState().toast(`The basket is full: it holds ${BASKET_MAX.toLocaleString()} works. Import or take some out first.`, "warn");
+  return true;
+}
 
 interface FindState {
   pluginId: string | null;
@@ -91,7 +119,7 @@ interface FindState {
   icons: Record<string, string>;
   /** An icon fetched: kept with the library. */
   keepIcon(url: string, data: string): void;
-  /** A plugin removed with its data: its basket, saved searches and (its platform's alone) what was seen. */
+  /** A plugin removed with its data: its basket, saved searches and (its platform's alone) what was seen and taken out. */
   forgetPlugin(pluginId: string, platform: string | null): void;
   basketsFor: string | null;
   /**
@@ -120,6 +148,14 @@ interface FindState {
   /** Only what is new to the reader: works that hadn't passed their screen before the list was opened. */
   onlyNew: boolean;
   setOnlyNew(on: boolean): void;
+  /**
+   * Works taken out of the basket by the reader (looked at closer, and not wanted), by platform: each
+   * id and when, with the library. Put in again, a work is off it; brought in, it never was on it.
+   */
+  takenOut: Record<string, Record<string, number>>;
+  /** Works taken out of the basket left out of lists. */
+  hideTakenOut: boolean;
+  setHideTakenOut(on: boolean): void;
   /** How tall a row of works is, in pixels: the grid's size. */
   tile: number;
   setTile(px: number): void;
@@ -158,6 +194,11 @@ interface FindState {
   toggleBasket(item: FindItem): void;
   /** The pages of a work to keep (null: all of them); it goes into the basket for it. */
   setPages(item: FindItem, only: number[] | null): void;
+  /**
+   * A page picked while reading, or taken out again (P): the first makes the work bring in only the
+   * pages picked (into the basket and chosen to import); the last taken out undoes that.
+   */
+  pickPage(item: FindItem, page: number): void;
   /** A work as its own page knows it: its basket entry brought up to that, if it is in the basket. */
   knowWork(item: FindItem): void;
   /** How a work of several pages comes in (an album, one series, single pictures); it goes into the basket for it. */
@@ -171,6 +212,8 @@ interface FindState {
 }
 
 let serial = 0;
+/** The library whose Find data was said to be unreadable: said once, not at every try to read it. */
+let unreadToldFor: string | null = null;
 /** Bumped when "Do I have this?" answers no longer belong on screen (another platform, site or library). */
 let checkEpoch = 0;
 const signedOutError = (e: unknown) => /sign in/i.test(String(e));
@@ -229,10 +272,41 @@ function putEntry(item: FindItem, fn: (e: BasketItem) => BasketItem) {
   const { pluginId, baskets, basketsFor } = useFind.getState();
   if (!pluginId || basketsFor !== useStore.getState().root) return;
   const list = baskets[pluginId] ?? [];
-  const entry = fn(knownBest(list.find((b) => b.id === item.id), item));
-  const next = list.some((b) => b.id === item.id) ? list.map((b) => (b.id === item.id ? entry : b)) : [entry, ...list].slice(0, BASKET_MAX);
+  const was = list.find((b) => b.id === item.id);
+  if (!was && basketFull(list)) return;
+  const entry = fn(knownBest(was, item));
+  const next = was ? list.map((b) => (b.id === item.id ? entry : b)) : [entry, ...list];
   useFind.setState({ baskets: { ...baskets, [pluginId]: next } });
+  if (!was) backInBasket(pluginId, item.id);
   saveBaskets();
+}
+
+/** How many works taken out of the basket are remembered, a platform: the oldest go first. */
+const TAKEN_OUT_MAX = 20_000;
+
+/** The platform a plugin brings (its id when it says none). */
+const platformOf = (pluginId: string) => useFinders.getState().finders[pluginId]?.platform ?? pluginId;
+
+/** A work taken out of the basket by the reader: remembered, to be marked wherever it shows again. */
+function takeOut(pluginId: string, id: string) {
+  const platform = platformOf(pluginId);
+  const { takenOut } = useFind.getState();
+  const mine = { ...(takenOut[platform] ?? {}), [id]: Date.now() };
+  const ids = Object.keys(mine);
+  if (ids.length > TAKEN_OUT_MAX) for (const old of ids.sort((a, b) => mine[a] - mine[b]).slice(0, ids.length - TAKEN_OUT_MAX)) delete mine[old];
+  useFind.setState({ takenOut: { ...takenOut, [platform]: mine } });
+}
+
+/** A work put in the basket again: no longer taken out (the reader changed their mind), said once. */
+function backInBasket(pluginId: string, id: string) {
+  const platform = platformOf(pluginId);
+  const { takenOut } = useFind.getState();
+  const at = takenOut[platform]?.[id];
+  if (at === undefined) return;
+  const mine = { ...takenOut[platform] };
+  delete mine[id];
+  useFind.setState({ takenOut: { ...takenOut, [platform]: mine } });
+  useStore.getState().toast(`In the basket again: you took it out on ${new Date(at).toLocaleDateString("en-GB", { day: "numeric", month: "short", year: "numeric" })}`, "ok");
 }
 
 /** A platform's site changed (picked, or added): Find starts again there, from its first section. */
@@ -269,6 +343,8 @@ export const useFind = create<FindState>((set, get) => ({
   seenBefore: new Set(),
   visit: null,
   onlyNew: readPref("quire.find.onlyNew") === "1",
+  takenOut: {},
+  hideTakenOut: readPref("quire.find.hideTakenOut") === "1",
   tile: Math.min(TILE_MAX, Math.max(TILE_MIN, Number(readPref("quire.find.tile")) || TILE_DEFAULT)),
   pageOnly: false,
   checking: false,
@@ -363,6 +439,11 @@ export const useFind = create<FindState>((set, get) => ({
   setOnlyNew(on) {
     set({ onlyNew: on });
     writePref("quire.find.onlyNew", on ? "1" : "0");
+  },
+
+  setHideTakenOut(on) {
+    set({ hideTakenOut: on });
+    writePref("quire.find.hideTakenOut", on ? "1" : "0");
   },
 
   setTile(px) {
@@ -463,7 +544,9 @@ export const useFind = create<FindState>((set, get) => ({
     // A section or a search asked for: the platform stays on it as its sections change.
     if (patch.section !== undefined || patch.query !== undefined || patch.author !== undefined) picked = true;
     const view = { ...get().view, ...patch };
-    // A section's options start at its first unless one was given.
+    // A section's options start at its first unless one was given (an artist's, at the first that has works: see load).
+    if (patch.option !== undefined) optionAuto = false;
+    else if (patch.section) optionAuto = true;
     if (patch.section && patch.option === undefined) {
       const f = get().pluginId ? useFinders.getState().finders[get().pluginId!] : null;
       const opts = patch.section === "artist" ? f?.artistOptions : f?.sections.find((s) => s.id === patch.section)?.options;
@@ -611,7 +694,13 @@ export const useFind = create<FindState>((set, get) => ({
     let unread: unknown = null;
     const data = (await api.findStateLoad(root).catch((e) => ((unread = e), null))) as { baskets?: Record<string, unknown>; sigs?: Record<string, ImageHashResult>; saved?: unknown; seen?: Record<string, unknown> } | null;
     if (useStore.getState().root !== root) return;
-    if (unread) useStore.getState().toast(`Find's data couldn't be read: ${String(unread).replace(/^Error: /, "")}`, "error");
+    // Data that could not be read stays unread: empty baskets in its place would be saved over it (and
+    // the backend refuses that, so nothing could be saved and the library couldn't close).
+    if (unread) {
+      if (unreadToldFor !== root) useStore.getState().toast(`Find's data couldn't be read: ${String(unread).replace(/^Error: /, "")}`, "error");
+      unreadToldFor = root;
+      return;
+    }
     const baskets: Record<string, BasketItem[]> = {};
     for (const [k, v] of Object.entries(data?.baskets ?? {})) if (Array.isArray(v)) baskets[k] = v.filter((i): i is BasketItem => !!i && typeof i.id === "string" && typeof i.thumb === "string").slice(0, BASKET_MAX);
     const saved = (Array.isArray(data?.saved) ? data.saved : []).filter((s): s is SavedSearch => !!s && typeof s.id === "string" && typeof s.pluginId === "string" && !!s.view && typeof s.view.section === "string");
@@ -620,7 +709,10 @@ export const useFind = create<FindState>((set, get) => ({
     seenSets.clear();
     const icons: Record<string, string> = {};
     for (const [k, v] of Object.entries((data as { icons?: Record<string, unknown> } | null)?.icons ?? {})) if (typeof v === "string" && v.startsWith("data:image/") && v.length <= ICON_MAX) icons[k] = v;
-    set({ baskets, basketsFor: root, sigs: data?.sigs && typeof data.sigs === "object" ? data.sigs : {}, saved, seen, icons });
+    const takenOut: Record<string, Record<string, number>> = {};
+    for (const [k, v] of Object.entries((data as { takenOut?: Record<string, unknown> } | null)?.takenOut ?? {}))
+      if (v && typeof v === "object") takenOut[k] = Object.fromEntries(Object.entries(v).filter((e): e is [string, number] => typeof e[1] === "number").slice(-TAKEN_OUT_MAX));
+    set({ baskets, basketsFor: root, sigs: data?.sigs && typeof data.sigs === "object" ? data.sigs : {}, saved, seen, icons, takenOut });
     void keepIcons();
   },
 
@@ -630,8 +722,12 @@ export const useFind = create<FindState>((set, get) => ({
     delete baskets[pluginId];
     const saved = get().saved.filter((s) => s.pluginId !== pluginId);
     const seen = { ...get().seen };
-    if (platform && !Object.values(useFinders.getState().finders).some((f) => f.pluginId !== pluginId && f.platform === platform)) delete seen[platform];
-    set({ baskets, saved, seen });
+    const takenOut = { ...get().takenOut };
+    if (platform && !Object.values(useFinders.getState().finders).some((f) => f.pluginId !== pluginId && f.platform === platform)) {
+      delete seen[platform];
+      delete takenOut[platform];
+    }
+    set({ baskets, saved, seen, takenOut });
     saveBaskets();
   },
 
@@ -661,11 +757,14 @@ export const useFind = create<FindState>((set, get) => ({
     if (!pluginId || basketsFor !== useStore.getState().root) return;
     const list = baskets[pluginId] ?? [];
     const leaving = list.some((b) => b.id === item.id);
+    if (!leaving && basketFull(list)) return;
     // Looked for in the library already: kept on it in the basket.
     const c = get().checks[item.id];
     const kept: BasketItem = c?.state === "done" ? { ...item, seen: { at: Date.now(), have: c.matches.length > 0 } } : item;
-    const next = leaving ? list.filter((b) => b.id !== item.id) : [kept, ...list].slice(0, BASKET_MAX);
+    const next = leaving ? list.filter((b) => b.id !== item.id) : [kept, ...list];
     set({ baskets: { ...baskets, [pluginId]: next }, picks: leaving ? get().picks.filter((p) => p.id !== item.id) : get().picks });
+    if (leaving) takeOut(pluginId, item.id);
+    else backInBasket(pluginId, item.id);
     saveBaskets();
   },
 
@@ -675,14 +774,51 @@ export const useFind = create<FindState>((set, get) => ({
     const pages = [...new Set(only ?? [])].sort((a, b) => a - b);
     putEntry(item, (e) => {
       const out: BasketItem = { ...e };
-      // All of it, as best known (a list may say one page of thirty).
-      if (!only || pages.length >= e.pages) delete out.only;
-      else out.only = pages;
+      // All of it, as best known (a list may say one page of thirty): no longer pages picked either.
+      if (!only || pages.length >= e.pages) {
+        delete out.only;
+        delete out.picked;
+      } else out.only = pages;
       const series = seriesKept(e.series, (i) => !out.only || out.only.includes(i));
       if (series.length) out.series = series;
       else delete out.series;
       return out;
     });
+  },
+
+  pickPage(item: FindItem, page: number) {
+    const { pluginId, baskets, basketsFor } = get();
+    if (!pluginId || basketsFor !== useStore.getState().root) return;
+    const list = baskets[pluginId] ?? [];
+    const was = list.find((b) => b.id === item.id);
+    const chosen = get().picks.some((p) => p.id === item.id);
+    const by = was?.picked;
+    // Pages left out in the grid aren't pages picked: the first pick starts from that page alone.
+    const only = pagesPicked(by ? was.only : undefined, page);
+    if (!only) {
+      // The last picked page out: the whole work again, and what picking did to it undone.
+      if (by?.into) {
+        set({ baskets: { ...baskets, [pluginId]: list.filter((b) => b.id !== item.id) }, picks: get().picks.filter((p) => p.id !== item.id) });
+        return saveBaskets();
+      }
+      putEntry(item, (e) => {
+        const out: BasketItem = { ...e };
+        delete out.only;
+        delete out.picked;
+        return out;
+      });
+      if (by?.chose) set({ picks: get().picks.filter((p) => p.id !== item.id) });
+      return;
+    }
+    if (!was && basketFull(list)) return;
+    putEntry(item, (e) => {
+      const out: BasketItem = { ...e, only: [...only].sort((a, b) => a - b), picked: { into: by ? by.into : !was, chose: by ? by.chose || !chosen : !chosen } };
+      const series = seriesKept(e.series, (i) => only.includes(i));
+      if (series.length) out.series = series;
+      else delete out.series;
+      return out;
+    });
+    if (!chosen) set({ picks: [...get().picks, item] });
   },
 
   knowWork(item: FindItem) {
@@ -830,11 +966,11 @@ function writePref(key: string, value: string) {
 }
 
 /** What the library just left held, for a save still waiting to write it (the store is emptied at once). */
-let leaving: { root: string; state: Pick<FindState, "basketsFor" | "baskets" | "sigs" | "saved" | "seen" | "icons"> } | null = null;
+let leaving: { root: string; state: Pick<FindState, "basketsFor" | "baskets" | "sigs" | "saved" | "seen" | "icons" | "takenOut"> } | null = null;
 
 async function writeFind(root: string) {
-  const { basketsFor, baskets, sigs, saved, seen, icons } = leaving?.root === root ? leaving.state : useFind.getState();
-  if (basketsFor === root) await api.findStateSave(root, { version: 1, baskets, sigs, saved, seen, icons });
+  const { basketsFor, baskets, sigs, saved, seen, icons, takenOut } = leaving?.root === root ? leaving.state : useFind.getState();
+  if (basketsFor === root) await api.findStateSave(root, { version: 1, baskets, sigs, saved, seen, icons, takenOut });
 }
 const findSave = debounced("find", 400, writeFind, "Find's data");
 // What has passed the screen is saved more slowly: scrolling marks works seen a few at a time, and
@@ -850,6 +986,9 @@ function saveSeen() {
   const { basketsFor } = useFind.getState();
   if (basketsFor) seenSave.schedule(basketsFor);
 }
+
+/** Whether the view's option is the one it started at, not one the reader chose. */
+let optionAuto = false;
 
 /** The current view's first page (reset) or its next one; a newer view's load wins. */
 async function load(reset: boolean) {
@@ -879,6 +1018,15 @@ async function load(reset: boolean) {
         saved: useFind.getState().saved.map((x) => (x.id === visit.id && sameView(x.view, view) ? { ...x, mark: newestOf(page.items.map((i) => i.id), x.mark), openedAt: Date.now(), fresh: 0, more: false, checkedAt: Date.now() } : x)),
       });
     if (reset && visit) saveBaskets();
+    // An artist with none of the first kind of work (only manga, say): their next kind that has some.
+    if (reset && optionAuto && view.section === "artist" && !view.tag && !page.items.length && !page.next) {
+      const opts = useFinders.getState().finders[s.pluginId]?.artistOptions ?? [];
+      const next = opts[opts.findIndex((o) => o.value === view.option) + 1];
+      if (next) {
+        useFind.setState({ view: { ...view, option: next.value } });
+        return load(true);
+      }
+    }
   } catch (e) {
     if (mine !== serial) return;
     useFind.setState({ loading: false, error: String(e).replace(/^Error: /, "") });
@@ -1056,16 +1204,16 @@ useStore.subscribe((s, p) => {
   serial++;
   checkEpoch++;
   // What waits to be saved of the library left is written first, from what it held; then Find holds nothing of it.
-  const { basketsFor, baskets, sigs, saved, seen, icons } = useFind.getState();
+  const { basketsFor, baskets, sigs, saved, seen, icons, takenOut } = useFind.getState();
   if (basketsFor) {
-    leaving = { root: basketsFor, state: { basketsFor, baskets, sigs, saved, seen, icons } };
+    leaving = { root: basketsFor, state: { basketsFor, baskets, sigs, saved, seen, icons, takenOut } };
     const mine = leaving;
     void Promise.all([findSave.flush(), seenSave.flush()]).finally(() => {
       if (leaving === mine) leaving = null;
     });
   }
   seenSets.clear();
-  useFind.setState({ account: null, accountFor: null, items: [], artists: [], artist: null, next: null, title: null, total: null, error: null, loading: false, picks: [], checks: {}, sigs: {}, lookAt: null, visit: null, baskets: {}, basketsFor: null, saved: [], seen: {}, seenBefore: new Set(), icons: {} });
+  useFind.setState({ account: null, accountFor: null, items: [], artists: [], artist: null, next: null, title: null, total: null, error: null, loading: false, picks: [], checks: {}, sigs: {}, lookAt: null, visit: null, baskets: {}, basketsFor: null, saved: [], seen: {}, seenBefore: new Set(), icons: {}, takenOut: {} });
 });
 
 /** Where a sign-in is kept, said plainly before it is made. */

@@ -1,8 +1,7 @@
-//! What the window may load through the built-in `asset:` protocol: the pictures and videos it shows
-//! as they are on the drive (`fileSrc` and `mediaUrl` in `src/lib/api.ts`). Its scope in
-//! `tauri.conf.json` allows nothing, since a site shown in a plugin's sign-in, browser-check or
-//! session window could otherwise ask for any path as a picture and learn whether the file is there,
-//! and its size in pixels. Allowed instead, as the app comes to them:
+//! What the window may load through the app's `media://` protocol (`protocols::file_answer`): the
+//! pictures and videos it shows as they are on the drive (`fileSrc` and `mediaUrl` in
+//! `src/lib/api.ts`). Nothing at first, since the protocol hands over any file it is let in to, and the
+//! answer to a path tells whether the file is there. Let in instead, as the app comes to them:
 //!
 //! - the library's folder, as it is opened (`library_claim`);
 //! - the sort targets and album folders it keeps outside it (`library::remember_places`,
@@ -13,7 +12,7 @@
 //! An import never lets in the top of a drive or of the system by itself (`too_wide`). A library's own
 //! place may be a whole drive (pictures filed onto another drive must show), but never the system's
 //! own top (`holds_the_system`). The library's folder is let in whatever it is (a card opened as a
-//! library). Nothing is taken back while the app runs: Tauri's scope only grows.
+//! library). Nothing is taken back while the app runs.
 
 use crate::library::lexical;
 use std::collections::HashSet;
@@ -111,33 +110,36 @@ pub fn for_import(picked: &[PathBuf], found: &[PathBuf]) -> Vec<Allow> {
     out
 }
 
-/// What has been handed to Tauri's scope already, so a scan that names the same places again (every
-/// scan does) doesn't add them again.
+/// The places let in so far.
 static ALLOWED: Mutex<Option<HashSet<Allow>>> = Mutex::new(None);
 
-/// Let the window load these through `asset:` from now on. Nothing before the app has started (tests).
+/// Let the window load these through `media://` from now on.
 pub fn let_in(allows: &[Allow]) {
-    use tauri::Manager;
-    let Some(app) = crate::APP.get() else { return };
-    let mut done = ALLOWED.lock().unwrap_or_else(|p| p.into_inner());
-    let done = done.get_or_insert_with(HashSet::new);
-    let scope = app.asset_protocol_scope();
-    for a in allows {
-        if done.contains(a) {
-            continue;
-        }
-        let added = match a {
-            Allow::Tree(p) => scope.allow_directory(p, true),
-            Allow::Folder(p) => scope.allow_directory(p, false),
-            Allow::File(p) => scope.allow_file(p),
-        };
-        match added {
-            Ok(()) => {
-                done.insert(a.clone());
-            }
-            Err(e) => eprintln!("[assets] {e}"),
-        }
+    ALLOWED.lock().unwrap_or_else(|p| p.into_inner()).get_or_insert_with(HashSet::new).extend(allows.iter().cloned());
+}
+
+/// Whether the window may load this file through `media://`.
+pub fn allowed(path: &Path) -> bool {
+    let places = ALLOWED.lock().unwrap_or_else(|p| p.into_inner()).clone().unwrap_or_default();
+    lets_in(&places, path)
+}
+
+/// Whether one of `places` holds the file at `path`: judged on the file as it really is (`..` and links
+/// followed, so a link in the library can't lead out of it), against each place as written and as it
+/// really is (a drive reached through a link, `/var` that is `/private/var` on Apple's systems).
+fn lets_in(places: &HashSet<Allow>, path: &Path) -> bool {
+    if !path.is_absolute() {
+        return false;
     }
+    let Ok(real) = std::fs::canonicalize(path) else { return false };
+    places.iter().any(|a| {
+        let (Allow::Tree(p) | Allow::Folder(p) | Allow::File(p)) = a;
+        std::iter::once(p.clone()).chain(std::fs::canonicalize(p).ok()).any(|base| match a {
+            Allow::Tree(_) => real.starts_with(&base),
+            Allow::Folder(_) => real.parent() == Some(base.as_path()),
+            Allow::File(_) => real == base,
+        })
+    })
 }
 
 #[cfg(test)]
@@ -191,5 +193,31 @@ mod tests {
         );
         // Nothing found, nothing of a card let in.
         assert!(for_import(&[PathBuf::from("/Volumes/CARD")], &[]).is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_files_in_the_places_let_in_are_served_and_no_link_leads_out() {
+        let base = std::env::temp_dir().join(format!("quire-assets-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        for d in ["Lib/Day", "Card/DCIM/100", "Elsewhere"] {
+            std::fs::create_dir_all(base.join(d)).unwrap();
+        }
+        for f in ["Lib/a.jpg", "Lib/Day/b.jpg", "Card/DCIM/100/c.jpg", "Card/top.jpg", "Card/other.jpg", "Elsewhere/secret.jpg"] {
+            std::fs::write(base.join(f), b"x").unwrap();
+        }
+        std::os::unix::fs::symlink(base.join("Elsewhere/secret.jpg"), base.join("Lib/link.jpg")).unwrap();
+        std::os::unix::fs::symlink(base.join("Elsewhere"), base.join("Lib/linked")).unwrap();
+        let places: HashSet<Allow> = [Allow::Tree(base.join("Lib")), Allow::Folder(base.join("Card/DCIM/100")), Allow::File(base.join("Card/top.jpg"))].into_iter().collect();
+        for f in ["Lib/a.jpg", "Lib/Day/b.jpg", "Card/DCIM/100/c.jpg", "Card/top.jpg"] {
+            assert!(lets_in(&places, &base.join(f)), "{f}");
+        }
+        // Beside what was let in, above it, out through `..` or a link, missing, or not a full path.
+        for f in ["Card/other.jpg", "Elsewhere/secret.jpg", "Lib/../Elsewhere/secret.jpg", "Lib/link.jpg", "Lib/linked/secret.jpg", "Lib/none.jpg"] {
+            assert!(!lets_in(&places, &base.join(f)), "{f}");
+        }
+        assert!(!lets_in(&places, Path::new("a.jpg")));
+        assert!(!lets_in(&HashSet::new(), &base.join("Lib/a.jpg")));
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

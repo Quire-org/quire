@@ -1289,7 +1289,11 @@ export const useTags = create<TagsStore>((set, get) => ({
       get().save();
       void get().flush();
     };
+    // Another library opened while it was asked: indexing this one would go on in the background,
+    // and its tags would land in the other's (the note to carry on with too).
+    const gone = () => useStore.getState().root !== root;
     await get().refreshTarget();
+    if (gone()) return;
     const target = get().target;
     if (!target) {
       s.toast("Download the picture and word matcher first (Settings → Local models).", "warn");
@@ -1299,7 +1303,11 @@ export const useTags = create<TagsStore>((set, get) => ({
     // The anime tagger just downloaded goes through pictures and albums both (`both`), what is indexed
     // already among them: into the same index, the matcher's part kept.
     const runs: { mode: TagMode; items: MediaItem[] }[] = [];
-    for (const mode of opts?.both ? (["images", "albums"] as const) : [get().mode]) runs.push({ mode, items: await get().pending(mode) });
+    for (const mode of opts?.both ? (["images", "albums"] as const) : [get().mode]) {
+      runs.push({ mode, items: await get().pending(mode) });
+      if (gone()) return;
+    }
+    if (get().indexing) return;
     const total = runs.reduce((a, r) => a + r.items.length, 0);
     if (!total) {
       remember(null);
@@ -1349,9 +1357,11 @@ export const useTags = create<TagsStore>((set, get) => ({
     let pausedAt: number | null = null;
     let failed = 0;
     let lastError: string | undefined;
+    let toldMissing = false;
     let offset = 0;
     try {
       for (const run of runs) {
+        if (gone()) break;
         if (!run.items.length) continue;
         const models = {
           ...target,
@@ -1392,7 +1402,11 @@ export const useTags = create<TagsStore>((set, get) => ({
           },
           (r) => {
             if (r.error) {
-              if (r.error.startsWith("not downloaded")) s.toast(`Download the models first: ${r.error}`, "warn");
+              // Said once a run: every picture after it fails the same way.
+              if (r.error.startsWith("not downloaded") && !toldMissing) {
+                toldMissing = true;
+                s.toast(`Download the models first: ${r.error}`, "warn");
+              }
               // Not indexed: it comes up again next run, and the panel says how many could not be read.
               failed++;
               lastError = r.error;
@@ -1917,7 +1931,7 @@ onLibrary({
     const d = useTags.getState().data;
     if (!d || !here()) return;
     // An album's tags sit under "album:<its folder>" (a file moving moves no album).
-    const tagKey: Mover = Object.assign((k: string) => (isAlbumTagKey(k) ? (() => { const to = move(k.slice(6)); return to == null ? null : `album:${to}`; })() : move(k)), { keys: move.keys });
+    const tagKey: Mover = Object.assign((k: string) => (isAlbumTagKey(k) ? (() => { const to = move(k.slice(6)); return to == null ? null : `album:${to}`; })() : move(k)), { keys: move.keys, made: move.made });
     // Tags it has at its new key already (a bucket's, or given there since) are kept beside the moved ones.
     const tags = rekeyRecord(d.tags, tagKey, (at, moved) => [...new Set([...moved, ...at])]);
     const auto = rekeyRecord(d.auto, move);

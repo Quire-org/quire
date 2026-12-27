@@ -6,7 +6,7 @@ import { open } from "@tauri-apps/plugin-dialog";
 import { IS_MOBILE } from "./platform";
 import { formatBytes } from "./format";
 import type { DownloadProgress, EngineCatalog, FetchResponse, Inspected, Manifest, PluginInfo, UpdateCheck, StoreInfo } from "../plugins/types";
-import type { AppBuild, AppUpdate, VaultAdopted, IndexModels, IndexProgress, IndexedItem, MediaInfo, TagData, TagIndexView, TagName, Album, AlbumRename, BackupOutcome, BackupPlan, BackupProgress, Benchmark, DirEntryInfo, DriveInfo, EditOp, EditResult, EditTools, Hardware, History, ImageHashResult, VaultProgress, VaultStatus, Library, MediaItem, MoveResult, TrashInfo, VerifyProgress, VerifyResult, WipePlan, WipeProgress, WipeResult, AlbumGuess, FaceView, FacesSorted, VersionInfo, VersionLink } from "./types";
+import type { AppBuild, AppUpdate, VaultAdopted, IndexModels, IndexProgress, IndexedItem, MediaInfo, TagData, TagIndexView, TagName, Album, AlbumRename, BackupOutcome, BackupPlan, BackupProgress, Benchmark, DirEntryInfo, DriveInfo, EditOp, EditResult, EditTools, Hardware, History, ImageHashResult, CaptureInfo, VaultEvent, VaultProgress, VaultProof, VaultStatus, Library, MediaItem, MoveResult, TrashInfo, VerifyProgress, VerifyResult, WipePlan, WipeProgress, WipeResult, AlbumGuess, FaceView, FacesSorted, VersionInfo, VersionLink } from "./types";
 
 const nameOf = (rel: string) => rel.split("/").pop() ?? rel;
 /** A vault job's progress, for Activity: by bytes, with the file it is on. */
@@ -102,15 +102,19 @@ export const api = {
   // vault
   vaultStatus: (root: string) => invoke<VaultStatus>("vault_status", { root }),
   vaultCreate: (root: string, passphrase: string) => invoke<string>("vault_create", { root, passphrase }),
-  vaultUnlock: (root: string, passphrase: string) => invoke<void>("vault_unlock", { root, passphrase }),
-  vaultUnlockRecovery: (root: string, code: string) => invoke<void>("vault_unlock_recovery", { root, code }),
+  /** Each unlock answers with the wrong tries made on this device since the vault's last unlock, to be said. */
+  vaultUnlock: (root: string, passphrase: string) => invoke<number>("vault_unlock", { root, passphrase }),
+  vaultUnlockRecovery: (root: string, code: string) => invoke<number>("vault_unlock_recovery", { root, code }),
   vaultLock: () => invoke<void>("vault_lock"),
-  vaultUnlockQuick: (root: string) => invoke<void>("vault_unlock_quick", { root }),
+  vaultUnlockQuick: (root: string) => invoke<number>("vault_unlock_quick", { root }),
   vaultRemember: () => invoke<void>("vault_remember"),
   vaultForget: (root: string) => invoke<void>("vault_forget", { root }),
-  vaultChangePassphrase: (old: string, newPass: string) => invoke<void>("vault_change_passphrase", { old, new: newPass }),
-  vaultResetPassphrase: (newPass: string) => invoke<void>("vault_reset_passphrase", { new: newPass }),
-  vaultNewRecoveryCode: (passphrase: string) => invoke<string>("vault_new_recovery_code", { passphrase }),
+  /** A new passphrase, once `proof` shows the open vault is the person's (Touch ID / Face ID asks then). */
+  vaultChangePassphrase: (proof: VaultProof, newPass: string) => invoke<void>("vault_change_passphrase", { proof, new: newPass }),
+  /** A new recovery code (shown once), the same way; the old one stops working. */
+  vaultNewRecoveryCode: (proof: VaultProof) => invoke<string>("vault_new_recovery_code", { proof }),
+  /** The open vault's log of unlocks, new passphrases and new codes, newest first. */
+  vaultUnlocks: () => invoke<VaultEvent[]>("vault_unlocks"),
   // Long jobs show in Activity (lib/jobs.ts): wherever they are started from.
   /** What an earlier version left in the clear beside the vault, taken in (see libdocs.rs). */
   vaultAdopt: (root: string) => invoke<VaultAdopted>("vault_adopt", { root }),
@@ -249,8 +253,8 @@ export const api = {
   /** Find's state kept with the library (the basket). */
   /** The Home's board, kept with the library. */
   homeLoad: (root: string, device?: string) => invoke<unknown>("home_load", { root, device }),
-  /** The library's folder, opened by the system's picker (iOS only). */
-  iosPickFolder: () => invoke<string | null>("ios_pick_folder"),
+  /** The library's folder, opened by the system's picker (iOS only). It takes the place of the open library's folder and the one remembered. */
+  iosPickLibrary: () => invoke<string | null>("ios_pick_library"),
   /** The folder picked last time, where it is now; none when its drive isn't plugged in (iOS only). */
   iosRestoreFolder: () => invoke<string | null>("ios_restore_folder"),
   /** What is still held for the drive sent to it, and the drive let go of (iOS only). */
@@ -259,6 +263,8 @@ export const api = {
   iosKeepAwake: (on: boolean) => invoke<void>("ios_keep_awake", { on }),
   /** The app has written what it had to as it left the screen: the vault may lock now (it does by itself a moment later). */
   iosFlushed: () => invoke<void>("ios_flushed"),
+  /** The page has drawn what it shows on coming back (the lock, with a vault): the cover over the app comes off (iOS only). */
+  iosUncover: () => invoke<void>("ios_uncover"),
   /** Other apps' audio taken for a video with sound, or given back with word that they can go on (iOS only). */
   iosHoldOtherAudio: (hold: boolean) => invoke<void>("ios_hold_other_audio", { hold }),
   iosHaptic: (kind: string) => invoke<void>("ios_haptic", { kind }),
@@ -278,10 +284,10 @@ export const api = {
   findStateSave: (root: string, data: unknown) => invoke<void>("find_state_save", { root, data }),
   pluginLog: (id: string, level: string, message: string) => invoke<void>("plugin_log", { id, level, message }),
   /** A plugin's own pipeline (its WebAssembly module) on a picture: the picture it gives back (PNG), if any, and what it answers. */
-  pluginEngineRun: (id: string, root: string, path: string, options: unknown) =>
-    invoke<{ pngBase64: string | null; width: number; height: number; result: unknown; seconds: number }>("plugin_engine_run", { id, root, path, options }),
-  /** Stops the engine request running now (a plugin's pipeline, say); an older backend has no such command. */
-  engineCancel: () => invoke<void>("engine_cancel"),
+  pluginEngineRun: (id: string, root: string, path: string, options: unknown, job: string) =>
+    invoke<{ pngBase64: string | null; width: number; height: number; result: unknown; seconds: number }>("plugin_engine_run", { id, root, path, options, job }),
+  /** Stops a plugin's pipeline run (its `job`): waiting for the engine's turn, or in the engine, which is then ended in the middle of it and of nobody else's work. */
+  pluginEngineStop: (job: string) => invoke<void>("job_stop", { id: job }),
   engineModels: () => invoke<EngineCatalog>("engine_models"),
   /** This computer's memory and chip, to weigh language models against. */
   hardware: () => invoke<Hardware>("hardware"),
@@ -388,9 +394,10 @@ export const api = {
   listDir: (root: string, dir: string) => invoke<DirEntryInfo[]>("list_dir", { root, dir }),
   fsMkdir: (root: string, dir: string, name: string) => invoke<string>("fs_mkdir", { root, dir, name }),
   /** Files and folders moved (a job in Activity, under `source`): where each went. */
-  fsMove: (root: string, paths: string[], dest: string, source = "Files") => fileJob<string[]>(`Moving ${items(paths.length)}`, source, "fs_move", { root, paths, dest }),
+  fsMove: (root: string, paths: string[], dest: string, source = "Files") => filesCommand<string[]>("fs_move", { root, paths, dest }, { title: `Moving ${items(paths.length)}`, source, total: paths.length }),
   fsRename: (root: string, path: string, newName: string) => invoke<string>("fs_rename", { root, path, newName }),
-  fsDelete: (root: string, paths: string[], source = "Files") => fileJob<number>(`Deleting ${items(paths.length)}`, source, "fs_delete", { root, paths }),
+  /** Files and folders deleted for good (a job in Activity, counting the files inside the folders): how many files went. */
+  fsDelete: (root: string, paths: string[], source = "Files") => filesCommand<number>("fs_delete", { root, paths }, { title: `Deleting ${items(paths.length)} for good`, source, total: 0 }),
   /** Every picture and video an import would bring in from these files and folders (the trash left out). */
   importScan: (root: string, sources: string[], trash: string) => invoke<Incoming[]>("import_scan", { root, sources, trash }),
   /** Fingerprints of files, in the library or outside it, to find exact copies (none: unreadable). */
@@ -459,6 +466,8 @@ export const api = {
   imageHash: (path: string, isRaw: boolean) =>
     invoke<ImageHashResult>("image_hash", { root: currentRoot(), path, isRaw }),
   fileFingerprint: (path: string) => invoke<string>("file_fingerprint", { root: currentRoot(), path }),
+  /** When a picture was taken and by which camera (null when its file doesn't say): what tells a burst. */
+  captureInfo: (path: string) => invoke<CaptureInfo | null>("capture_info", { root: currentRoot(), path }),
   /** Whether two files are the same byte for byte (read whole): what an "exact copy" is checked by before one is trashed. */
   filesIdentical: (a: string, b: string) => invoke<boolean>("files_identical", { root: currentRoot(), a, b }),
   /** What was where at the last full look at the library (lib/snapshot), or null. */
@@ -485,7 +494,7 @@ export const api = {
   trashInfo: (root: string, library: Library) =>
     invoke<TrashInfo>("trash_info", { root, library }),
   /** The trash emptied for good, as a job in Activity: how many files were deleted. */
-  emptyTrash: (root: string, library: Library) => fileJob<number>("Emptying the trash", "Trash", "empty_trash", { root, library }),
+  emptyTrash: (root: string, library: Library) => filesCommand<number>("empty_trash", { root, library }, { title: "Emptying the trash", source: "Trash", total: 0 }),
   scanTrash: (root: string, library: Library) =>
     invoke<MediaItem[]>("scan_trash", { root, library }),
   rawPreview: (path: string) => invoke<ArrayBuffer>("raw_preview", { root: currentRoot(), path }),
@@ -501,20 +510,20 @@ export const setCurrentRoot = (r: string | null) => {
 };
 const currentRoot = () => rootForCommands;
 
-/** URL the webview can load a plain file from. */
-export const fileSrc = (path: string) => convertFileSrc(path);
+/** URL the webview can load a plain file from: the app's own protocol, which answers only its own window and only for the library's places (protocols.rs). */
+export const fileSrc = (path: string) => convertFileSrc(path, "media");
 /** URL for one of Find's downloads waiting for Import: read through the key it was sealed with (staged.rs). */
 export const stagedSrc = (path: string) => convertFileSrc(path, "staged");
 
 /**
- * URL for an item: through the vault protocol when encrypted, the asset protocol otherwise; a PDF's page drawn about as wide as the screen.
+ * URL for an item: through the vault protocol when encrypted, the media protocol otherwise; a PDF's page drawn about as wide as the screen.
  * Its modified time goes with it (`v`, which both protocols leave aside: they read the path only), so a file saved over itself
  * (a video trimmed, a picture rotated) isn't shown from the webview's cache.
  */
 export const mediaUrl = (item: { primary: string; vaultId?: string; modified?: number }) =>
   isPdfPage(item)
     ? `${convertFileSrc(item.primary, "thumb")}?w=${Math.min(3200, Math.round(window.screen.width * (window.devicePixelRatio || 1)))}&v=${item.modified ?? 0}&root=${encodeURIComponent(currentRoot())}`
-    : `${item.vaultId ? convertFileSrc(item.vaultId, "vault") : convertFileSrc(item.primary)}?v=${item.modified ?? 0}`;
+    : `${item.vaultId ? convertFileSrc(item.vaultId, "vault") : fileSrc(item.primary)}?v=${item.modified ?? 0}`;
 
 /** Widths the backend makes thumbnails at (thumbs.rs); asking for one of these shares its copy. */
 const THUMB_WIDTHS = [192, 320, 480, 720, 1024, 1600, 2048];
@@ -544,8 +553,13 @@ export function faceUrl(root: string, item: { primary: string; modified: number 
   return `${convertFileSrc(item.primary, "thumb")}?face=${bbox.map((v) => v.toFixed(4)).join(",")}&around=${around}&w=${w}${moment}&v=${item.modified}&root=${encodeURIComponent(root)}`;
 }
 
+/**
+ * A folder chosen in the system's dialog, on a computer. A phone's picker would let go of the library's
+ * own folder for the one picked, so there a library is opened with api.iosPickLibrary and nothing else
+ * asks for a folder.
+ */
 export async function pickFolder(title: string, defaultPath?: string) {
-  if (IS_MOBILE) return api.iosPickFolder();
+  if (IS_MOBILE) throw new Error("Choosing a folder works on a computer only");
   const res = await open({ directory: true, multiple: false, title, defaultPath });
   return typeof res === "string" ? res : null;
 }

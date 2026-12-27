@@ -133,19 +133,26 @@ pub fn walk_files(dir: &Path, exclude: &[PathBuf]) -> Vec<FileRef> {
     crate::listing::walk(dir, exclude)
 }
 
+/// The picture a file is part of: its folder (`dir` when it has none) and its name without the
+/// ending, in small letters (a RAW and its JPEG, a live photo's still and clip, a sidecar share it).
+/// None for a file that is no part of a picture.
+pub fn picture_group(p: &Path, dir: &Path) -> Option<(PathBuf, String)> {
+    if classify(p).is_none() && !is_sidecar(p) {
+        return None;
+    }
+    let parent = p.parent().unwrap_or(dir).to_path_buf();
+    let stem = p.file_stem().map(|s| s.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+    Some((parent, stem))
+}
+
 /// Group files (RAW + JPEG, live photos, sidecars) into items. Paths are
 /// logical: for vault entries they do not exist on disk.
 pub fn build_items(root: &Path, dir: &Path, files: Vec<FileRef>) -> Vec<MediaItem> {
     // (directory, lowercase stem) -> files
     let mut groups: BTreeMap<(PathBuf, String), Vec<FileRef>> = BTreeMap::new();
     for f in files {
-        let p = &f.path;
-        if classify(p).is_none() && !is_sidecar(p) {
-            continue;
-        }
-        let parent = p.parent().unwrap_or(dir).to_path_buf();
-        let stem = p.file_stem().map(|s| s.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
-        groups.entry((parent, stem)).or_default().push(f);
+        let Some(group) = picture_group(&f.path, dir) else { continue };
+        groups.entry(group).or_default().push(f);
     }
 
     let mut items = Vec::with_capacity(groups.len());

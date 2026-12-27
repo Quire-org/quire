@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "Quire",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "identifier": "app.quire",
   "build": {
     "beforeDevCommand": "npm run dev",
@@ -23,14 +23,7 @@
       }
     ],
     "security": {
-      "csp": "default-src 'self'; img-src 'self' asset: http://asset.localhost vault: http://vault.localhost thumb: http://thumb.localhost staged: http://staged.localhost blob: data:; media-src 'self' asset: http://asset.localhost vault: http://vault.localhost blob:; style-src 'self' 'unsafe-inline'; font-src 'self' data:; connect-src 'self' ipc: http://ipc.localhost vault: http://vault.localhost; frame-src msplugin: http://msplugin.localhost",
-      "assetProtocol": {
-        "enable": true,
-        "scope": {
-          "allow": [],
-          "requireLiteralLeadingDot": false
-        }
-      }
+      "csp": "default-src 'self'; img-src 'self' media: http://media.localhost vault: http://vault.localhost thumb: http://thumb.localhost staged: http://staged.localhost blob: data:; media-src 'self' media: http://media.localhost vault: http://vault.localhost blob:; style-src 'self' 'unsafe-inline'; font-src 'self' data:; connect-src 'self' ipc: http://ipc.localhost vault: http://vault.localhost; frame-src msplugin: http://msplugin.localhost"
     }
   },
   "bundle": {

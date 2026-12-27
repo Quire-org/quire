@@ -1,4 +1,5 @@
 {
+  "identifier": "io.github.quire-org.quire",
   "build": {
     "devUrl": "http://localhost:1420/mobile.html"
   },

@@ -97,6 +97,42 @@ let items: MediaItem[] = seed.map((e) => toItem(e.files.map((f) => `${ROOT}/${f}
 const emptyDirs = new Set<string>();
 let pickCount = 0;
 let mockVault = { exists: false, unlocked: false, remembered: false };
+/** When the mock vault was last opened with its recovery code (vaultcmds.rs `RECOVERED`): a new passphrase may follow for ten minutes. */
+let mockRecovered = 0;
+const MOCK_CODE = "ABCD-EFGH-JKMN-PQRS-TVWX-YZ01-2345-6789";
+/** The vault's log (unlocks.rs), newest first, as the backend keeps it; a wrong try is counted till the next unlock. */
+let mockUnlocks: { at: number; what: string; by: string; how?: string; device: string; kind: string; wrongBefore?: number }[] = [
+  { at: Date.now() - 3 * 86_400_000, what: "unlock", by: "device", how: "faceid", device: "iPhone", kind: "iphone" },
+  { at: Date.now() - 9 * 86_400_000, what: "unlock", by: "passphrase", device: "Studio Mac", kind: "mac", wrongBefore: 2 },
+];
+let mockWrong = 0;
+/** Noted as the backend notes it; an unlock answers with the wrong tries before it. */
+function mockLog(what: string, by: string): number {
+  const wrong = what === "unlock" ? mockWrong : 0;
+  mockUnlocks = [{ at: Date.now(), what, by, how: by === "device" ? "touchid" : undefined, device: "Mock Mac", kind: "mac", wrongBefore: wrong || undefined }, ...mockUnlocks].slice(0, 100);
+  if (what === "unlock") mockWrong = 0;
+  return wrong;
+}
+/** The backend's check of a proof (vaultcmds.rs `after_proof`); a wrong one is counted, as there. */
+function mockProve(proof: { by: string; secret?: string }, forPassphrase: boolean) {
+  if (proof.by === "passphrase" && proof.secret !== "mock") {
+    mockWrong++;
+    throw new Error("current passphrase is wrong");
+  }
+  if (proof.by === "recovery" && proof.secret?.toUpperCase() !== MOCK_CODE) {
+    mockWrong++;
+    throw new Error("recovery code is wrong");
+  }
+  if (proof.by === "device" && !mockVault.remembered) throw new Error("the key kept on this device doesn't open this vault");
+  if (proof.by === "recovered") {
+    if (!forPassphrase) throw new Error("show it's you with the passphrase or the recovery code");
+    if (!mockRecovered) throw new Error("unlock with the recovery code first");
+    if (Date.now() - mockRecovered > 10 * 60_000) throw new Error("the recovery code was used more than ten minutes ago: show it's you with it again");
+    mockRecovered = 0;
+    return "recovery";
+  }
+  return proof.by;
+}
 let mockStats: { text: string | null; open: boolean; logs: Record<string, string[]> } = { text: null, open: false, logs: {} };
 // The local engine's models, as `quire-engine --models` lists them (plugins' own join them, `declareOwn`).
 const mockModels: { id: string; kind: string; name: string; note: string; size: number | null; downloaded: boolean }[] = [
@@ -355,7 +391,7 @@ async function invoke(cmd: string, args: Record<string, unknown> = {}): Promise<
       return ROOT;
     case "ios_restore_folder":
       return null;
-    case "ios_pick_folder":
+    case "ios_pick_library":
       return ROOT;
     case "github_status":
       return { login: null };
@@ -372,13 +408,13 @@ async function invoke(cmd: string, args: Record<string, unknown> = {}): Promise<
     case "ios_close_folder":
     case "ios_keep_awake":
     case "ios_flushed":
+    case "ios_uncover":
     case "ios_hold_other_audio":
     case "ios_haptic":
       return null;
     case "library_claim":
     case "library_release":
     case "quit_now":
-    case "engine_cancel":
       return null;
     case "scan_pdfs":
       return [];
@@ -553,18 +589,32 @@ async function invoke(cmd: string, args: Record<string, unknown> = {}): Promise<
     case "cancel_backup":
       return null;
     case "vault_status":
-      return { exists: mockVault.exists, unlocked: mockVault.unlocked, hasRecovery: mockVault.exists, plaintextFiles: mockVault.exists ? items.filter((i) => !i.vaultId).length : 0, plaintextBytes: 0, encryptedFiles: items.filter((i) => i.vaultId).length, unmarked: 0, quickMethod: "touchid", quickRemembered: mockVault.remembered, format: "apfs" };
+      return { exists: mockVault.exists, unlocked: mockVault.unlocked, hasRecovery: mockVault.exists, plaintextFiles: mockVault.exists ? items.filter((i) => !i.vaultId).length : 0, plaintextBytes: 0, encryptedFiles: items.filter((i) => i.vaultId).length, unmarked: 0, quickMethod: "touchid", quickRemembered: mockVault.remembered, quickProves: mockVault.remembered, format: "apfs" };
     case "vault_create":
       mockVault = { exists: true, unlocked: true, remembered: false };
-      return "ABCD-EFGH-JKMN-PQRS-TVWX-YZ01-2345-6789";
+      mockUnlocks = [];
+      mockRecovered = 0;
+      return MOCK_CODE;
     case "vault_unlock":
-      if (args.passphrase !== "mock") throw new Error("wrong passphrase");
+      if (args.passphrase !== "mock") {
+        mockWrong++;
+        throw new Error("wrong passphrase");
+      }
       mockVault.unlocked = true;
-      return null;
+      mockRecovered = 0;
+      return mockLog("unlock", "passphrase");
     case "vault_unlock_recovery":
+      if ((args.code as string).toUpperCase() !== MOCK_CODE) {
+        mockWrong++;
+        throw new Error("recovery code is wrong");
+      }
+      mockVault.unlocked = true;
+      mockRecovered = Date.now();
+      return mockLog("unlock", "recovery");
     case "vault_unlock_quick":
       mockVault.unlocked = true;
-      return null;
+      mockRecovered = 0;
+      return mockLog("unlock", "device");
     case "vault_remember":
       mockVault.remembered = true;
       return null;
@@ -573,12 +623,18 @@ async function invoke(cmd: string, args: Record<string, unknown> = {}): Promise<
       return null;
     case "vault_lock":
       mockVault.unlocked = false;
+      mockRecovered = 0;
       return null;
     case "vault_change_passphrase":
-    case "vault_reset_passphrase":
+      if ((args.new as string).length < 12) throw new Error("use a passphrase of at least 12 characters");
+      mockLog("passphrase", mockProve(args.proof as { by: string; secret?: string }, true));
       return null;
     case "vault_new_recovery_code":
+      mockLog("recovery-code", mockProve(args.proof as { by: string; secret?: string }, false));
       return "NEW0-CODE-NEW0-CODE-NEW0-CODE-NEW0-CODE";
+    case "vault_unlocks":
+      if (!mockVault.unlocked) throw new Error("vault is locked");
+      return mockUnlocks;
     case "vault_encrypt_all": {
       const ch = args.onProgress as { onmessage: (p: unknown) => void };
       const plain = items.filter((i) => !i.vaultId);
@@ -594,6 +650,7 @@ async function invoke(cmd: string, args: Record<string, unknown> = {}): Promise<
     case "vault_remove": {
       items = items.map(({ vaultId: _v, ...rest }) => rest);
       mockVault = { exists: false, unlocked: false, remembered: false };
+      mockRecovered = 0;
       return items.length;
     }
     case "edit_tools":
@@ -664,14 +721,19 @@ async function invoke(cmd: string, args: Record<string, unknown> = {}): Promise<
     case "fs_move": {
       const dest = resolve(args.dest as string);
       const out: string[] = [];
+      // A picture's files go together (the first of them named takes the rest along): where each went.
+      const went = new Map<string, string>();
       for (const p of args.paths as string[]) {
         const it = items.find((i) => i.files.includes(p));
-        if (!it) {
+        if (went.has(p)) out.push(went.get(p)!);
+        else if (!it) {
           const name = p.split("/").pop()!;
           items = items.map((i) => (under(i.primary, p) ? { ...toItem(i.files.map((f) => `${dest}/${name}/${f.slice(p.length + 1)}`), `${dest}/${name}/${i.primary.slice(p.length + 1)}`, i.kind), vaultId: i.vaultId } : i));
           out.push(`${dest}/${name}`);
         } else {
-          out.push(moveTo(it, dest).item.primary);
+          const moved = moveTo(it, dest).item;
+          it.files.forEach((f, k) => went.set(f, moved.files[k]));
+          out.push(went.get(p)!);
         }
       }
       return out;
@@ -710,7 +772,14 @@ async function invoke(cmd: string, args: Record<string, unknown> = {}): Promise<
       // Deterministic fake hashes: IMG_1004/IMG_1006 near-identical, IMG_1000 pair shares content.
       const name = (args.path as string).split("/").pop()!.replace(/\.[^.]+$/, "");
       const base = name === "IMG_1006" ? fakeHash("IMG_1004") ^ 0x3n : fakeHash(name);
-      return { phash: base.toString(16).padStart(16, "0"), dhash: fakeHash(name + "d").toString(16).padStart(16, "0"), width: 320, height: 200 };
+      return { phash: base.toString(16).padStart(16, "0"), dhash: fakeHash(name + "d").toString(16).padStart(16, "0"), colour: "f".padEnd(72, "0"), width: 320, height: 200 };
+    }
+    case "capture_info": {
+      // Pictures a minute apart from one camera, except IMG_1008–1011: a burst, a quarter second apart.
+      const n = Number(/IMG_(\d+)/.exec(args.path as string)?.[1]);
+      if (!n) return null;
+      const at = Date.UTC(2024, 4, 4, 12, 0, 0) + (n >= 1008 && n <= 1011 ? 3_600_000 + (n - 1008) * 250 : n * 60_000);
+      return { at, subsec: true, camera: "Canon EOS R6" };
     }
     case "file_fingerprint": {
       const path = args.path as string;
@@ -1294,6 +1363,8 @@ async function invoke(cmd: string, args: Record<string, unknown> = {}): Promise<
       await new Promise((r) => setTimeout(r, 400));
       return { pngBase64: btoa(bin), width: W, height: H, result: {}, seconds: 0.4 };
     }
+    case "plugin:app|version":
+      return "0.1.0";
     case "plugin:event|listen":
       return 1;
     case "plugin:event|unlisten":

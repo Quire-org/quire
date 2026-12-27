@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import type { MediaItem } from "../lib/types";
 
 // The backend: the library, tags, index, scanner cache and snapshot as saved, and what they are told.
-const be = vi.hoisted(() => ({ snapshot: null as unknown, tags: null as unknown, index: { auto: {}, indexed: {} } as unknown, cache: null as unknown, saved: {} as Record<string, unknown> }));
+const be = vi.hoisted(() => ({ snapshot: null as unknown, tags: null as unknown, index: { auto: {}, indexed: {} } as unknown, cache: null as unknown, saved: {} as Record<string, unknown>, home: null as unknown }));
 vi.mock("../lib/api", () => ({
   api: {
     saveLibrary: vi.fn(async (_r: string, lib: unknown) => void (be.saved.library = lib)),
@@ -18,6 +18,8 @@ vi.mock("../lib/api", () => ({
     snapshotSave: vi.fn(async (_r: string, s: unknown) => void (be.snapshot = s)),
     fileFingerprint: vi.fn(async () => "?"),
     scanDir: vi.fn(async () => []),
+    homeLoad: vi.fn(async (_r: string, device?: string) => (device ? null : be.home)),
+    homeSave: vi.fn(async () => {}),
   },
   storedPath: (root: string, p: string) => p.slice(root.length + 1),
   setCurrentRoot: () => {},
@@ -175,5 +177,22 @@ describe("a folder tidied by hand, as the app finds it", () => {
     // And the tag index is told its new size before it is renamed: it isn't indexed again either.
     expect(be.saved.restamp).toEqual([["Phone/Trip/clip.mp4", 900_000_000, 1_700_000_000_777]]);
     expect(useTags.getState().data!.indexed["Videos/clip.mp4"]).toEqual({ s: 900_000_000, m: 1_700_000_000_777 });
+  });
+
+  it("a folder kept off the Home, renamed in Finder with nothing kept by its files: the Home's filter follows it", async () => {
+    before();
+    const { useHome } = await import("../home/store");
+    const was = [item("Phone/Quiet/a.jpg", 100, 1), item("Phone/Quiet/b.jpg", 200, 2)];
+    be.snapshot = nextSnapshot(null, was, () => true, 1000);
+    be.tags = { ...(be.tags as object), tags: {} };
+    useStore.setState({ library: { ...useStore.getState().library!, ratings: {} } });
+    be.home = { version: 1, blocks: [], folders: { mode: "hide", list: ["Phone/Quiet"] }, opensOn: "home" };
+    useHome.setState({ doc: null, docRoot: null });
+    const now = [item("Phone/Calm/a.jpg", 100, 1), item("Phone/Calm/b.jpg", 200, 2)];
+    useStore.setState({ allItems: now, allLoaded: true } as never);
+    await useTags.getState().load();
+    await useStore.getState().reconcileKeys(now);
+    await settle();
+    expect(useHome.getState().doc?.folders.list).toEqual(["Phone/Calm"]);
   });
 });

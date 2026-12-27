@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState, type ReactNode } from "react";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { ask } from "../components/Confirm";
 import { clearStats, useStatsDoc } from "../lib/stats";
 import { useStore } from "../store";
@@ -60,7 +60,7 @@ const GROUPS: { label: string; pages: { id: Page; label: string; icon: ReactNode
       { id: "trash", label: "Trash", icon: <TrashIcon />, words: "deleted restore empty" },
     ],
   },
-  { label: "Viewing", pages: [{ id: "viewing", label: "Look and reading", icon: <Eye />, words: "theme image fit fill crop page turns albums animation series together burst opens on home sort where you were start sound sounds audio volume click menu viewing statistics log history clear" }] },
+  { label: "Viewing", pages: [{ id: "viewing", label: "Look and reading", icon: <Eye />, words: "theme image fit fill crop page turns albums animation series together burst bursts choose cull opens on home sort where you were start sound sounds audio volume click menu viewing statistics log history clear" }] },
   { label: "People", pages: [{ id: "faces", label: "Faces", icon: <Smiley />, words: "people face scan leave out folders photos drawings characters buckets" }] },
   {
     label: "Add-ons",
@@ -80,6 +80,17 @@ const GROUPS: { label: string; pages: { id: Page; label: string; icon: ReactNode
   },
   { label: "App", pages: [{ id: "updates", label: "Updates", icon: <ArrowCircleUp />, words: "update version new release download restart check plugins extensions github" }] },
 ];
+
+/**
+ * A recovery code shown once (see `vaultCode`) and not yet ticked as saved: Settings stays on it, and
+ * says why. True when it does.
+ */
+function codeWaits(): boolean {
+  const st = useStore.getState();
+  if (!st.vaultCode || st.vaultCode.root !== st.root) return false;
+  st.toast("Save the new recovery code first, and tick that you have: it is shown only this once.", "warn");
+  return true;
+}
 
 /** The pages a phone or tablet has. */
 const MOBILE_PAGES: Page[] = ["viewing", "trash", "vault", "plugins", "online"];
@@ -111,8 +122,9 @@ export function Settings() {
   const [navOpen, setNavOpen] = useState(IS_MOBILE && !flagged);
   const [q, setQ] = useState("");
   const updateCount = useUpdateCount();
-  const close = () => s.set({ settingsOpen: false, ...NONE });
+  const close = () => codeWaits() || s.set({ settingsOpen: false, ...NONE });
   const go = (p: Page) => {
+    if (codeWaits()) return;
     const flag = FLAGS.find(([x]) => x === p)?.[1];
     s.set({ settingsOpen: true, ...NONE, ...(flag ? { [flag]: true } : {}) });
     if (!flag) setOwn(p);
@@ -124,11 +136,13 @@ export function Settings() {
     if (!useStore.getState().settingsOpen) useStore.getState().set({ settingsOpen: true });
   });
 
+  const screen = useRef<HTMLDivElement>(null);
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       // Esc in a text field ends the typing; a dialog or menu over Settings has its own Esc.
-      if (e.key !== "Escape" || isTypingTarget(e.target) || dialogOpen()) return;
+      if (e.key !== "Escape" || isTypingTarget(e.target) || dialogOpen(screen.current)) return;
       e.preventDefault();
+      if (codeWaits()) return;
       useStore.getState().set({ settingsOpen: false, ...NONE });
     };
     window.addEventListener("keydown", onKey);
@@ -142,9 +156,11 @@ export function Settings() {
   const listOnly = useShell() === "phone" && navOpen;
 
   return (
-    <div className={`settings-screen ${navOpen ? "nav-open" : ""}`} role="dialog" aria-label="Settings">
+    // On a phone or tablet it lies over the screen it was opened from, whose keys must leave it alone
+    // (Esc here closes Settings, not the picture behind it).
+    <div ref={screen} className={`settings-screen ${navOpen ? "nav-open" : ""}`} role="dialog" aria-label="Settings" data-layer={IS_MOBILE ? "" : undefined}>
       {IS_MOBILE && (
-        <button className="m-icon settings-menu" aria-label="All settings" onClick={() => setNavOpen(true)}>
+        <button className="m-icon settings-menu" aria-label="All settings" onClick={() => codeWaits() || setNavOpen(true)}>
           <CaretLeft />
         </button>
       )}
@@ -198,7 +214,7 @@ export function Settings() {
               <button className="btn sm" onClick={() => void s.rescan()} title="Read the folder again">
                 <ArrowsClockwise /> Rescan
               </button>
-              <button className="btn sm ghost" onClick={s.closeRoot}>
+              <button className="btn sm ghost" onClick={() => codeWaits() || s.closeRoot()}>
                 Close folder
               </button>
             </div>
@@ -479,6 +495,24 @@ function ViewingPage() {
           title="Keep series together"
           info="A series is a few pictures alike that you keep all of: a burst, glasses on and off, an artist's variations. Together, it is one tile in Browse, comes up whole in Sort and the viewer, and one target key files all of it. Apart, each picture comes on its own. Sort suggests series as you go, and Duplicates can keep a group as one."
           toggle={{ on: s.seriesTogether, label: s.seriesTogether ? "Together" : "Apart", onChange: (on) => s.setSeriesTogether(on) }}
+        />
+        <OptionRow
+          title="Bursts"
+          info="Shots taken a moment apart by one camera, to choose from: Sort brings up the whole burst, you keep the ones you want and the rest go to the trash (⌘Z brings them back). A burst is told by the time each shot was taken (and an iPhone's own burst mark), so pictures whose files don't say when they were taken are never one. This sets the longest pause between two shots of a burst."
+          control={
+            <Select
+              compact
+              value={String(s.burstGap)}
+              onChange={(v) => s.setBurstGap(Number(v))}
+              options={[
+                { value: "0", label: "Off" },
+                { value: "1", label: "1 second" },
+                { value: "2", label: "2 seconds" },
+                { value: "3", label: "3 seconds" },
+                { value: "5", label: "5 seconds" },
+              ]}
+            />
+          }
         />
         {s.library && (
           <>

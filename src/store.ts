@@ -10,7 +10,7 @@ import { joined, ordered, pairKey, seriesIndex, together, without } from "./lib/
 import { withSource } from "./lib/sources";
 import { suggestHotkey } from "./lib/hotkeys";
 import { findMoves, firstSeenIn, goneOrphan, identityOf, nextSnapshot, readSnapshot, reusedKeys, seenIn, snapshotSig, type Identity, type Orphan, type Present } from "./lib/reconcile";
-import { dirOf, folderMoves, mover, rekeyRecord, type MovePair } from "./lib/moves";
+import { dirOf, folderMoves, keyAt, mover, rekeyRecord, slashed, splitPath, wentOf, type MovePair } from "./lib/moves";
 import { emitForgotten, emitMoved, partsAre } from "./lib/libraryEvents";
 import { LIBRARY_PARTS } from "./lib/libraryParts";
 import { applyLook, keepLook, resolveMode, startLook, watchSystemMode, type Mode, type ResolvedMode } from "./themes";
@@ -22,6 +22,7 @@ import { childPause, steppedJob, useJobs } from "./lib/jobs";
 import { PART, bucketOf, filedFolder, folderName, fromRoot, inTarget, isFilingName, ownFolderOf, partOf, targetFor, within } from "./lib/filing";
 import { invoke } from "@tauri-apps/api/core";
 import { cue } from "./lib/sounds";
+import { BURST_GAP_S } from "./lib/bursts";
 import { useOnline } from "./lib/online";
 import { IS_MAC, IS_MOBILE } from "./lib/platform";
 import { keptByApp, libraryKeeps, settingChanged } from "./lib/settingsHome";
@@ -105,6 +106,13 @@ interface Toast {
   tone: "info" | "ok" | "warn" | "error";
 }
 
+/** A file or folder moved or renamed in Files, by its paths as the backend gave them. */
+export interface FilesMove {
+  from: string;
+  to: string;
+  dir: boolean;
+}
+
 type UndoEntry =
   | {
       type: "move";
@@ -118,7 +126,11 @@ type UndoEntry =
       batch?: string;
     }
   /** Ratings given (one picture, or many at once): each key's rating and identity before. */
-  | { type: "rating"; prev: [string, number | undefined, Identity | undefined][]; items: MediaItem[] };
+  | { type: "rating"; prev: [string, number | undefined, Identity | undefined][]; items: MediaItem[] }
+  /** An album rated: its rating and its translated version's before (one rating for the two). */
+  | { type: "albumRating"; prev: [string, number | undefined][] }
+  /** Files and folders moved or renamed in Files: each from where to where (paths as the backend gave them). */
+  | { type: "files"; label: string; moves: FilesMove[] };
 
 interface State {
   root: string | null;
@@ -149,6 +161,8 @@ interface State {
   pageTurns: boolean;
   /** Series kept together: whole in Sort (one key files all of it) and one tile in Browse; else each picture alone. */
   seriesTogether: boolean;
+  /** Bursts offered to choose from: shots at most this many seconds apart from one camera (0: off). */
+  burstGap: number;
   /** A library picture put on a board: copied onto it, or pointed at (it follows the picture, and leaves a gap if the picture goes). */
   boardPictures: "copy" | "link";
   /** How a new photo or note on a board is held up: pinned or taped, and where; null, neither. */
@@ -177,6 +191,12 @@ interface State {
   pendingRoot: string | null;
   /** Set after a recovery-code unlock: the user should choose a new passphrase. */
   needsNewPassphrase: boolean;
+  /**
+   * A recovery code just made, shown once, for the library at `root`, until it is ticked as saved:
+   * kept here rather than in the Vault page, so Esc, another page or Back can't lose it (Settings
+   * stays open on it till then).
+   */
+  vaultCode: { root: string; code: string } | null;
   /** item key -> last viewed (ms); lives in .quire.history.json next to the media. */
   viewed: Record<string, number>;
   /** Filter state of the list screens, kept until changed (and across launches). */
@@ -194,7 +214,8 @@ interface State {
   trashOpen: boolean;
   helpOpen: boolean;
   hudHidden: boolean;
-  infoOpen: boolean;
+  /** An album's last page with → pressed on it (its key): the viewer says "End"; → again goes on to the next album, if any. */
+  albumEnd: string | null;
   fullscreen: boolean;
   recentRoots: string[];
   /** What each of them is on, where it is known. */
@@ -256,6 +277,7 @@ interface Actions {
   setFitMode(fitMode: FitMode): void;
   setPageTurns(on: boolean): void;
   setSeriesTogether(on: boolean): void;
+  setBurstGap(seconds: number): void;
   setBoardPictures(v: "copy" | "link"): void;
   setBoardFix(v: Fix | null): void;
   /** These pictures one series (with any series they are in); in the viewer, its members come right after the one on show. */
@@ -266,14 +288,25 @@ interface Actions {
   leaveSeries(keys: string[]): void;
   /** A suggested series turned down: these pictures aren't suggested with `key` again. */
   notSeries(key: string, others: string[]): void;
+  /**
+   * Chosen from a burst: the ones in `keep` stay (and aren't offered as a burst again), the rest of
+   * `burst` go to the trash, one Undo step. Nothing happens when none is kept.
+   */
+  chooseFromBurst(burst: string[], keep: string[]): Promise<void>;
+  /** A burst kept whole, as a series. */
+  keepBurstAsSeries(burst: string[]): void;
+  /** These pictures are no burst to choose from: none of them is offered as one again. */
+  notABurst(burst: string[]): void;
   /** Album folders with URL-escaped names and their decoded names. */
   albumRenamePlan(): Promise<AlbumRename[]>;
   /** Rename those folders (all of the plan, or a chosen subset) and re-key their ratings. */
   applyAlbumRenames(plan: AlbumRename[]): Promise<number>;
   setAutoDecodeAlbumNames(on: boolean): void;
   setAlbumRatingByKey(key: string, rating: number | null): void;
-  /** Link an album to its translated version (or unlink it, with null): linked, the two are one album. */
-  /** Done once the album's tags and artist are split between the two (when unlinked). */
+  /**
+   * Link an album to its translated version (or unlink it, with null): linked, the two are one album.
+   * Done once the album's tags and artist are split between the two (when unlinked).
+   */
   setTranslation(key: string, translation: string | null): Promise<void>;
   recordView(item: MediaItem): void;
   /** The order of a shuffled Browse grid: it changes only when Shuffle is pressed, not when the grid is opened again. */
@@ -484,10 +517,83 @@ export async function albumPages(root: string, album: Album): Promise<MediaItem[
   return items.map((i) => ({ ...i, albumKey: album.key }));
 }
 
+/** The pages around `index` that are one album's, `[first, last]`; on anything but an album's page, the whole queue. */
+export function albumRun(queue: MediaItem[], index: number): [number, number] {
+  const album = queue[index]?.albumKey;
+  if (!album) return [0, Math.max(0, queue.length - 1)];
+  let first = index;
+  let last = index;
+  while (first > 0 && queue[first - 1].albumKey === album) first--;
+  while (last < queue.length - 1 && queue[last + 1].albumKey === album) last++;
+  return [first, last];
+}
+
+/** The queue as it was before Shuffle, to go back to when it is turned off. */
+let beforeShuffle: MediaItem[] | null = null;
+
+/** `queue` in the order `before` had: what has gone since is left out, what came since follows, by name. */
+export function inOrderOf(before: MediaItem[] | null, queue: MediaItem[]): MediaItem[] {
+  const now = new Map(queue.map((q) => [q.key, q]));
+  const out: MediaItem[] = [];
+  for (const b of before ?? []) {
+    const q = now.get(b.key);
+    if (!q) continue;
+    out.push(q);
+    now.delete(b.key);
+  }
+  return [...out, ...sortItems([...now.values()])];
+}
+
+/**
+ * The albums of a slideshow from Albums not read yet: the next one's pages are read once the last one
+ * read is reached, so the slideshow starts at once however many albums it has. `after`: the album
+ * (its original) whose pages end the queue; the queue ending otherwise (another album opened, the
+ * viewer left, shuffled) ends the plan.
+ */
+let albumsAhead: { root: string; albums: Album[]; after: string } | null = null;
+let readingAhead = false;
+
+function aheadHolds(plan: NonNullable<typeof albumsAhead>): boolean {
+  const st = useStore.getState();
+  const last = st.queue[st.queue.length - 1]?.albumKey;
+  return st.root === plan.root && st.screen === "viewer" && st.source.kind === "albums" && !!last && originalOf(last) === plan.after;
+}
+
+/** The next album with pages, onto the end of the queue (one that can't be read is said and passed over). */
+async function readAhead() {
+  const plan = albumsAhead;
+  if (!plan || readingAhead) return;
+  readingAhead = true;
+  try {
+    while (plan.albums.length && albumsAhead === plan) {
+      const album = plan.albums.shift()!;
+      const pages = await albumPages(plan.root, album).catch((e) => {
+        useStore.getState().toast(`${album.name} couldn't be read, so it is left out: ${e}`, "warn");
+        return [];
+      });
+      if (albumsAhead !== plan) return;
+      if (!aheadHolds(plan)) {
+        albumsAhead = null;
+        return;
+      }
+      if (!pages.length) continue;
+      plan.after = originalOf(album.key);
+      useStore.setState({ queue: [...useStore.getState().queue, ...pages] });
+      return;
+    }
+  } finally {
+    readingAhead = false;
+    if (albumsAhead === plan && !plan.albums.length) albumsAhead = null;
+  }
+}
+
+/** More albums of the slideshow are still to come onto the queue. */
+export const albumsComing = () => !!albumsAhead && (readingAhead || albumsAhead.albums.length > 0);
+
 /** A PDF's page stays in its PDF: moved, trashed or edited only as the whole album (said so). */
 function pdfPageStays(item: MediaItem): boolean {
   if (!isPdfPage(item)) return false;
-  useStore.getState().toast("A PDF's pages stay in their PDF: move or trash the whole album in Albums", "warn");
+  useStore.getState().toast("A PDF's pages stay in their PDF: trash the whole album in Albums, or move it in Files", "warn");
   return true;
 }
 /** Where the viewer's back goes: the screen it was opened from; opened again from the viewer (or Activity), where it went before. */
@@ -550,6 +656,15 @@ function loadBoardPictures(): "copy" | "link" {
   }
 }
 
+function loadBurstGap(): number {
+  try {
+    const v = Number(localStorage.getItem("quire.burstGap") ?? BURST_GAP_S);
+    return Number.isFinite(v) && v >= 0 && v <= 10 ? v : BURST_GAP_S;
+  } catch {
+    return BURST_GAP_S;
+  }
+}
+
 function loadSeriesTogether(): boolean {
   try {
     return localStorage.getItem("quire.seriesTogether") !== "0";
@@ -591,6 +706,11 @@ function driveWatch(): () => void {
     );
   }, 15_000);
   return () => clearTimeout(t);
+}
+
+/** The wrong passphrases or recovery codes typed on this device since the vault last opened, said as it opens again. */
+export function sayWrongTries(n: number) {
+  if (n > 0) useStore.getState().toast(`${n} wrong ${n === 1 ? "try" : "tries"} on this device since the last unlock`, "warn");
 }
 
 /** The library's documents in words, for saying what came back (or what couldn't be saved). */
@@ -674,6 +794,8 @@ function letGo(saved: boolean): Promise<void> {
   // A stale library couldn't be saved, whatever the stores say.
   saved &&= !isStale();
   closeViews();
+  // A board's window shows the library's pictures, above other apps: it goes with the library.
+  if (!IS_MOBILE) void import("./scrapbook/boardWindow").then((m) => m.closeBoardWindows()).catch(() => {});
   const released = api.libraryRelease().catch(() => {});
   if (IS_MOBILE) void released.then(() => letGoOfDrive(saved)).catch((e) => useStore.getState().toast(String(e), "error"));
   setCurrentRoot(null);
@@ -743,6 +865,7 @@ export const useStore = create<Store>((set, get) => ({
   fitMode: loadFit(),
   pageTurns: loadPageTurns(),
   seriesTogether: loadSeriesTogether(),
+  burstGap: loadBurstGap(),
   boardPictures: loadBoardPictures(),
   boardFix: loadBoardFix(),
   driveOpen: false,
@@ -758,6 +881,7 @@ export const useStore = create<Store>((set, get) => ({
   vault: null,
   pendingRoot: null,
   needsNewPassphrase: false,
+  vaultCode: null,
   viewed: {},
   navCollapsed: loadPref<{ v: boolean }>("quire.navCollapsed", { v: false }).v,
   sideCollapsed: loadPref<{ v: boolean }>("quire.sideCollapsed", { v: false }).v,
@@ -782,7 +906,7 @@ export const useStore = create<Store>((set, get) => ({
   trashOpen: false,
   helpOpen: false,
   hudHidden: false,
-  infoOpen: false,
+  albumEnd: null,
   fullscreen: false,
   recentRoots: loadRecent(),
   recentKinds: loadRecentKinds(),
@@ -990,16 +1114,32 @@ export const useStore = create<Store>((set, get) => ({
 
   setIndex(i) {
     const n = get().queue.length;
-    const z = get().zoom;
-    const zoom = z.level ? { ...z, level: 0, pan: { px: 0, py: 0 } } : z;
-    if (n === 0) return set({ index: 0, zoom });
-    set({ index: ((i % n) + n) % n, zoom });
+    if (n === 0) return set({ index: 0 });
+    set({ index: ((i % n) + n) % n });
   },
   next() {
-    get().setIndex(get().index + 1);
+    const { queue, index, source, albumEnd, slideshow } = get();
+    const cur = queue[index];
+    // Albums read in the viewer stop at each one's last page ("End" shows); → again goes on to the
+    // next album in the queue, and the last one's end stays (a slideshow pauses there).
+    if (source.kind === "albums" && cur?.albumKey && queue[index + 1]?.albumKey !== cur.albumKey) {
+      const more = index + 1 < queue.length || albumsComing();
+      if (albumEnd !== cur.key) {
+        set({ albumEnd: cur.key });
+        if (!more && slideshow.playing) get().toggleSlideshow();
+        return;
+      }
+      if (index + 1 < queue.length) get().setIndex(index + 1);
+      else if (!more && slideshow.playing) get().toggleSlideshow();
+      return;
+    }
+    get().setIndex(index + 1);
   },
   prev() {
-    get().setIndex(get().index - 1);
+    const { queue, index, source } = get();
+    // An album's first page doesn't go round to its last.
+    if (source.kind === "albums" && index === 0 && queue[0]?.albumKey) return;
+    get().setIndex(index - 1);
   },
 
   toggleShuffle() {
@@ -1008,8 +1148,9 @@ export const useStore = create<Store>((set, get) => ({
     let next: MediaItem[];
     if (shuffle) {
       const inQueue = new Set(queue.map((q) => q.key));
-      next = source.kind === "unsorted" ? unsorted.filter((u) => inQueue.has(u.key)) : sortItems(queue);
+      next = source.kind === "unsorted" ? unsorted.filter((u) => inQueue.has(u.key)) : inOrderOf(beforeShuffle, queue);
     } else {
+      beforeShuffle = queue;
       next = shuffled(queue);
     }
     const idx = cur ? Math.max(0, next.findIndex((i) => i.key === cur.key)) : 0;
@@ -1054,7 +1195,7 @@ export const useStore = create<Store>((set, get) => ({
   async moveCurrent(targetId, folder) {
     const { queue, index, seriesTogether, library, busy } = get();
     const item = queue[index];
-    // An album's page stays in its album: the album moves whole, from Albums.
+    // An album's page stays in its album: the album moves whole, as its folder in Files.
     if (!item || item.albumKey) return;
     // Heard as the key is pressed, not once the files have moved.
     if (!busy && library?.targets.some((t) => t.id === targetId)) cue("move");
@@ -1228,8 +1369,14 @@ export const useStore = create<Store>((set, get) => ({
     try {
       const items = await albumPages(root, other);
       if (!items.length) return get().toast(`${other.name} is empty`, "warn");
-      // The same page (by its number, else its place).
-      set({ queue: items, index: samePages(queue, items).get(index) ?? 0 });
+      // Only this album's pages are swapped (a slideshow's other albums stay), at the same page: by
+      // its number, else its place. The queue as it is now: it may have changed while the pages were read.
+      const now = get().queue;
+      const at = now.findIndex((q) => q.key === cur.key);
+      if (at < 0) return;
+      const [first, last] = albumRun(now, at);
+      const run = now.slice(first, last + 1);
+      set({ queue: [...now.slice(0, first), ...items, ...now.slice(last + 1)], index: first + (samePages(run, items).get(at - first) ?? 0) });
     } catch (e) {
       get().toast(String(e), "error");
     }
@@ -1253,7 +1400,7 @@ export const useStore = create<Store>((set, get) => ({
       const done = await api.albumRenameApply(plan);
       set({ albumsLoaded: false, allStale: true });
       // The albums and everything kept below them.
-      followMoves(done.map((r) => [r.fromKey, r.toKey] as MovePair));
+      followMoves(done.map((r) => [r.fromKey, r.toKey] as MovePair), false, true);
       if (done.length) get().toast(`Renamed ${done.length} album folder${done.length === 1 ? "" : "s"}`, "ok");
       return done.length;
     } catch (e) {
@@ -1273,14 +1420,27 @@ export const useStore = create<Store>((set, get) => ({
     const { root } = get();
     if (!root || albums.length === 0) return;
     const viewerBack = backTo(get());
+    albumsAhead = null;
     set({ loading: "Reading albums…" });
-    try {
-      const items = (await Promise.all(albums.map((a) => albumPages(root, a)))).flat();
-      set({ screen: "viewer", queue: items, index: 0, source: { kind: "albums" }, shuffle: false, loading: null, viewerBack });
-    } catch (e) {
-      set({ loading: null });
-      get().toast(String(e), "error");
+    // The first album with pages opens and plays; the rest are read one at a time as the slideshow
+    // comes to them (readAhead), never all at once.
+    const rest = albums.slice();
+    let items: MediaItem[] = [];
+    let first: Album | undefined;
+    while (!items.length && (first = rest.shift())) {
+      const album = first;
+      items = await albumPages(root, album).catch((e) => {
+        get().toast(`${album.name} couldn't be read, so it is left out: ${e}`, "warn");
+        return [];
+      });
+      if (get().root !== root) return set({ loading: null });
     }
+    set({ loading: null });
+    if (!items.length || !first) return get().toast("Nothing to show in these albums", "warn");
+    set({ screen: "viewer", queue: items, index: 0, source: { kind: "albums" }, shuffle: false, viewerBack });
+    if (rest.length) albumsAhead = { root, albums: rest, after: originalOf(first.key) };
+    if (!get().slideshow.playing) get().toggleSlideshow();
+    void readAhead();
   },
 
   setAlbumRatingByKey(album, rating) {
@@ -1291,10 +1451,14 @@ export const useStore = create<Store>((set, get) => ({
     const key = originalOf(album);
     const albumRatings = { ...library.albumRatings };
     const translation = library.albumTranslations?.[key];
+    const touched = translation ? [key, translation] : [key];
+    // The same again (a key held down): nothing to undo.
+    if (albumRatings[key] === (rating ?? undefined) && (!translation || albumRatings[translation] == null)) return;
+    const prev = touched.map((k) => [k, albumRatings[k]] as [string, number | undefined]);
     if (translation) delete albumRatings[translation];
     if (rating == null) delete albumRatings[key];
     else albumRatings[key] = rating;
-    set({ library: { ...library, albumRatings } });
+    set((s) => ({ library: { ...library, albumRatings }, undoStack: [...s.undoStack.slice(-49), { type: "albumRating", prev }] }));
     get().saveLibrary();
   },
 
@@ -1349,17 +1513,20 @@ export const useStore = create<Store>((set, get) => ({
     if (!root || !pairs.length) return;
     // Moved under a scan still looking (one outside the library too, which follows no key).
     movesMade++;
-    const rel = (abs: string) => abs.slice(root.length).replace(/^\/+/, "");
+    // Paths are matched with `/` between their parts, whatever the backend gave (Windows gives `\`).
+    const rel = (abs: string) => keyAt(root, abs);
     // An item under an old path (the file itself, or a folder above it) gets the new one.
     const moved = (p: string): string | null => {
+      const q = slashed(p);
       for (const [from, to] of pairs) {
-        if (p === from) return to;
-        if (p.startsWith(from.replace(/\/+$/, "") + "/")) return to.replace(/\/+$/, "") + p.slice(from.replace(/\/+$/, "").length);
+        const f = slashed(from).replace(/\/+$/, "");
+        if (q === f) return to;
+        if (q.startsWith(`${f}/`)) return to.replace(/[/\\]+$/, "") + p.slice(f.length);
       }
       return null;
     };
-    const base = root.replace(/\/+$/, "");
-    const inside = (p: string) => p.startsWith(`${base}/`);
+    const base = slashed(root).replace(/\/+$/, "");
+    const inside = (p: string) => slashed(p).startsWith(`${base}/`);
     // A sort target outside the library whose folder (or a folder above it) moved points at its new
     // place; one inside it follows below, with everything else kept by its path.
     const lib = get().library;
@@ -1398,11 +1565,13 @@ export const useStore = create<Store>((set, get) => ({
     const at = current ? queue.indexOf(current) : -1;
     const index = queue.length === 0 ? 0 : at >= 0 ? at : Math.min(get().index, queue.length - 1);
     // Undo can't bring back from where its files no longer are: steps whose files moved since are let go.
-    const undoStack = get().undoStack.filter((e) => (e.type === "move" ? !e.moves.some(([, to]) => moved(to) != null) : !e.items.some((i) => moved(i.primary) != null)));
+    const undoStack = get().undoStack.filter((e) =>
+      e.type === "move" ? !e.moves.some(([, to]) => moved(to) != null) : e.type === "files" ? !e.moves.some((m) => moved(m.to) != null) : e.type === "albumRating" ? !e.prev.some(([k]) => moved(k.startsWith("/") ? k : `${base}/${k}`) != null) : !e.items.some((i) => moved(i.primary) != null),
+    );
     set({ queue, index, allItems, unsorted, undoStack, infoItem: get().infoItem ? fix(get().infoItem!) : null, albumsLoaded: false, ...(targetsMoved ? { library: { ...lib!, targets: targets! } } : {}) });
     if (targetsMoved) void get().saveLibrary();
     // Files and whole folders: what is kept by key goes with them, whether loaded or not.
-    followMoves(pairs.filter(([from, to]) => inside(from) && inside(to)).map(([from, to]) => [rel(from), rel(to)] as MovePair));
+    followMoves(pairs.filter(([from, to]) => inside(from) && inside(to)).map(([from, to]) => [rel(from), rel(to)] as MovePair), false, true);
     // Moved out of a target to where Sort looks: found by a scan (what was in a folder needn't be
     // loaded), begun after the move is followed so it isn't taken for one from before it.
     if (pairs.some(([from, to]) => inside(from) && inside(to) && sortedBefore(rel(from)) && !sortedAfter(rel(to)))) void get().rescan(true);
@@ -1443,7 +1612,9 @@ export const useStore = create<Store>((set, get) => ({
       }
     }
     const rest = shuffled(all.filter((_, k) => k !== pick));
-    set({ screen: "viewer", queue: [all[pick], ...rest], index: 0, source: { kind: "browse" }, shuffle: true, settingsOpen: false, trashOpen: false });
+    // Shuffle off later: everything in name order (there was no order before this one).
+    beforeShuffle = null;
+    set({ screen: "viewer", queue: [all[pick], ...rest], index: 0, source: { kind: "browse" }, shuffle: true, settingsOpen: false, trashOpen: false, viewerBack: backTo(get()) });
     get().toast("Surprise!", "ok");
   },
 
@@ -1458,15 +1629,16 @@ export const useStore = create<Store>((set, get) => ({
     const root = get().pendingRoot ?? get().root;
     if (!root) return false;
     const slow = driveWatch();
+    let wrong: number;
     try {
-      if (recovery) await api.vaultUnlockRecovery(root, secret);
-      else await api.vaultUnlock(root, secret);
+      wrong = recovery ? await api.vaultUnlockRecovery(root, secret) : await api.vaultUnlock(root, secret);
     } catch (e) {
       slow();
       get().toast(String(e), "error");
       return false;
     }
     slow();
+    sayWrongTries(wrong);
     set({ pendingRoot: null, needsNewPassphrase: recovery });
     await get().openRoot(root);
     if (recovery) set({ vaultOpen: true });
@@ -1477,14 +1649,16 @@ export const useStore = create<Store>((set, get) => ({
     const root = get().pendingRoot ?? get().root;
     if (!root) return false;
     const slow = driveWatch();
+    let wrong: number;
     try {
-      await api.vaultUnlockQuick(root);
+      wrong = await api.vaultUnlockQuick(root);
     } catch (e) {
       slow();
       get().toast(String(e), "error");
       return false;
     }
     slow();
+    sayWrongTries(wrong);
     set({ pendingRoot: null, needsNewPassphrase: false });
     await get().openRoot(root);
     return true;
@@ -1572,7 +1746,7 @@ export const useStore = create<Store>((set, get) => ({
       allItems: withSorted(drop(s.allItems), made),
     });
     get().saveLibrary();
-    if (replace) followMoves([[item.key, made.key]], true);
+    if (replace) followMoves([[item.key, made.key]], true, true);
   },
 
   async revertItem(item, quiet = false) {
@@ -1710,8 +1884,9 @@ export const useStore = create<Store>((set, get) => ({
     if (playing) {
       // Hide the HUD for the show (like H), and remember whether we were the ones who hid it.
       const hidByShow = cur.hideUi && !get().hudHidden;
-      if (hidByShow) set({ hudHidden: true, infoOpen: false });
-      set({ slideshow: { ...cur, playing, hidByShow } });
+      if (hidByShow) set({ hudHidden: true });
+      // Info doesn't stand over a slideshow.
+      set({ slideshow: { ...cur, playing, hidByShow }, infoItem: null, infoAlbum: null });
       get().toast(`Slideshow: ${cur.interval}s per image. ${IS_MOBILE ? "Tap the picture for the controls, hold Play for the speed" : "Enter pauses, H shows the controls"}`);
     } else {
       if (cur.hidByShow && get().hudHidden && !get().immersive) set({ hudHidden: false });
@@ -1794,14 +1969,15 @@ export const useStore = create<Store>((set, get) => ({
 
   toggleImmersive() {
     const immersive = !get().immersive;
-    set({ immersive, hudHidden: immersive, infoOpen: false });
+    // Immersive is the picture alone: Info closes.
+    set({ immersive, hudHidden: immersive, ...(immersive ? { infoItem: null, infoAlbum: null } : {}) });
     if (immersive) get().toast("Immersive mode. Press C to leave");
   },
 
   toggleHud() {
     const hudHidden = !get().hudHidden;
     // Showing the HUD also leaves immersive mode; hiding it alone keeps the theme background.
-    set({ hudHidden, immersive: hudHidden ? get().immersive : false, infoOpen: false });
+    set({ hudHidden, immersive: hudHidden ? get().immersive : false });
   },
 
   setPageTurns(on) {
@@ -1814,6 +1990,12 @@ export const useStore = create<Store>((set, get) => ({
     keepHere("quire.seriesTogether", on ? "1" : "0");
     set({ seriesTogether: on });
     settingChanged({ seriesTogether: on });
+  },
+
+  setBurstGap(seconds) {
+    keepHere("quire.burstGap", String(seconds));
+    set({ burstGap: seconds });
+    settingChanged({ burstGap: seconds });
   },
 
   setBoardPictures(v) {
@@ -1875,6 +2057,33 @@ export const useStore = create<Store>((set, get) => ({
     get().saveLibrary();
   },
 
+  async chooseFromBurst(burst, keep) {
+    const { library, allItems, queue } = get();
+    if (!library || !keep.length) return;
+    const byKey = new Map([...allItems, ...queue].map((i) => [i.key, i]));
+    const gone = burst.filter((k) => !keep.includes(k)).map((k) => byKey.get(k)).filter((i): i is MediaItem => !!i);
+    // Marked first: what was kept isn't offered again even if a trashing below fails.
+    set({ library: { ...library, burstsDone: [...new Set([...(library.burstsDone ?? []), ...keep])] } });
+    get().saveLibrary();
+    const batch = uid();
+    let n = 0;
+    for (const item of gone) if (await get().trashItem(item, true, batch)) n++;
+    if (n) cue("trash");
+    get().toast(n ? `Kept ${keep.length}, ${n} to the trash (⌘Z brings ${n === 1 ? "it" : "them"} back)` : `Kept ${keep.length}`, n ? "warn" : "ok");
+  },
+
+  keepBurstAsSeries(burst) {
+    get().makeSeries(burst);
+    get().notABurst(burst);
+  },
+
+  notABurst(burst) {
+    const { library } = get();
+    if (!library || !burst.length) return;
+    set({ library: { ...library, burstsDone: [...new Set([...(library.burstsDone ?? []), ...burst])] } });
+    get().saveLibrary();
+  },
+
   toggleFit() {
     const fitMode: FitMode = get().fitMode === "fit" ? "fill" : "fit";
     get().setFitMode(fitMode);
@@ -1896,15 +2105,17 @@ export const useStore = create<Store>((set, get) => ({
       const batch = top.type === "move" ? top.batch : undefined;
       let n = 0;
       do {
+        undoing = get().undoStack[get().undoStack.length - 1];
         await undoTop();
         n++;
       } while (batch && isBatch(get().undoStack[get().undoStack.length - 1], batch));
       if (top.type === "move") get().toast(`Undid: ${top.label}${n > 1 ? ` (${n} pictures)` : ""}`, "ok");
+      if (top.type === "files") get().toast(`Undid: ${top.label}`, "ok");
     } catch (e) {
       // Off the list: one step that can't be undone mustn't stand in front of every one before it.
-      const failed = get().undoStack[get().undoStack.length - 1];
-      set({ undoStack: get().undoStack.slice(0, -1) });
-      const what = failed?.type === "move" ? `"${failed.label}" (${failed.item.name})` : "the rating";
+      const failed = undoing;
+      set({ undoStack: get().undoStack.filter((x) => x !== failed) });
+      const what = failed?.type === "move" ? `"${failed.label}" (${failed.item.name})` : failed?.type === "files" ? `"${failed.label}"` : "the rating";
       get().toast(`Couldn't undo ${what}: ${e}. It is off the undo list; its files are where they are now.`, "error");
     } finally {
       set({ busy: false });
@@ -1988,9 +2199,10 @@ export const useStore = create<Store>((set, get) => ({
   },
 
   openSortQueue() {
-    const { unsorted, shuffle, seriesTogether, library } = get();
-    const queue = shuffle ? shuffled(unsorted) : unsorted;
-    set({ screen: "viewer", queue: seriesTogether ? together(queue, seriesIndex(library?.series)) : queue, index: 0, source: { kind: "unsorted" } });
+    const { unsorted, shuffle, seriesTogether, library, root } = get();
+    const shown = shuffle ? shuffled(unsorted) : unsorted;
+    const queue = seriesTogether ? together(shown, seriesIndex(library?.series)) : shown;
+    set({ screen: "viewer", queue, index: sortPlace?.root === root ? placeIn(queue, sortPlace) : 0, source: { kind: "unsorted" } });
   },
 
   async toggleFullscreen() {
@@ -2003,11 +2215,22 @@ export const useStore = create<Store>((set, get) => ({
   async emptyTrash() {
     const { root, library } = get();
     if (!root || !library) return { deleted: 0, left: [] };
-    const deleted = await api.emptyTrash(root, library);
+    const before = (await api.scanTrash(root, library)) ?? [];
+    let deleted = 0;
+    let failed: unknown = null;
+    try {
+      deleted = await api.emptyTrash(root, library);
+    } catch (e) {
+      failed = e;
+    }
     // Emptied, everything that was in it is gone for good: what is known of it, everywhere. Stopped
-    // halfway, what is still in it keeps what is known of it.
-    const left = (await api.scanTrash(root, library)) ?? [];
-    if (!left.length) forgetGone({ keys: [], folders: [library.trashDir] });
+    // or failed half way, what did go is forgotten all the same (else a file moved onto its name
+    // later would take it over), and what is still in it keeps what is known of it.
+    const left = (await api.scanTrash(root, library).catch(() => null)) ?? before;
+    const trashDir = library.trashDir.replace(/\/+$/, "");
+    if (!left.length) forgetGone({ keys: [], folders: [trashDir] });
+    else forgetGone(wentOf(before.map((i) => i.key), left.map((i) => i.key), trashDir));
+    if (failed) throw failed;
     return { deleted, left };
   },
 }));
@@ -2074,6 +2297,7 @@ export function forgetGone(g: Gone) {
       sources: drop(lib.sources),
       series,
       seriesNot: pairsKept(lib.seriesNot),
+      burstsDone: lib.burstsDone?.filter((k) => !gone(k)),
       albumRatings: drop(lib.albumRatings)!,
       albumLanguages: drop(lib.albumLanguages),
       albumCovers: drop(lib.albumCovers),
@@ -2083,7 +2307,7 @@ export function forgetGone(g: Gone) {
     },
     viewed: drop(s.viewed)!,
     // A step that would bring back what is gone can't be undone any more: off the list, not in the way.
-    undoStack: s.undoStack.filter((e) => (e.type === "move" ? !gone(e.toKey) : !e.prev.some(([k]) => gone(k)))),
+    undoStack: s.undoStack.filter((e) => (e.type === "move" ? !gone(e.toKey) : e.type === "files" ? !e.moves.some((m) => gone(keyAt(root, m.to))) : !e.prev.some(([k]) => gone(k)))),
   });
   scheduleHistorySave();
   void s.saveLibrary();
@@ -2150,7 +2374,7 @@ async function reconcileNow(items: MediaItem[], unread: string[]): Promise<void>
   const faced = new Set(named ? [...people.faces.filter((f) => named.faces[f.id]).map((f) => f.key), ...Object.keys(named.present ?? {})] : []);
   const versions = useVersions.getState();
   const versioned = new Set(versions.linksFor === root ? Object.values(versions.links).flatMap((l) => [l.madeAt, l.fromAt]) : []);
-  const inSeries = new Set([...(lib.series ?? []).flat(), ...(lib.seriesNot ?? []).flatMap((p) => p.split("|"))]);
+  const inSeries = new Set([...(lib.series ?? []).flat(), ...(lib.seriesNot ?? []).flatMap((p) => p.split("|")), ...(lib.burstsDone ?? [])]);
   const kept = (k: string) => k in lib.ratings || k in (lib.sources ?? {}) || k in assigned || ownTags(k) || faced.has(k) || versioned.has(k);
   const keys = new Set([...Object.keys(lib.ratings), ...Object.keys(lib.sources ?? {}), ...Object.keys(assigned), ...Object.keys(d?.tags ?? {}).filter(ownTags), ...faced, ...versioned, ...inSeries]);
   // What is kept for an album (its rating, language, cover, translation link, tags): a PDF's is the
@@ -2168,7 +2392,13 @@ async function reconcileNow(items: MediaItem[], unread: string[]): Promise<void>
   }
   const occupied = new Set<string>();
   for (const k of present) for (let dir = dirOf(k); dir && !occupied.has(dir); dir = dirOf(dir)) occupied.add(dir);
-  const vacated = new Set([...albumKeys].filter((a) => a && !pdfKept.has(a) && !occupied.has(a) && !unseen(a)));
+  // Folders kept off the Home or out of People's face scan: renamed outside the app, their files are
+  // looked for as an album's are, so the folder found again takes its setting along (else it would
+  // show under its new name, as nothing kept by its files would lead to it).
+  const { homeFilterFolders } = await import("./home/store");
+  const hidden = [...(await homeFilterFolders(root)), ...(named?.exclude ?? []), ...Object.keys(named?.kinds ?? {})].map((f) => f.replace(/\/+$/, ""));
+  if (useStore.getState().root !== root) return;
+  const vacated = new Set([...albumKeys, ...hidden].filter((a) => a && !pdfKept.has(a) && !occupied.has(a) && !unseen(a)));
   const inVacated = (k: string) => {
     for (let dir = dirOf(k); dir && vacated.size; dir = dirOf(dir)) if (vacated.has(dir)) return true;
     return false;
@@ -2265,7 +2495,7 @@ async function reconcileNow(items: MediaItem[], unread: string[]): Promise<void>
   // series apart. So its place counts as something kept, and the snapshot ages it. A PDF's page
   // goes with its PDF.
   const lib2 = useStore.getState().library ?? lib;
-  const inSeries2 = new Set([...(lib2.series ?? []).flat(), ...(lib2.seriesNot ?? []).flatMap((p) => p.split("|"))]);
+  const inSeries2 = new Set([...(lib2.series ?? []).flat(), ...(lib2.seriesNot ?? []).flatMap((p) => p.split("|")), ...(lib2.burstsDone ?? [])]);
   const placed = (k: string) => inSeries2.has(k) && !k.startsWith(trashPrefix);
   // The reused names found: the file there now is another picture.
   const renewed = new Set(moves.map(([from]) => from).filter((k) => present.has(k)));
@@ -2315,9 +2545,11 @@ let movesMade = 0;
  * lib/libraryEvents). Those not loaded yet are loaded for it, and load what they keep first: they
  * would otherwise stay behind under the old keys. `files`: every pair is a single file (a picture
  * sorted, trashed, edited), so what is kept is looked up by its key and not passed over whole.
+ * `made`: the app made these moves itself, each onto a name free on the drive, so what is still kept
+ * under a new key is of a file gone since, and what moved takes its place (see `rekeyRecord`).
  */
-export function followMoves(pairs: MovePair[], files = false) {
-  const move = mover(pairs, files);
+export function followMoves(pairs: MovePair[], files = false, made = false) {
+  const move = mover(pairs, files, made);
   if (!pairs.some(([a, b]) => a !== b)) return;
   movesMade++;
   // The viewing log is only added to: it notes the move, and its reader follows it.
@@ -2343,6 +2575,8 @@ export function followMoves(pairs: MovePair[], files = false) {
     const series = seriesMoved ? lib.series!.map((list) => list.map((k) => move(k) ?? k)) : null;
     const notSeriesMoved = (lib.seriesNot ?? []).some((k) => k.split("|").some((x) => move(x) != null));
     const seriesNot = notSeriesMoved ? lib.seriesNot!.map((k) => k.split("|").map((x) => move(x) ?? x)).map(([a, b]) => pairKey(a, b)) : null;
+    // Pictures of a burst already chosen from, by their keys.
+    const burstsDone = (lib.burstsDone ?? []).some((k) => move(k) != null) ? lib.burstsDone!.map((k) => move(k) ?? k) : null;
     const rootsMoved = lib.albumRoots.some((r) => move(r) != null);
     // A sort target (a bucket too) in the library follows its folder.
     const targetsMoved = lib.targets.some((t) => !t.path.startsWith("/") && move(t.path) != null);
@@ -2352,7 +2586,7 @@ export function followMoves(pairs: MovePair[], files = false) {
     const fromMoved = !move.keys && Object.values(trashKeys ?? lib.trashFrom ?? {}).some((k) => move(k) != null);
     const trashFrom = fromMoved ? Object.fromEntries(Object.entries(trashKeys ?? lib.trashFrom ?? {}).map(([k, v]) => [k, move(v) ?? v])) : trashKeys;
     const trashDir = move.keys ? null : move(lib.trashDir);
-    if (ratings || ids || albumRatings || albumLanguages || albumCovers || sources || albumTranslations || albumNotVersions || series || seriesNot || rootsMoved || targetsMoved || trashFrom || trashDir) {
+    if (ratings || ids || albumRatings || albumLanguages || albumCovers || sources || albumTranslations || albumNotVersions || series || seriesNot || burstsDone || rootsMoved || targetsMoved || trashFrom || trashDir) {
       useStore.setState({
         library: {
           ...lib,
@@ -2366,6 +2600,7 @@ export function followMoves(pairs: MovePair[], files = false) {
           albumNotVersions: albumNotVersions ?? lib.albumNotVersions,
           series: series ?? lib.series,
           seriesNot: seriesNot ?? lib.seriesNot,
+          burstsDone: burstsDone ?? lib.burstsDone,
           albumRoots: rootsMoved ? lib.albumRoots.map((r) => move(r) ?? r) : lib.albumRoots,
           targets: targetsMoved ? lib.targets.map((t) => (!t.path.startsWith("/") && move(t.path) != null ? { ...t, path: move(t.path)! } : t)) : lib.targets,
           trashFrom: trashFrom ?? lib.trashFrom,
@@ -2435,7 +2670,7 @@ export function applyMove(moves: [string, string][], from: MediaItem, to: MediaI
   void useStore.getState().saveLibrary();
   // Tags, faces, artists, fingerprints and the rest go with it, into the trash too: Restore (to
   // wherever) and Undo bring them back the same way, and Empty Trash forgets them with it.
-  followMoves([[from.key, to.key]], true);
+  followMoves([[from.key, to.key]], true, true);
 }
 
 /**
@@ -2518,6 +2753,9 @@ async function fingerprintRated(items: MediaItem[]) {
 
 const isBatch = (e: UndoEntry | undefined, batch: string) => e?.type === "move" && e.batch === batch;
 
+/** The step Undo is on now: off the list if it fails, wherever it is on it by then. */
+let undoing: UndoEntry | undefined;
+
 /** The last thing done, undone (the store's undo, one entry at a time). */
 async function undoTop() {
   const { undoStack, library } = useStore.getState();
@@ -2525,7 +2763,16 @@ async function undoTop() {
   const set = useStore.setState;
   const entry = undoStack[undoStack.length - 1];
   if (!entry || !library) return;
-  if (entry.type === "rating") {
+  if (entry.type === "albumRating") {
+    const albumRatings = { ...library.albumRatings };
+    for (const [key, rating] of entry.prev) {
+      if (rating == null) delete albumRatings[key];
+      else albumRatings[key] = rating;
+    }
+    set({ library: { ...library, albumRatings }, undoStack: undoStack.slice(0, -1) });
+    get().saveLibrary();
+    get().toast("Album rating restored");
+  } else if (entry.type === "rating") {
     const ratings = { ...library.ratings };
     const ids = { ...(library.ids ?? {}) };
     for (const [key, rating, id] of entry.prev) {
@@ -2537,8 +2784,13 @@ async function undoTop() {
     set({ library: { ...library, ratings, ids }, undoStack: undoStack.slice(0, -1) });
     get().saveLibrary();
     get().toast(entry.prev.length === 1 ? "Rating restored" : `${entry.prev.length} ratings restored`);
+  } else if (entry.type === "files") {
+    await undoFiles(entry);
   } else {
     await api.restoreFiles(entry.moves);
+    // The library as it is now: a rating given or an import made while the files went back stays.
+    const library = get().library;
+    if (!library) return;
     const ratings = { ...library.ratings };
     if (entry.toKey in ratings) {
       ratings[entry.fromKey] = ratings[entry.toKey];
@@ -2570,13 +2822,94 @@ async function undoTop() {
       index: at,
       unsorted,
       allItems,
-      undoStack: undoStack.slice(0, -1),
+      undoStack: get().undoStack.filter((e) => e !== entry),
     });
     get().saveLibrary();
     // Back where it was: its tags and fingerprints too (a trashed one kept them there).
-    if (entry.toKey !== entry.fromKey) followMoves([[entry.toKey, entry.fromKey]], true);
+    if (entry.toKey !== entry.fromKey) followMoves([[entry.toKey, entry.fromKey]], true, true);
     void import("./versionsStore").then(({ useVersions }) => useVersions.getState().load(true));
   }
+}
+
+/**
+ * Files and folders moved or renamed in Files, put back: the files by their paths, all of them or
+ * none (a pair goes back together, and nothing is put over a file there now); each folder back into
+ * its folder and given its name again. What went back is followed, also when one couldn't.
+ */
+async function undoFiles(entry: Extract<UndoEntry, { type: "files" }>) {
+  const root = useStore.getState().root;
+  if (!root) return;
+  useStore.setState({ undoStack: useStore.getState().undoStack.filter((e) => e !== entry) });
+  const back: [string, string][] = [];
+  try {
+    const files = entry.moves.filter((m) => !m.dir);
+    if (files.length) {
+      await api.restoreFiles(files.map((m) => [m.from, m.to]));
+      back.push(...files.map((m) => [m.to, m.from] as [string, string]));
+    }
+    for (const m of entry.moves.filter((m) => m.dir)) {
+      const was = splitPath(m.from);
+      let at = m.to;
+      if (splitPath(at).dir !== was.dir) at = await api.moveDir(root, at, was.dir || "/", "Files");
+      if (splitPath(at).name !== was.name) at = await api.fsRename(root, at, was.name);
+      back.push([m.to, at]);
+    }
+  } finally {
+    if (back.length) {
+      useStore.getState().relocatePaths(back);
+      // Out of the trash again (put there in Files): the note of where each came from goes.
+      const lib = useStore.getState().library;
+      const keys = back.map(([, at]) => keyAt(root, at));
+      const notes = Object.keys(lib?.trashFrom ?? {}).filter((k) => keys.some((b) => within(k, b)));
+      if (lib && notes.length) {
+        useStore.setState({ library: { ...lib, trashFrom: Object.fromEntries(Object.entries(lib.trashFrom ?? {}).filter(([k]) => !notes.includes(k))) } });
+        void useStore.getState().saveLibrary();
+      }
+      useStore.setState({ allStale: true, albumsLoaded: false });
+    }
+  }
+}
+
+/** Files and folders moved or renamed in Files, on the undo list as one step (⌘Z puts them all back). */
+export function noteFilesMoved(label: string, moves: FilesMove[]) {
+  const done = moves.filter((m) => m.from !== m.to);
+  if (done.length) useStore.setState((s) => ({ undoStack: [...s.undoStack.slice(-49), { type: "files", label, moves: done }] }));
+}
+
+// Another picture on show (turned to, moved on from, another opened, the viewer left): the loupe
+// starts at fit again, and an album's "End" goes.
+useStore.subscribe((st, prev) => {
+  const now = st.screen === "viewer" ? st.queue[st.index]?.key : undefined;
+  const was = prev.screen === "viewer" ? prev.queue[prev.index]?.key : undefined;
+  if (now === was || (!st.zoom.level && !st.albumEnd)) return;
+  useStore.setState({ zoom: st.zoom.level ? { ...st.zoom, level: 0, pan: { px: 0, py: 0 } } : st.zoom, albumEnd: null });
+});
+
+// A slideshow from Albums: the next album read once the last one read is reached; its plan ends
+// with the queue it was for.
+useStore.subscribe((st) => {
+  const plan = albumsAhead;
+  if (!plan) return;
+  if (!aheadHolds(plan)) {
+    albumsAhead = null;
+    return;
+  }
+  const at = st.queue[st.index]?.albumKey;
+  if (at && originalOf(at) === plan.after) void readAhead();
+});
+
+/** Where Sort was (the picture on show and its place), to open there again after a visit elsewhere. */
+let sortPlace: { root: string | null; key: string; index: number } | null = null;
+useStore.subscribe((st) => {
+  if (st.screen !== "viewer" || st.source.kind !== "unsorted") return;
+  const cur = st.queue[st.index];
+  if (cur && (sortPlace?.key !== cur.key || sortPlace.index !== st.index || sortPlace.root !== st.root)) sortPlace = { root: st.root, key: cur.key, index: st.index };
+});
+
+/** The picture Sort was on, if it is still waiting; else the one now in its place (the next after it), or the last. */
+export function placeIn(queue: MediaItem[], place: { key: string; index: number }): number {
+  const at = queue.findIndex((q) => q.key === place.key);
+  return at >= 0 ? at : Math.max(0, Math.min(place.index, queue.length - 1));
 }
 
 // A move done: a key pressed during the next is said again.

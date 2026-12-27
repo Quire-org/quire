@@ -14,7 +14,7 @@ describe("an item's address", () => {
   });
 
   it("keeps the path whole and its time in a query the protocols leave aside", () => {
-    expect(mediaUrl({ primary: "/vol/a?b.jpg", modified: 5 })).toBe("asset://localhost/%2Fvol%2Fa%3Fb.jpg?v=5");
+    expect(mediaUrl({ primary: "/vol/a?b.jpg", modified: 5 })).toBe("media://localhost/%2Fvol%2Fa%3Fb.jpg?v=5");
     expect(mediaUrl({ primary: "/vol/a.jpg", vaultId: "ab12", modified: 5 })).toBe("vault://localhost/ab12?v=5");
   });
 });

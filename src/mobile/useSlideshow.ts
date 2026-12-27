@@ -22,6 +22,8 @@ export function useSlideshow() {
   const seconds = useStore((s) => s.slideshow.interval);
   const alone = useStore((s) => s.queue.length < 2);
   const index = useStore((s) => s.index);
+  // At an album's end the next step says "End" first, then goes on: timed again from there.
+  const albumEnd = useStore((s) => s.albumEnd);
   const current = useStore(selectCurrent);
   const key = current?.key;
   const video = current?.kind === "video";
@@ -41,7 +43,7 @@ export function useSlideshow() {
       }
     }, LOOK_MS);
     return () => clearInterval(look);
-  }, [playing, seconds, key, index, video, ended]);
+  }, [playing, seconds, key, index, video, ended, albumEnd]);
 
   useEffect(() => {
     if (!playing) return;

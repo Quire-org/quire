@@ -1,6 +1,8 @@
 //! Signing in to GitHub, so a plugin in a private repository can be installed and updated. GitHub's
 //! device flow: the app shows a short code, the user approves it on github.com, and the app is
 //! told. The sign-in is read-only and only reaches the repositories the user chose for the GitHub App.
+//! Its token is renewed as it runs out (`token`); one GitHub won't take or renew any more is forgotten,
+//! and the user is asked to sign in again (`signed_in`).
 //! Kept in the Keychain on Apple's systems (on iOS for this device alone); on Linux in a file only this
 //! user can read (0600, so any program running as this user can); on Windows in a file under the app's
 //! Local AppData folder, which stays on this computer, sealed by Windows to this user's account (see
@@ -11,12 +13,25 @@ use serde::{Deserialize, Serialize};
 /// The GitHub App Quire signs in with (its client ID, which isn't a secret).
 const CLIENT_ID: &str = "Iv23liMXz4pdUWz35abv";
 
-/// What the sign-in is kept as.
+/// What the sign-in is kept as. A GitHub App's sign-in runs out (after 8 hours, when the app is set up
+/// so): it then comes with a token to get a new one with, good for months. Times in seconds since 1970.
 #[derive(Serialize, Deserialize)]
 struct Kept {
     token: String,
     login: String,
+    /// When `token` runs out; none when it doesn't.
+    #[serde(default)]
+    expires: Option<u64>,
+    #[serde(default)]
+    refresh: Option<String>,
+    /// When `refresh` runs out; none when it doesn't (or isn't known).
+    #[serde(default)]
+    refresh_expires: Option<u64>,
 }
+
+/// What GitHub's answer to a request made with the sign-in's token is turned into when it refuses the
+/// token (HTTP 401), and what is said once a new one can't be had: the sign-in is forgotten then.
+pub const SIGN_IN_AGAIN: &str = "GitHub no longer accepts the sign-in: sign in to GitHub again (Settings → Plugins)";
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -53,13 +68,126 @@ fn client() -> Result<reqwest::blocking::Client, String> {
     reqwest::blocking::Client::builder().user_agent(concat!("Quire/", env!("CARGO_PKG_VERSION"))).timeout(std::time::Duration::from_secs(30)).build().map_err(|e| e.to_string())
 }
 
+/// Signed in as whom, judged here without asking GitHub: a sign-in whose token ran out with no way to a
+/// new one is no sign-in.
 pub fn status() -> Status {
-    Status { login: read().map(|k| k.login) }
+    Status { login: read().filter(|k| standing(k, now()) != Standing::Over).map(|k| k.login) }
 }
 
-/// The sign-in's token, when there is one.
-pub fn token() -> Option<String> {
-    read().map(|k| k.token)
+fn now() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+/// How long before its end a token is renewed, so one doesn't run out on the way.
+const RENEW_BEFORE: u64 = 5 * 60;
+
+#[derive(Debug, PartialEq)]
+enum Standing {
+    Good,
+    /// Run out, or about to: a new one is to be had.
+    Renew,
+    /// Run out, and no new one to be had.
+    Over,
+}
+
+fn standing(k: &Kept, now: u64) -> Standing {
+    match k.expires {
+        Some(at) if now + RENEW_BEFORE >= at => match (&k.refresh, k.refresh_expires) {
+            (Some(_), Some(until)) if now >= until => Standing::Over,
+            (Some(_), _) => Standing::Renew,
+            (None, _) if now >= at => Standing::Over,
+            (None, _) => Standing::Good,
+        },
+        _ => Standing::Good,
+    }
+}
+
+/// The sign-in's token, renewed first when it has run out or is about to; none when there is no sign-in
+/// (or one GitHub has said no to renewing, which is forgotten).
+fn token() -> Option<String> {
+    let kept = read()?;
+    match standing(&kept, now()) {
+        Standing::Good => Some(kept.token),
+        Standing::Over => {
+            let _ = sign_out();
+            None
+        }
+        // Not renewed for now (GitHub out of reach): the old one is tried, and GitHub says.
+        Standing::Renew => match renew(&kept) {
+            Renewed::Token(t) => Some(t),
+            Renewed::Refused => None,
+            Renewed::Unreachable => Some(kept.token),
+        },
+    }
+}
+
+enum Renewed {
+    Token(String),
+    /// GitHub won't give a new one: the sign-in is forgotten.
+    Refused,
+    Unreachable,
+}
+
+/// A new token for the sign-in, with the token it came with for that, kept in place of the old.
+fn renew(kept: &Kept) -> Renewed {
+    let Some(refresh) = kept.refresh.as_deref() else {
+        let _ = sign_out();
+        return Renewed::Refused;
+    };
+    let sent = client().and_then(|http| {
+        http.post("https://github.com/login/oauth/access_token")
+            .header("Accept", "application/json")
+            .form(&[("client_id", CLIENT_ID), ("grant_type", "refresh_token"), ("refresh_token", refresh)])
+            .send()
+            .map_err(|e| e.to_string())
+    });
+    let answer: TokenAnswer = match sent.and_then(|r| r.json().map_err(|e| e.to_string())) {
+        Ok(a) => a,
+        Err(_) => return Renewed::Unreachable,
+    };
+    match kept_from(answer, kept.login.clone(), now()) {
+        Some(new) => {
+            // Used now even when it couldn't be kept: the next time renews again.
+            if let Err(e) = write(&new) {
+                eprintln!("[github] {e}");
+            }
+            Renewed::Token(new.token)
+        }
+        None => {
+            let _ = sign_out();
+            Renewed::Refused
+        }
+    }
+}
+
+/// What to keep from GitHub's answer with a token, for `login`; none when it gave no token.
+fn kept_from(answer: TokenAnswer, login: String, now: u64) -> Option<Kept> {
+    Some(Kept {
+        token: answer.access_token?,
+        login,
+        expires: answer.expires_in.map(|s| now + s),
+        refresh: answer.refresh_token,
+        refresh_expires: answer.refresh_token_expires_in.map(|s| now + s),
+    })
+}
+
+/// `ask` with the sign-in's token; none when there is no sign-in. When GitHub refuses the token
+/// (`ask` gives `SIGN_IN_AGAIN`), a new one is had and asked with once; when none can be had, or that
+/// is refused too, the sign-in is forgotten, and Settings shows it signed out.
+pub fn signed_in<T>(ask: impl Fn(&str) -> Result<T, String>) -> Option<Result<T, String>> {
+    let token = token()?;
+    Some(match ask(&token) {
+        Err(e) if e == SIGN_IN_AGAIN => match read().map(|k| renew(&k)) {
+            Some(Renewed::Token(t)) => ask(&t).inspect_err(|e| {
+                if e == SIGN_IN_AGAIN {
+                    let _ = sign_out();
+                }
+            }),
+            Some(Renewed::Unreachable) => Err("could not reach GitHub to renew the sign-in".into()),
+            Some(Renewed::Refused) | None => Err(e),
+        },
+        other => other,
+    })
 }
 
 pub fn start() -> Result<Started, String> {
@@ -73,6 +201,10 @@ pub fn start() -> Result<Started, String> {
 #[derive(Deserialize)]
 struct TokenAnswer {
     access_token: Option<String>,
+    /// Seconds: given when the GitHub App's sign-ins run out, with the token to renew them with.
+    expires_in: Option<u64>,
+    refresh_token: Option<String>,
+    refresh_token_expires_in: Option<u64>,
     error: Option<String>,
 }
 
@@ -91,10 +223,10 @@ pub fn check(device_code: &str) -> Result<Checked, String> {
         .map_err(|e| format!("could not reach GitHub: {e}"))?
         .json()
         .map_err(|e| format!("GitHub's answer: {e}"))?;
-    match (answer.access_token, answer.error.as_deref()) {
+    match (answer.access_token.clone(), answer.error.as_deref()) {
         (Some(token), _) => {
             let user: User = http.get("https://api.github.com/user").header("Accept", "application/vnd.github+json").bearer_auth(&token).send().map_err(|e| format!("could not reach GitHub: {e}"))?.json().map_err(|e| format!("GitHub's answer: {e}"))?;
-            write(&Kept { token, login: user.login })?;
+            write(&kept_from(answer, user.login, now()).expect("it has a token"))?;
             Ok(Checked::Done)
         }
         (None, Some("authorization_pending")) => Ok(Checked::Waiting),
@@ -144,7 +276,7 @@ const MOST_PAGES: usize = 10;
 fn ask<T: serde::de::DeserializeOwned>(http: &reqwest::blocking::Client, token: &str, path: &str, query: &[(&str, String)]) -> Result<T, String> {
     let resp = http.get(format!("https://api.github.com{path}")).header("Accept", "application/vnd.github+json").bearer_auth(token).query(query).send().map_err(|e| format!("could not reach GitHub: {e}"))?;
     match resp.status().as_u16() {
-        401 => Err("GitHub no longer accepts this sign-in: sign out and sign in again".into()),
+        401 => Err(SIGN_IN_AGAIN.into()),
         403 | 429 => Err("GitHub asks to wait a moment before searching again".into()),
         code if !(200..300).contains(&code) => Err(format!("GitHub answered HTTP {code}")),
         _ => resp.json().map_err(|e| format!("GitHub's answer: {e}")),
@@ -153,29 +285,33 @@ fn ask<T: serde::de::DeserializeOwned>(http: &reqwest::blocking::Client, token: 
 
 /// Every repository the sign-in reaches, private ones too: those of the accounts the GitHub App is installed on.
 pub fn my_repos() -> Result<Vec<Repo>, String> {
-    let token = token().ok_or("not signed in to GitHub")?;
     let http = client()?;
-    let accounts: Installations = ask(&http, &token, "/user/installations", &[("per_page", PER_PAGE.to_string())])?;
-    let mut all = Vec::new();
-    for account in accounts.installations {
-        for page in 1..=MOST_PAGES {
-            let got: InstalledRepos = ask(&http, &token, &format!("/user/installations/{}/repositories", account.id), &[("per_page", PER_PAGE.to_string()), ("page", page.to_string())])?;
-            let last = got.repositories.len() < PER_PAGE;
-            all.extend(got.repositories);
-            if last {
-                break;
+    signed_in(|token| {
+        let accounts: Installations = ask(&http, token, "/user/installations", &[("per_page", PER_PAGE.to_string())])?;
+        let mut all = Vec::new();
+        for account in accounts.installations {
+            for page in 1..=MOST_PAGES {
+                let got: InstalledRepos = ask(&http, token, &format!("/user/installations/{}/repositories", account.id), &[("per_page", PER_PAGE.to_string()), ("page", page.to_string())])?;
+                let last = got.repositories.len() < PER_PAGE;
+                all.extend(got.repositories);
+                if last {
+                    break;
+                }
             }
         }
-    }
-    Ok(all)
+        Ok(all)
+    })
+    .unwrap_or_else(|| Err(NOT_SIGNED_IN.into()))
 }
 
 /// GitHub's search by name: public repositories, and private ones the sign-in reaches.
 pub fn search_repos(words: &str) -> Result<Vec<Repo>, String> {
-    let token = token().ok_or("not signed in to GitHub")?;
-    let found: Found = ask(&client()?, &token, "/search/repositories", &[("q", format!("{words} in:name")), ("per_page", "30".to_string())])?;
+    let http = client()?;
+    let found: Found = signed_in(|token| ask(&http, token, "/search/repositories", &[("q", format!("{words} in:name")), ("per_page", "30".to_string())])).unwrap_or_else(|| Err(NOT_SIGNED_IN.into()))?;
     Ok(found.items)
 }
+
+const NOT_SIGNED_IN: &str = "not signed in to GitHub (Settings → Plugins)";
 
 fn read() -> Option<Kept> {
     serde_json::from_slice(&load()?).ok()
@@ -322,6 +458,28 @@ mod tests {
         let out = serde_json::to_value(&got).unwrap();
         assert_eq!(out["userCode"], "WDJB-MJHT");
         assert_eq!(out["verificationUri"], "https://github.com/login/device");
+    }
+
+    #[test]
+    fn a_sign_in_is_renewed_as_it_runs_out_and_over_when_it_cant_be() {
+        let answer: TokenAnswer = serde_json::from_str(r#"{"access_token":"ghu_a","expires_in":28800,"refresh_token":"ghr_b","refresh_token_expires_in":15897600,"token_type":"bearer","scope":""}"#).unwrap();
+        let k = kept_from(answer, "ann".into(), 1000).unwrap();
+        assert_eq!((k.token.as_str(), k.expires, k.refresh.as_deref(), k.refresh_expires), ("ghu_a", Some(29_800), Some("ghr_b"), Some(15_898_600)));
+        assert_eq!(standing(&k, 1000), Standing::Good);
+        // A few minutes before it runs out, and after: renewed.
+        assert_eq!(standing(&k, 29_800 - RENEW_BEFORE), Standing::Renew);
+        assert_eq!(standing(&k, 40_000), Standing::Renew);
+        // The renewing token run out too: over.
+        assert_eq!(standing(&k, 15_898_600), Standing::Over);
+        // A token that runs out with nothing to renew it: good until then, over after.
+        let lone = Kept { refresh: None, refresh_expires: None, ..kept_from(serde_json::from_str(r#"{"access_token":"t","expires_in":100}"#).unwrap(), "ann".into(), 0).unwrap() };
+        assert_eq!(standing(&lone, 50), Standing::Good);
+        assert_eq!(standing(&lone, 100), Standing::Over);
+        // One that doesn't run out, and one kept before any of this was: good, until GitHub says no.
+        let old: Kept = serde_json::from_str(r#"{"token":"t","login":"ann"}"#).unwrap();
+        assert_eq!(standing(&old, u64::MAX / 2), Standing::Good);
+        // No token in the answer (a refused renewal): nothing to keep.
+        assert!(kept_from(serde_json::from_str(r#"{"error":"bad_refresh_token"}"#).unwrap(), "ann".into(), 0).is_none());
     }
 
     /// Windows' move of a sign-in 1.0.0 kept in the clear (here with a stand-in for its sealing): read

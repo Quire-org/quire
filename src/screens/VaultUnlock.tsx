@@ -1,6 +1,7 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useStore } from "../store";
 import { Modal } from "../components/Modal";
+import { IS_MOBILE } from "../lib/platform";
 import { Fingerprint, Key, LockKey } from "@phosphor-icons/react";
 
 /** Passphrase (or recovery code) prompt for a folder with a locked vault. */
@@ -12,6 +13,23 @@ export function VaultUnlock() {
   const root = s.pendingRoot ?? "";
   const quick = s.vault?.quickRemembered ? s.vault.quickMethod : null;
   const quickLabel = quick === "touchid" ? "Unlock with Touch ID" : quick === "faceid" ? "Unlock with Face ID" : quick === "hello" ? "Unlock with Windows Hello" : "Unlock (remembered on this computer)";
+
+  // On a phone or tablet that remembers the vault, Face ID is asked for at once, with no keyboard
+  // raised under it; on a computer the passphrase field takes the keys and Touch ID waits for a press.
+  const faceNow = IS_MOBILE && !!quick;
+  const quickUnlock = async () => {
+    setBusy(true);
+    await s.unlockVaultQuick();
+    setBusy(false);
+  };
+  const asked = useRef(false);
+  useEffect(() => {
+    if (!faceNow || asked.current) return;
+    asked.current = true;
+    void quickUnlock();
+    // Once, as it opens.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [faceNow]);
 
   const go = async () => {
     setBusy(true);
@@ -26,15 +44,7 @@ export function VaultUnlock() {
         <LockKey /> <span className="mono">{root.split("/").filter(Boolean).slice(-2).join("/")}</span> is encrypted.
       </p>
       {quick && (
-        <button
-          className="btn primary"
-          disabled={busy}
-          onClick={async () => {
-            setBusy(true);
-            await s.unlockVaultQuick();
-            setBusy(false);
-          }}
-        >
+        <button className="btn primary" disabled={busy} onClick={() => void quickUnlock()}>
           <Fingerprint /> {quickLabel}
         </button>
       )}
@@ -51,7 +61,7 @@ export function VaultUnlock() {
           placeholder={recovery ? "Recovery code (XXXX-XXXX-…)" : "Passphrase"}
           value={secret}
           onChange={(e) => setSecret(e.target.value)}
-          autoFocus
+          autoFocus={!faceNow}
         />
         <button className="btn primary" type="submit" disabled={busy || !secret.trim()}>
           Unlock

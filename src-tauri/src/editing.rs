@@ -36,15 +36,19 @@ fn apply_edit(vs: &VaultLock, root: PathBuf, library: LibraryPlaces, item: Media
     let (_job, ctl) = control(job.as_deref(), "Editing", "Edit");
     let trash = library::deletable(&root, &library.trash_path(&root))?;
     let tools = edit::tools();
-    let primary = PathBuf::from(&item.primary);
-    let files: Vec<PathBuf> = item.files.iter().map(PathBuf::from).collect();
+    // The picture and its files: in the library (or a place it keeps outside), nothing hidden.
+    let (primary, files) = item_paths(&root, &item.primary, &item.files)?;
     // Read the input sharing the vault, run ffmpeg holding nothing, then a moment alone with
-    // the vault (or folder) to put the result in place.
-    let prepared = with_ctx_read(vs, &root, |ctx| edit::prepare(ctx, &primary, &op))?;
+    // the vault (or folder) to put the result in place. Nothing made in the clear beside a locked vault.
+    let prepared = with_ctx_read(vs, &root, |ctx| {
+        ctx.not_beside_a_locked_vault()?;
+        edit::prepare(ctx, &primary, &op)
+    })?;
     let produced = prepared.produce(&tools, &op, replace, &ctl, |p| {
         let _ = on_progress.send(p);
     })?;
     let (outcome, new_item) = with_ctx(vs, &root, |ctx| {
+        ctx.not_beside_a_locked_vault()?;
         // The original, replaced, is kept for Revert; either way the result says what it was made from.
         let from = ctx.fingerprint(&primary).ok();
         let away = match (&from, replace) {
@@ -68,6 +72,27 @@ fn apply_edit(vs: &VaultLock, root: PathBuf, library: LibraryPlaces, item: Media
     Ok(EditResult { item: new_item, trashed: outcome.trashed.iter().map(|(a, b)| (a.to_string_lossy().into_owned(), b.to_string_lossy().into_owned())).collect() })
 }
 
+/// An item's primary file and all its files, each one a command may move (`library::movable`): in the
+/// library or a place it keeps outside, not the library itself, nothing hidden on the way.
+fn item_paths(root: &Path, primary: &str, files: &[String]) -> Result<(PathBuf, Vec<PathBuf>), String> {
+    let primary = library::movable(root, Path::new(primary))?;
+    let files = files.iter().map(|f| library::movable(root, Path::new(f))).collect::<Result<Vec<_>, _>>()?;
+    Ok((primary, files))
+}
+
+/// A file name a plugin gives: one plain part, not hidden, and no `:` (on Windows, `C:x.png` names
+/// another drive's folder and `x.png:s` a hidden stream of the file).
+fn plugin_file_name(name: &str) -> Result<String, String> {
+    use std::path::Component;
+    let name = name.trim();
+    let mut parts = Path::new(name).components();
+    let one = matches!((parts.next(), parts.next()), (Some(Component::Normal(n)), None) if n == std::ffi::OsStr::new(name));
+    if !one || name.contains(['/', '\\', ':']) || name.starts_with('.') {
+        return Err("invalid file name".into());
+    }
+    Ok(name.to_string())
+}
+
 /// Save a new file into `dir` (collision-safe). Encrypted when a vault is open. Made `from` a
 /// picture (a plugin's result, by plugin `by`): linked to it as a version, called `note`.
 #[tauri::command]
@@ -75,10 +100,7 @@ fn apply_edit(vs: &VaultLock, root: PathBuf, library: LibraryPlaces, item: Media
 pub(crate) async fn write_media_file(vs: VS<'_>, root: String, dir: String, name: String, data_base64: String, from: Option<String>, by: Option<String>, note: Option<String>) -> Result<String, String> {
     use base64::Engine;
     let root = PathBuf::from(root);
-    let name = name.trim().to_string();
-    if name.is_empty() || name.contains('/') || name.contains('\\') || name.starts_with('.') {
-        return Err("invalid file name".into());
-    }
+    let name = plugin_file_name(&name)?;
     let vs = vs.share();
     blocking(move || {
         let bytes = base64::engine::general_purpose::STANDARD.decode(data_base64.as_bytes()).map_err(|e| format!("bad data: {e}"))?;
@@ -151,10 +173,7 @@ pub(crate) async fn replace_media_file(vs: VS<'_>, root: String, library: Librar
     use base64::Engine;
     let root = PathBuf::from(root);
     let trash = library::deletable(&root, &library.trash_path(&root))?;
-    let name = name.trim().to_string();
-    if name.is_empty() || name.contains('/') || name.contains('\\') || name.starts_with('.') {
-        return Err("invalid file name".into());
-    }
+    let name = plugin_file_name(&name)?;
     let vs = vs.share();
     blocking(move || {
         let bytes = base64::engine::general_purpose::STANDARD.decode(data_base64.as_bytes()).map_err(|e| format!("bad data: {e}"))?;
@@ -255,9 +274,9 @@ pub(crate) async fn version_revert(vs: VS<'_>, root: String, library: LibraryPla
     blocking(move || {
         let root = PathBuf::from(root);
         let trash = library::deletable(&root, &library.trash_path(&root))?;
-        let primary = PathBuf::from(&item.primary);
-        let files: Vec<PathBuf> = item.files.iter().map(PathBuf::from).collect();
+        let (primary, files) = item_paths(&root, &item.primary, &item.files)?;
         with_ctx(&vs, &root, |ctx| {
+            ctx.not_beside_a_locked_vault()?;
             let r = versions::revert(ctx, &primary, &files, &trash)?;
             let dir = primary.parent().unwrap_or(&root).to_path_buf();
             let it = ctx.scan(&dir, &[]).into_iter().find(|i| i.files.iter().any(|f| r.restored.iter().any(|p| Path::new(f) == p))).ok_or("the original was not found after putting it back")?;
@@ -280,4 +299,33 @@ pub(crate) async fn kept_originals(vs: VS<'_>, root: String) -> Result<versions:
 pub(crate) async fn kept_originals_forget(vs: VS<'_>, root: String) -> Result<usize, String> {
     let vs = vs.share();
     blocking(move || with_ctx(&vs, Path::new(&root), versions::forget_kept)).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_plugins_file_name_is_one_plain_part() {
+        assert_eq!(plugin_file_name("  page 1 cleaned.png ").unwrap(), "page 1 cleaned.png");
+        for bad in ["", "  ", ".", "..", ".hidden.png", "a/b.png", "a\\b.png", "C:x.png", "x.png:stream", "/x.png", "C:\\x.png"] {
+            assert!(plugin_file_name(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn an_edit_takes_only_the_librarys_own_files() {
+        let root = Path::new("/Volumes/Edit Card/Library");
+        let paths = |files: &[&str]| item_paths(root, files[0], &files.iter().map(|f| f.to_string()).collect::<Vec<_>>());
+        let ok = paths(&["/Volumes/Edit Card/Library/Trip/a.jpg", "/Volumes/Edit Card/Library/Trip/a.cr2"]).unwrap();
+        assert_eq!(ok.0, root.join("Trip/a.jpg"));
+        for bad in [
+            &["/Volumes/Edit Card/Other/a.jpg"][..],
+            &["/Volumes/Edit Card/Library/../Other/a.jpg"],
+            &["/Volumes/Edit Card/Library/.quire.originals/x/a.jpg"],
+            &["/Volumes/Edit Card/Library/Trip/a.jpg", "/Volumes/Edit Card/Library/.vault/index"],
+        ] {
+            assert!(paths(bad).is_err(), "{bad:?}");
+        }
+    }
 }

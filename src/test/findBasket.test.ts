@@ -1,8 +1,10 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { FindItem } from "../plugins/find";
 
+/** Backend commands a test answers itself; the rest answer nothing. */
+const be = vi.hoisted(() => ({}) as Record<string, unknown>);
 vi.mock("../lib/api", () => ({
-  api: new Proxy({} as Record<string, unknown>, { get: (t, k: string) => t[k] ?? (async () => null) }),
+  api: new Proxy(be, { get: (t, k: string) => t[k] ?? (async () => null) }),
   mediaUrl: () => "",
   thumbUrl: () => "",
   canThumb: () => false,
@@ -69,5 +71,90 @@ describe("the basket, for any other platform", () => {
     expect(entry()?.album).toBeUndefined();
     f.setPages(work(5), [0, 1, 2, 3, 4]);
     expect(entry()?.only).toBeUndefined();
+  });
+});
+
+describe("Find's data that can't be read", () => {
+  it("stays unread: nothing is saved over it, said once, and the library can still close", async () => {
+    const { flushAll } = await import("../lib/pending");
+    // What earlier tests left waiting, written first.
+    await flushAll();
+    const saves: unknown[] = [];
+    be.findStateLoad = async () => {
+      throw new Error("the find file couldn't be read");
+    };
+    be.findStateSave = async (_root: string, data: unknown) => void saves.push(data);
+    const toast = vi.fn();
+    useStore.setState({ root: "/lib2", toast } as never);
+    useFind.setState({ basketsFor: null, baskets: {} } as never);
+    await useFind.getState().loadBaskets();
+    await useFind.getState().loadBaskets();
+    expect(useFind.getState().basketsFor).toBeNull();
+    expect(toast).toHaveBeenCalledTimes(1);
+    // Nothing to keep a work in: not saved, and nothing waits to be.
+    useFind.getState().toggleBasket(work(1));
+    expect(await flushAll()).toEqual([]);
+    expect(saves).toEqual([]);
+    delete be.findStateLoad;
+    delete be.findStateSave;
+  });
+});
+
+describe("works taken out of the basket", () => {
+  beforeEach(() => {
+    useFinders.setState({ finders: { p: { pluginId: "p", platform: "gallery", albums: false } as never } });
+    useFind.setState({ takenOut: {} });
+  });
+
+  it("are remembered, by platform, when the reader takes one out; put in again, it is off the list", () => {
+    const toast = vi.fn();
+    useStore.setState({ toast } as never);
+    const f = useFind.getState();
+    f.toggleBasket(work(3));
+    expect(useFind.getState().takenOut).toEqual({});
+    f.toggleBasket(work(3));
+    expect(Object.keys(useFind.getState().takenOut.gallery)).toEqual(["w1"]);
+    // Changed their mind: in again, and no longer marked.
+    useFind.getState().toggleBasket(work(3));
+    expect(useFind.getState().takenOut.gallery).toEqual({});
+    expect(toast).toHaveBeenCalledWith(expect.stringMatching(/^In the basket again: you took it out on/), "ok");
+  });
+
+  it("go off the list when a page of one is kept again (into the basket another way)", () => {
+    useFind.setState({ takenOut: { gallery: { w1: 1 } } });
+    useFind.getState().setPages(work(30), [4]);
+    expect(useFind.getState().takenOut.gallery).toEqual({});
+  });
+});
+
+describe("a comic", () => {
+  it("of several pages comes in as an album unless said otherwise; of one page, as a picture", async () => {
+    const { importAsOf } = await import("../findStore");
+    expect(importAsOf(work(12, { comic: true }), false)).toBe("album");
+    expect(importAsOf(work(1, { comic: true }), false)).toBe("singles");
+    expect(importAsOf(work(12), false)).toBe("singles");
+    expect(importAsOf({ ...work(12, { comic: true }), as: "singles" }, false)).toBe("singles");
+  });
+});
+
+describe("an artist's page", () => {
+  it("opens on the first kind of their work they have any of, and stays on a kind the reader chose", async () => {
+    const { finder } = await import("../plugins/find");
+    const kinds = [
+      { value: "pictures", label: "Pictures" },
+      { value: "comics", label: "Comics" },
+    ];
+    useFinders.setState({ finders: { p: { pluginId: "p", platform: "gallery", artistOptions: kinds, sections: [{ id: "new", label: "New", options: [] }] } as never } });
+    // Only comics: no pictures at all.
+    const list = vi.spyOn(finder, "list").mockImplementation(async (_id, a) => ({ items: a.option === "comics" ? [work(12, { comic: true })] : [], artists: [], artist: null, next: null, title: null, total: null }));
+    useFind.getState().open({ section: "artist", author: { id: "7", name: "Kaze" } });
+    await vi.waitFor(() => expect(useFind.getState().view.option).toBe("comics"));
+    await vi.waitFor(() => expect(useFind.getState().items.map((i) => i.id)).toEqual(["w1"]));
+    // Pictures chosen: shown, empty as they are.
+    useFind.getState().open({ option: "pictures" });
+    await vi.waitFor(() => expect(list).toHaveBeenLastCalledWith("p", expect.objectContaining({ option: "pictures" })));
+    await new Promise((r) => setTimeout(r, 10));
+    expect(useFind.getState().view.option).toBe("pictures");
+    list.mockRestore();
   });
 });

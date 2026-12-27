@@ -1,3 +1,5 @@
+import { IS_WINDOWS } from "./platform";
+
 /**
  * Keys follow their files. Everything the app keeps about a file or folder is kept under its path
  * relative to the opened folder (its key). When files or folders move, a pair [old, new] says so:
@@ -8,25 +10,27 @@ export type MovePair = [string, string];
 /**
  * What `mover` makes. `keys`, when the moves were of single files only: the keys that moved, so what
  * is kept by key is looked up by them instead of passed over whole (one file sorted needn't cost a
- * pass over every rating, tag and fingerprint).
+ * pass over every rating, tag and fingerprint). `made`: moves the app made itself, each onto a name
+ * that was free on the drive, so whatever is still kept under a new key is of a file gone since (an
+ * Empty trash stopped half way, a file deleted in Finder): what moved there takes its place.
  */
-export type Mover = ((key: string) => string | null) & { keys?: string[] };
+export type Mover = ((key: string) => string | null) & { keys?: string[]; made?: boolean };
 
 /**
  * A key's new key after some moves, or null when it didn't move. Looked up by the key itself and
  * each folder above it, so thousands of moves cost no more per key than one. `files`: every pair is
  * a file (not a folder), so only the keys themselves move.
  */
-export function mover(pairs: MovePair[], files = false): Mover {
+export function mover(pairs: MovePair[], files = false, made = false): Mover {
   const to = new Map<string, string>();
   for (const [a, b] of pairs) {
     const from = a.replace(/\/+$/, "");
     const dest = b.replace(/\/+$/, "");
     if (from && dest && from !== dest && !to.has(from)) to.set(from, dest);
   }
-  if (!to.size) return Object.assign(() => null, { keys: [] });
+  if (!to.size) return Object.assign(() => null, { keys: [], made });
   // A PDF's pages are keyed under it ("book.pdf#3"): one among them needs the whole look.
-  if (files && ![...to.keys()].some((k) => /\.pdf$/i.test(k))) return Object.assign((key: string) => to.get(key) ?? null, { keys: [...to.keys()] });
+  if (files && ![...to.keys()].some((k) => /\.pdf$/i.test(k))) return Object.assign((key: string) => to.get(key) ?? null, { keys: [...to.keys()], made });
   const look = (key: string): string | null => {
     const own = to.get(key);
     if (own != null) return own;
@@ -36,21 +40,26 @@ export function mover(pairs: MovePair[], files = false): Mover {
     }
     return null;
   };
-  return (key) => {
-    const found = look(key);
-    if (found != null) return found;
-    // A PDF's page is keyed "book.pdf#3": it goes where its PDF went.
-    const page = /^(.+\.pdf)(#\d+)$/i.exec(key);
-    if (!page) return null;
-    const pdf = look(page[1]);
-    return pdf == null ? null : pdf + page[2];
-  };
+  return Object.assign(
+    (key: string) => {
+      const found = look(key);
+      if (found != null) return found;
+      // A PDF's page is keyed "book.pdf#3": it goes where its PDF went.
+      const page = /^(.+\.pdf)(#\d+)$/i.exec(key);
+      if (!page) return null;
+      const pdf = look(page[1]);
+      return pdf == null ? null : pdf + page[2];
+    },
+    { made },
+  );
 }
 
 /**
  * A record with its moved keys under their new ones, or null when none moved. What the new key has
  * already stays (a file looked at again since it moved keeps that), or is merged with what moved
- * (`merge`: tags, both kept); the old entry goes either way.
+ * (`merge`: tags, both kept); the old entry goes either way. Moves the app made itself (`move.made`)
+ * went onto names free on the drive: what the new key has is of a file gone since, and what moved
+ * takes its place.
  */
 export function rekeyRecord<T>(rec: Record<string, T>, move: Mover, merge?: (here: T, moved: T) => T): Record<string, T> | null {
   const moved: [string, string, T][] = [];
@@ -63,7 +72,7 @@ export function rekeyRecord<T>(rec: Record<string, T>, move: Mover, merge?: (her
   const out = { ...rec };
   for (const [k] of moved) delete out[k];
   for (const [, to, v] of moved) {
-    if (!(to in out)) out[to] = v;
+    if (!(to in out) || move.made) out[to] = v;
     else if (merge) out[to] = merge(out[to], v);
   }
   return out;
@@ -74,6 +83,41 @@ export const has = (rec: object, k: string) => Object.prototype.hasOwnProperty.c
 
 /** The folder of a key ("" at the top). */
 export const dirOf = (key: string) => (key.includes("/") ? key.slice(0, key.lastIndexOf("/")) : "");
+
+/**
+ * A path as the backend gave it, with `/` between its parts. On Windows the backend's paths have
+ * `\`, where keys and the app's own paths have `/`; elsewhere a `\` is a letter a name may have.
+ */
+export const slashed = (path: string, windows = IS_WINDOWS) => (windows ? path.replace(/\\/g, "/") : path);
+
+/** The key of a path the backend gave, under the library's folder (the path itself when outside it). */
+export function keyAt(root: string, path: string, windows = IS_WINDOWS): string {
+  const r = slashed(root, windows).replace(/\/+$/, "");
+  const p = slashed(path, windows).replace(/\/+$/, "");
+  return p === r ? "" : p.startsWith(`${r}/`) ? p.slice(r.length + 1) : p;
+}
+
+/** The folder a path the backend gave is in, and its name. */
+export function splitPath(path: string, windows = IS_WINDOWS): { dir: string; name: string } {
+  const p = slashed(path, windows).replace(/\/+$/, "");
+  const cut = p.lastIndexOf("/");
+  return { dir: cut < 0 ? "" : p.slice(0, cut), name: p.slice(cut + 1) };
+}
+
+/**
+ * What went of files listed before (by key), from those still there after: their keys, and the
+ * folders below `top` that none of them is left in (an album trashed whole, emptied with its pages).
+ */
+export function wentOf(before: Iterable<string>, after: Iterable<string>, top = ""): { keys: string[]; folders: string[] } {
+  const still = new Set(after);
+  const keys = [...new Set(before)].filter((k) => !still.has(k));
+  const below = (d: string) => !!d && d !== top && (!top || d.startsWith(`${top}/`));
+  const kept = new Set<string>();
+  for (const k of still) for (let d = dirOf(k); below(d); d = dirOf(d)) kept.add(d);
+  const folders = new Set<string>();
+  for (const k of keys) for (let d = dirOf(k); below(d) && !kept.has(d); d = dirOf(d)) folders.add(d);
+  return { keys, folders: [...folders].sort() };
+}
 
 /**
  * Folders moved as a whole, read from the files found moved: every file found from one folder went

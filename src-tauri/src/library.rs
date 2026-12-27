@@ -69,6 +69,9 @@ pub struct Library {
     /// Pictures said not to be a series, though they looked it: "<key>|<key>".
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub series_not: Vec<String>,
+    /// Pictures of a burst already chosen from (the ones kept): not offered as a burst again.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bursts_done: Vec<String>,
     /// Item key → where it came from (a platform in Find: its id, link, title, artist, tags).
     #[serde(default)]
     pub sources: BTreeMap<String, serde_json::Value>,
@@ -114,6 +117,7 @@ impl Default for Library {
             album_not_versions: vec![],
             series: vec![],
             series_not: vec![],
+            bursts_done: vec![],
             sources: BTreeMap::new(),
             rest: serde_json::Map::new(),
         }

@@ -4,13 +4,26 @@ import { ArrowSquareOut, GithubLogo } from "@phosphor-icons/react";
 import { api, type GitHubCode, type GitHubStatus } from "../lib/api";
 import { useStore } from "../store";
 
+/** Who is shown signed in, told to look again. */
+const lookAgain = new Set<() => void>();
+
+/** After an error from GitHub: when it says the sign-in is gone (it ran out, or was taken back on GitHub, and the app forgot it), Settings shows it signed out. */
+export function afterGitHubError(e: unknown) {
+  if (/sign in to GitHub again|not signed in to GitHub/.test(String(e))) for (const f of lookAgain) f();
+}
+
 /** Signing in to GitHub, for plugins in private repositories: a code to approve there. */
 export function GitHubSignIn({ onSignedIn }: { onSignedIn: (yes: boolean) => void }) {
   const toast = useStore((s) => s.toast);
   const [status, setStatus] = useState<GitHubStatus | null>(null);
   const [code, setCode] = useState<GitHubCode | null>(null);
   const [busy, setBusy] = useState(false);
-  useEffect(() => void api.githubStatus().then(setStatus, () => {}), []);
+  useEffect(() => {
+    const look = () => void api.githubStatus().then(setStatus, () => {});
+    look();
+    lookAgain.add(look);
+    return () => void lookAgain.delete(look);
+  }, []);
   useEffect(() => onSignedIn(!!status?.login), [status, onSignedIn]);
 
   // GitHub asked until it says the code was approved. The app may be away in the browser meanwhile:

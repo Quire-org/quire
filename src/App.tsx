@@ -31,6 +31,7 @@ import { useScrapbook } from "./scrapbook/store";
 import { KeepDialog } from "./components/KeepDialog";
 import { FindSourceDialog } from "./components/FindSourceDialog";
 import { SeriesAddDialog } from "./components/SeriesAdd";
+import { BurstPicker } from "./components/BurstPicker";
 import { InfoPanel } from "./components/InfoPanel";
 import { ActivityScreen } from "./components/Activity";
 import { Settings } from "./screens/Settings";
@@ -45,6 +46,7 @@ import { FolderBrowserHost } from "./components/FolderBrowser";
 import { listenForSounds } from "./lib/sounds";
 import { listen } from "@tauri-apps/api/event";
 import { useUpdates } from "./lib/updates";
+import { closeBoardWindows } from "./scrapbook/boardWindow";
 
 export default function App() {
   const screen = useStore((s) => s.screen);
@@ -126,9 +128,7 @@ export default function App() {
           useStore.getState().toast(`Not saved: ${docWords(failed).join(", ")}. Close the window again to close without ${failed.length === 1 ? "it" : "them"}.`, "error");
           return;
         }
-        await import("@tauri-apps/api/webviewWindow")
-          .then(async ({ getAllWebviewWindows }) => Promise.all((await getAllWebviewWindows()).filter((w) => w.label.startsWith("board-")).map((w) => w.destroy())))
-          .catch(() => {});
+        await closeBoardWindows().catch(() => {});
         await getCurrentWindow()
           .destroy()
           .catch((err) => {
@@ -214,6 +214,7 @@ export default function App() {
       <KeepDialog />
       <FindSourceDialog />
       <SeriesAddDialog />
+      <BurstPicker />
       {/* The viewer has its own, docked between its bars. */}
       <InfoPanel />
       {pendingRoot && <VaultUnlock />}

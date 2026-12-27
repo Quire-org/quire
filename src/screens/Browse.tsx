@@ -22,7 +22,7 @@ import { FiltersButton, FiltersPanel } from "../components/Filters";
 import { FILTERS_OFF, moveMany, rateMany, trashMany, useBrowseItems, type SortSel } from "./browseItems";
 import { Thumb } from "../components/Thumb";
 import { Deco } from "../components/Deco";
-import { dialogOpen, isTypingTarget } from "../lib/hotkeys";
+import { dialogOpen, isControlTarget, isTypingTarget } from "../lib/hotkeys";
 import { formatBytes } from "../lib/format";
 import type { MediaItem } from "../lib/types";
 import { tileShapes } from "../lib/tileShapes";
@@ -180,6 +180,11 @@ export function Browse() {
     const queue = tiles.flatMap((t) => t.members);
     s.openViewer(queue, Math.max(0, queue.indexOf(tiles[i].item)), { kind: "browse" });
   };
+  /** Everything shown, from the first, as a slideshow. */
+  const play = () => {
+    open(0);
+    if (!useStore.getState().slideshow.playing) useStore.getState().toggleSlideshow();
+  };
   const onTileClick = (i: number, e: MouseEvent) => {
     // A series' tile selects all of it.
     const keys = tiles[i].members.map((m) => m.key);
@@ -266,7 +271,8 @@ export function Browse() {
       if (key === "p") useStore.getState().openPeople();
       if (key === "w") useStore.getState().openArtists();
       if (key === "h") s.toggleChrome();
-      if (key === "enter" && items.length) open(0);
+      // Enter on a focused button is that button's; held down, it starts nothing more.
+      if (key === "enter" && items.length && !e.repeat && !isControlTarget(e.target)) play();
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
@@ -335,7 +341,7 @@ export function Browse() {
         </div>
 
         <hr className="rule" />
-        <button className="btn primary" disabled={!items.length} onClick={() => open(0)}>
+        <button className="btn primary" disabled={!items.length} onClick={play}>
           <Play /> Slideshow <kbd className="kbd">⏎</kbd>
         </button>
         <button className="btn sm" onClick={() => void s.surprise()} title="A random item you haven't seen lately">

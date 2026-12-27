@@ -24,6 +24,7 @@ HTMLCanvasElement.prototype.getContext = (() => null) as never;
 const { useStore } = await import("../store");
 const { usePeople } = await import("../peopleStore");
 const { SwipeDeck } = await import("../mobile/SwipeDeck");
+const { useLock } = await import("../mobile/lifecycle");
 const { MobilePeople } = await import("../mobile/People");
 
 const pic = (key: string) => ({ key, primary: `/vol/${key}`, files: [`/vol/${key}`], name: key, kind: "image", dir: "", size: 1, modified: 0, hasRaw: false, hasVideo: false }) as never;
@@ -105,6 +106,29 @@ describe("suggestions swiped on a phone", () => {
     await fire("pointermove", 260, 1);
     await fire("pointerup", 260, 1);
     expect(said).toEqual([["a", true], ["b", true], ["c", true]]);
+    root.unmount();
+  });
+
+  it("doesn't answer the keys while a dialog or the lock is over it", async () => {
+    useStore.setState({ root: "/vol" } as never);
+    const said: [string, boolean][] = [];
+    const close = vi.fn();
+    const cards = ["a", "b"].map((id) => ({ id, item: pic(`${id}.jpg`), caption: `Is this ${id}?` }));
+    const root = await mount(createElement(SwipeDeck, { title: "Rin", cards, onAnswer: (id, yes) => void said.push([id, yes]), onUndo: () => {}, onClose: close }));
+    const key = (k: string) => act(async () => void window.dispatchEvent(new KeyboardEvent("keydown", { key: k, bubbles: true })));
+    const dialog = document.body.appendChild(document.createElement("div"));
+    dialog.className = "modal-backdrop";
+    await key("ArrowRight");
+    await key("Escape");
+    dialog.remove();
+    await act(async () => useLock.setState({ locked: true }));
+    await key("ArrowLeft");
+    await key("Escape");
+    expect(said).toEqual([]);
+    expect(close).not.toHaveBeenCalled();
+    await act(async () => useLock.setState({ locked: false }));
+    await key("ArrowRight");
+    expect(said).toEqual([["a", true]]);
     root.unmount();
   });
 

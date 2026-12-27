@@ -145,6 +145,16 @@ describe("the tag index", () => {
     useStore.setState({ allItems: library } as never);
   });
 
+  it("doesn't index a library left while it was getting ready, nor note there to carry on", async () => {
+    await open();
+    const starting = useTags.getState().startIndex();
+    useStore.setState({ root: "/other" } as never);
+    await starting;
+    expect(be.runs).toEqual([]);
+    expect(useTags.getState().indexing).toBeNull();
+    expect(useTags.getState().data?.resumeIndex).toBeUndefined();
+  });
+
   it("carries on where a stopped run left off", async () => {
     await open();
     be.stopAfter = 3;

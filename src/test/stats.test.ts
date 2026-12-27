@@ -182,6 +182,20 @@ describe("the viewing statistics", () => {
     }
   });
 
+  it("a later version's summary is never saved over: what happens still goes to the log", async () => {
+    stat({ e: "view", k: "a.jpg", from: "browse", by: "pick", ms: 1000 });
+    await flushAll();
+    const later = JSON.stringify({ version: 3, what: "a later app's" });
+    be.text = later;
+    restart();
+    expect((await shown()).items["a.jpg"][3]).toBe(1);
+    stat({ e: "view", k: "a.jpg", from: "browse", by: "next", ms: 500 });
+    await flushAll();
+    expect(be.text).toBe(later);
+    expect(be.open).toBe(true);
+    expect(logged().filter((e) => e[0] === "v")).toHaveLength(2);
+  });
+
   it("keep what couldn't be written and write it later; cleared, everything goes", async () => {
     be.fail = true;
     stat({ e: "seen", k: "a.jpg", in: "browse" });

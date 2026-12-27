@@ -10,6 +10,7 @@ export const LIBRARY_PARTS: (() => Promise<unknown>)[] = [
   () => import("../similarStore"),
   () => import("../tagsStore"),
   () => import("../dupesStore"),
+  () => import("../burstsStore"),
   () => import("../peopleStore"),
   () => import("../home/store"),
   () => import("../artistsStore"),

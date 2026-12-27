@@ -261,7 +261,9 @@ function SortBlock() {
   const arranging = useHome((h) => h.arranging);
   const unsorted = useStore((s) => s.unsorted);
   const targets = useStore((s) => s.library?.targets.length ?? 0);
-  const newest = useMemo(() => [...unsorted].sort((a, b) => b.modified - a.modified), [unsorted]);
+  const may = useMayShow();
+  // How many wait, all of them; the pictures only of folders the Home may show.
+  const newest = useMemo(() => unsorted.filter((i) => may(i.key)).sort((a, b) => b.modified - a.modified), [unsorted, may]);
   const clips = unsorted.filter((i) => i.kind === "video").length;
   if (!unsorted.length) return <Quiet action={<Go label="Import" to={() => useStore.getState().set({ importOpen: {} })} />}>Everything is sorted.</Quiet>;
   const stills = newest.filter((i) => i.kind !== "video");
@@ -306,11 +308,11 @@ function usePeopleLoaded() {
 /** People, at the faces waiting for a yes, a no or a name. */
 const toSuggested = () => (usePeople.setState({ part: "suggested", open: null }), useStore.getState().openPeople());
 
-/** Whether a face is in a picture the Home may show (some folders can be kept off it). */
+/** Whether a face is in a picture the Home may show (some folders can be kept off it, and the trash is). */
 function useFaceShown(): (face: number) => boolean {
   const byId = usePeople((p) => p.byId);
-  const folders = useHome((h) => h.doc?.folders);
-  return useMemo(() => (face) => !folders || shownOnHome(byId.get(face)?.key ?? "", folders), [byId, folders]);
+  const may = useMayShow();
+  return useMemo(() => (face) => may(byId.get(face)?.key ?? ""), [byId, may]);
 }
 
 function WhoBlock() {
@@ -411,10 +413,11 @@ function SeriesBlock() {
   const unsorted = useStore((s) => s.unsorted);
   const library = useStore((s) => s.library);
   const cache = useDupes((d) => d.cache);
+  const may = useMayShow();
   useEffect(() => void useDupes.getState().loadCache(), [root]);
-  // Among the first few hundred waiting (the look is pairwise): groups of look-alikes not decided on.
+  // Among the first few hundred waiting that the Home may show (the look is pairwise): groups of look-alikes not decided on.
   const groups = useMemo(() => {
-    const stills = unsorted.filter((i) => i.kind !== "video").slice(0, 300);
+    const stills = unsorted.filter((i) => i.kind !== "video" && may(i.key)).slice(0, 300);
     const keys = stills.map((i) => i.key);
     const inSeries = seriesIndex(library?.series);
     const not = new Set(library?.seriesNot ?? []);
@@ -429,7 +432,7 @@ function SeriesBlock() {
       out.push(group);
     }
     return out;
-  }, [unsorted, library?.series, library?.seriesNot, cache]);
+  }, [unsorted, library?.series, library?.seriesNot, cache, may]);
   if (!groups.length) return <Quiet action={<Go label="Sort" to={() => useStore.getState().openSortQueue()} />}>No look-alikes waiting.</Quiet>;
   return (
     <>
@@ -845,11 +848,13 @@ function BoardTile({ board, width, height }: { board: ScrapDoc; width: number; h
 function ActivityBlock() {
   const jobs = useActivity();
   const items = useItemMap();
+  const may = useMayShow();
   if (!jobs.length) return <Quiet>Nothing running now.</Quiet>;
   return (
     <div className="home-list home-jobs">
       {jobs.map((j) => (
-        <JobRow key={j.id} j={j} lookup={(k) => items.get(k)} />
+        // The picture a job is on only when the Home may show it.
+        <JobRow key={j.id} j={j} lookup={(k) => (may(k) ? items.get(k) : undefined)} />
       ))}
     </div>
   );

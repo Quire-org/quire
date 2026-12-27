@@ -91,6 +91,21 @@ function changeOtherHomes(root: string, change: (d: HomeDoc, device: string) => 
   return p;
 }
 
+/**
+ * The folders each device's Home names in its folder filter: reconciling looks for their files when
+ * one is renamed outside the app, so the filter follows it (else a folder kept off the Home would
+ * show again under its new name).
+ */
+export async function homeFilterFolders(root: string): Promise<string[]> {
+  const out: string[] = [];
+  for (const device of DEVICES) {
+    const doc = device === HOME_DEVICE ? await useHome.getState().load().catch(() => null) : ((await Promise.resolve().then(() => api.homeLoad(root, device)).catch(() => null)) as Partial<HomeDoc> | null);
+    const list = doc?.folders?.list;
+    if (Array.isArray(list)) out.push(...list.filter((f): f is string => typeof f === "string" && !!f));
+  }
+  return out;
+}
+
 /** The library whose Home could not be read was already said so. */
 let toldFor: string | null = null;
 

@@ -69,6 +69,15 @@ describe("dialogOpen", () => {
       expect(dialogOpen(), html).toBe(true);
     }
   });
+
+  it("leaves out the layer that asks, but not what is open over it", () => {
+    document.body.innerHTML = '<div id="own" data-layer><div class="pop"></div></div>';
+    const own = document.getElementById("own");
+    expect(dialogOpen(own)).toBe(true);
+    own!.innerHTML = "";
+    expect(dialogOpen(own)).toBe(false);
+    expect(dialogOpen()).toBe(true);
+  });
 });
 
 describe("Enter in a text field", () => {

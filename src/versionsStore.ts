@@ -33,10 +33,16 @@ export const useVersions = create<VersionsStore>((set, get) => ({
   },
 }));
 
-// Where a version and its original are, for Info: the backend follows them; gone for good, read again.
+// Where a version and its original are, for Info: the backend follows them, and what is read here is
+// read again when it had one of them where it moved from; gone for good, read again.
 onLibrary({
   name: "Versions",
-  moved: ({ pairs, root }) => root && api.versionsFollow(root, pairs),
+  async moved({ pairs, move, root, here }) {
+    if (!root) return;
+    await api.versionsFollow(root, pairs);
+    const { links, linksFor } = useVersions.getState();
+    if (here() && linksFor === root && Object.values(links).some((l) => move(l.madeAt) != null || move(l.fromAt) != null)) await useVersions.getState().load(true);
+  },
   forgotten: () => useVersions.getState().load(true),
 });
 

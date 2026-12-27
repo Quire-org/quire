@@ -191,8 +191,9 @@ pub(crate) fn stats_docs(ctx: &Ctx) -> Vec<String> {
 }
 
 /// What the summary's reader needs to start: the summary as it was last saved (none yet: `None`),
-/// and whether the log has more than it (`open`: the last sitting ended without saving it; then, or
-/// with no summary, `months` are the logs there are, to take in what it lacks).
+/// whether the log has more than it (`open`: the last sitting ended without saving it), and the logs
+/// there are (`months`), always: a summary the reader can't use (it doesn't parse, or a later
+/// version wrote it) is made again from all of them.
 #[derive(Serialize)]
 pub(crate) struct StatsStart {
     text: Option<String>,
@@ -207,7 +208,7 @@ pub(crate) async fn stats_start(vs: VS<'_>, root: String) -> Result<StatsStart, 
         with_ctx_read(&vs, Path::new(&root), |ctx| {
             let text = ctx.load_meta(STATS)?;
             let open = ctx.load_meta(STATS_OPEN)?.is_some();
-            let months = if open || text.is_none() { stats_docs(ctx).into_iter().filter_map(|n| n.strip_prefix("stats.").filter(|m| stats_log(m).is_ok()).map(str::to_string)).collect() } else { Vec::new() };
+            let months = stats_docs(ctx).into_iter().filter_map(|n| n.strip_prefix("stats.").filter(|m| stats_log(m).is_ok()).map(str::to_string)).collect();
             Ok(StatsStart { text, open, months })
         })
     })

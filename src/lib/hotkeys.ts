@@ -10,7 +10,8 @@ export const RESERVED_KEYS = new Set([
 export const VIEWER_KEYS: { keys: string[]; label: string }[] = [
   { keys: ["1-9", "0"], label: "Rate 1-10" },
   { keys: ["U"], label: "Clear rating" },
-  { keys: ["←", "→"], label: "Previous / next" },
+  { keys: ["←", "→"], label: "Previous / next (an album stops at its last page: → again goes on to the next album)" },
+  { keys: ["Home", "End"], label: "An album's first / last page" },
   { keys: ["⌫"], label: "Delete (to trash)" },
   { keys: ["⇧ + key"], label: "⇧ and a bucket's key (or ⇧-click its button): into a folder of yours in it, or a new one, filed by the day there" },
   { keys: ["⌘Z"], label: "Undo" },
@@ -34,6 +35,7 @@ export const VIEWER_KEYS: { keys: string[]; label: string }[] = [
   { keys: ["⇧P"], label: "Faces in this picture: say who each is, mark one it missed, or add someone whose face doesn't show" },
   { keys: ["W"], label: "Artists: who made the pictures" },
   { keys: ["⇧W"], label: "Who made this one (an album page: the album)" },
+  { keys: ["⇧B"], label: "Choose from the burst this shot is in (Sort)" },
   { keys: ["E"], label: "Files: every file and folder, drag and drop, encrypt on the way in" },
   { keys: ["O"], label: "Show / hide plugin overlays; on an edited picture, show what it was made from" },
   { keys: ["T"], label: "Edit mode: rotate, flip, crop, resize, trim, speed, convert, and the plugins' tools; Esc cancels" },
@@ -67,8 +69,9 @@ const LAYERS = ".modal-backdrop, .context-menu, .pop, .sel-pop, .find-check-pop,
 /**
  * Something is open over the screen that the keys belong to: a dialog, a menu, a popover, a list.
  * Each screen's keys stay out of the way then (⌫ over an Import dialog must not trash a picture).
+ * A layer asking about what is open over it leaves itself out (`own`).
  */
-export const dialogOpen = () => !!document.querySelector(LAYERS);
+export const dialogOpen = (own?: Element | null) => Array.from(document.querySelectorAll(LAYERS)).some((el) => el !== own);
 
 /** Enter that submits or picks: not the Enter that ends an IME conversion (Japanese and other composed input). */
 export function isEnter(e: { key: string; keyCode?: number; isComposing?: boolean; nativeEvent?: { isComposing?: boolean } }): boolean {
@@ -83,4 +86,9 @@ export function isTypingTarget(el: EventTarget | null): boolean {
   const tag = el.tagName;
   if (tag === "INPUT") return !NON_TEXT_INPUTS.has((el as HTMLInputElement).type);
   return tag === "TEXTAREA" || tag === "SELECT" || el.isContentEditable;
+}
+
+/** Enter on a focused button or link presses that, not the screen's own Enter as well. */
+export function isControlTarget(el: EventTarget | null): boolean {
+  return el instanceof Element && !!el.closest("button, a[href], summary, [role='button']");
 }

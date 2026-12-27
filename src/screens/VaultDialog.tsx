@@ -5,21 +5,30 @@ import { useJobs } from "../lib/jobs";
 import { Modal } from "../components/Modal";
 import { formatBytes } from "../lib/format";
 import { strength } from "../lib/strength";
-import type { VaultProgress } from "../lib/types";
-import { Copy, Fingerprint, Key, LockKey, LockKeyOpen, ShieldCheck, Warning } from "@phosphor-icons/react";
+import type { VaultProgress, VaultProof } from "../lib/types";
+import { ProofPicker, quickName as nameOfQuick, useProof, VaultLog } from "../components/VaultProof";
+import { ClockCounterClockwise, Copy, Fingerprint, Key, LockKey, LockKeyOpen, ShieldCheck, Warning } from "@phosphor-icons/react";
 
 /**
  * Vault management: create (shows the recovery code once), encrypt plain
- * files, change passphrase, new recovery code, export decrypted copies,
- * remove the vault. Unlocking happens in VaultUnlock on the welcome screen.
+ * files, change passphrase, new recovery code (each once the passphrase, the
+ * recovery code or Touch ID shows it's the owner), the log of unlocks, export
+ * decrypted copies, remove the vault. Unlocking happens in VaultUnlock on the
+ * welcome screen.
  */
 export function VaultDialog() {
   const s = useStore();
   const v = s.vault;
   const [pass, setPass] = useState("");
   const [pass2, setPass2] = useState("");
-  const [oldPass, setOldPass] = useState("");
-  const [code, setCode] = useState<string | null>(null);
+  const p = useProof(v);
+  /** After a recovery unlock, that is the proof (the backend remembers it, once). */
+  const proof: VaultProof | null = s.needsNewPassphrase ? { by: "recovered" } : p.proof;
+  /** Bumped as the log gains a line here. */
+  const [logSeq, setLogSeq] = useState(0);
+  // Kept in the store till it is ticked as saved: Settings stays on it meanwhile.
+  const code = s.vaultCode && s.vaultCode.root === s.root ? s.vaultCode.code : null;
+  const setCode = (c: string | null) => s.set({ vaultCode: c && s.root ? { root: s.root, code: c } : null });
   const [saved, setSaved] = useState(false);
   const [busy, setBusy] = useState(false);
   const [progress, setProgress] = useState<VaultProgress | null>(null);
@@ -35,7 +44,11 @@ export function VaultDialog() {
   }, []);
 
   const close = () => {
-    if (code && !saved) return; // the code must be acknowledged first
+    // The code must be acknowledged first; ticked, closing is as good as Done.
+    if (code) {
+      if (!saved) return;
+      setCode(null);
+    }
     s.set({ vaultOpen: false, needsNewPassphrase: false });
   };
 
@@ -80,33 +93,38 @@ export function VaultDialog() {
 
   const changePass = async () => {
     if (pass !== pass2) return s.toast("Passphrases do not match", "warn");
+    if (!proof) return;
     setBusy(true);
     try {
-      if (s.needsNewPassphrase) await api.vaultResetPassphrase(pass);
-      else await api.vaultChangePassphrase(oldPass, pass);
+      await api.vaultChangePassphrase(proof, pass);
       s.toast("Passphrase changed", "ok");
       s.set({ needsNewPassphrase: false });
       setPass("");
       setPass2("");
-      setOldPass("");
+      p.clear();
     } catch (e) {
       s.toast(said(e), "error");
+      // The recovery unlock no longer stands in (ten minutes on): the usual proofs show instead.
+      if (proof.by === "recovered") s.set({ needsNewPassphrase: false });
     } finally {
       setBusy(false);
+      setLogSeq((n) => n + 1);
     }
   };
 
   const newCode = async () => {
+    if (!proof) return;
     setBusy(true);
     try {
-      setCode(await api.vaultNewRecoveryCode(oldPass));
+      setCode(await api.vaultNewRecoveryCode(proof));
       setSaved(false);
-      setOldPass("");
+      p.clear();
       await s.refreshVault();
     } catch (e) {
       s.toast(said(e), "error");
     } finally {
       setBusy(false);
+      setLogSeq((n) => n + 1);
     }
   };
 
@@ -160,7 +178,7 @@ export function VaultDialog() {
       </span>
     </div>
   ) : null;
-  const quickName = v?.quickMethod === "touchid" ? "Touch ID" : v?.quickMethod === "hello" ? "Windows Hello" : "this computer";
+  const quickName = nameOfQuick(v?.quickMethod);
   const toggleQuick = async () => {
     if (!s.root || !v) return;
     setBusy(true);
@@ -288,40 +306,56 @@ export function VaultDialog() {
               </button>
             </div>
             <p className="dim small">
-              Stores the vault key in a file only your user account can read, inside the app's data folder
-              {v.quickMethod === "none" ? ". Linux has no standard biometric prompt, so your login session is the only gate" : `, handed out only after ${quickName}`}. Only on
-              this machine; the passphrase and recovery code keep working everywhere.
+              {QUICK_WHERE[v.quickMethod] ?? QUICK_WHERE.none} Only on this machine; the passphrase and recovery code keep working everywhere.{" "}
+              {v.quickMethod === "touchid"
+                ? "To change the passphrase or make a new recovery code, Touch ID alone shows it's you, never the password."
+                : "Changing the passphrase or the recovery code still takes the passphrase or the recovery code."}
             </p>
           </section>
 
           <hr className="rule" />
           <section>
-            <h3>{s.needsNewPassphrase ? "Choose a new passphrase" : "Change passphrase"}</h3>
-            {s.needsNewPassphrase && <p className="dim small">You unlocked with the recovery code. Set a passphrase you will remember.</p>}
+            <h3>
+              <Key /> {s.needsNewPassphrase ? "Choose a new passphrase" : "Passphrase and recovery code"}
+            </h3>
+            {s.needsNewPassphrase ? (
+              <p className="dim small">You unlocked with the recovery code. Set a passphrase you will remember.</p>
+            ) : (
+              <ProofPicker p={p} />
+            )}
             <div className="row">
-              {!s.needsNewPassphrase && <input className="input grow" type="password" placeholder="Current" value={oldPass} onChange={(e) => setOldPass(e.target.value)} />}
-              <input className="input grow" type="password" placeholder="New (12+ characters)" value={pass} onChange={(e) => setPass(e.target.value)} />
+              <input className="input grow" type="password" placeholder="New passphrase (12+ characters)" value={pass} onChange={(e) => setPass(e.target.value)} />
               <input className="input grow" type="password" placeholder="Repeat" value={pass2} onChange={(e) => setPass2(e.target.value)} />
-              <button className="btn" disabled={busy || jobRuns || !okPass || (!s.needsNewPassphrase && !oldPass)} title={whyHeld} onClick={() => void changePass()}>
-                Change
+              <button className="btn" disabled={busy || jobRuns || !okPass || !proof} title={whyHeld} onClick={() => void changePass()}>
+                Change passphrase
               </button>
             </div>
             {meter}
+            {!s.needsNewPassphrase && (
+              <div className="row" style={{ marginTop: 8 }}>
+                <button className="btn" disabled={busy || jobRuns || !proof} title={whyHeld} onClick={() => void newCode()}>
+                  New recovery code
+                </button>
+                <span className="dim small">For a lost code: a new one is shown once, and the old one stops working.</span>
+              </div>
+            )}
           </section>
 
-          <hr className="rule" />
-          <section>
-            <h3>
-              <Key /> Recovery code
-            </h3>
-            <p className="dim small">Issue a new code if you lost the old one. The old code stops working. Needs the passphrase.</p>
-            <div className="row">
-              <input className="input grow" type="password" placeholder="Passphrase" value={oldPass} onChange={(e) => setOldPass(e.target.value)} />
-              <button className="btn" disabled={busy || jobRuns || !oldPass} title={whyHeld} onClick={() => void newCode()}>
-                New recovery code
-              </button>
-            </div>
-          </section>
+          {v.unlocked && (
+            <>
+              <hr className="rule" />
+              <section>
+                <h3>
+                  <ClockCounterClockwise /> Recent unlocks
+                </h3>
+                <p className="dim small">
+                  Kept inside the vault, encrypted with the rest. Wrong tries are counted on the device they were made on, and show with its
+                  next unlock.
+                </p>
+                <VaultLog seq={logSeq} />
+              </section>
+            </>
+          )}
 
           <hr className="rule" />
           <section>
@@ -357,6 +391,13 @@ export function VaultDialog() {
     </Modal>
   );
 }
+
+/** Where each platform keeps the key for quick unlock, and what lets it out. */
+const QUICK_WHERE: Record<string, string> = {
+  touchid: "Keeps the vault key in this Mac's Keychain, handed out only after Touch ID or your login password.",
+  hello: "Keeps the vault key in a file in the app's data folder, sealed by Windows to your account and handed out only after Windows Hello.",
+  none: "Keeps the vault key in a file only your user account can read, inside the app's data folder. Linux has no standard biometric prompt, so your login session is the only gate.",
+};
 
 /** The drive formats as people know them. */
 const FORMATS: Record<string, string> = { msdos: "FAT32", exfat: "exFAT", apfs: "APFS", hfs: "Mac OS Extended" };

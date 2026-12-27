@@ -29,3 +29,10 @@ export async function openBoardWindow(doc: ScrapDoc): Promise<void> {
   });
   win.once("tauri://error", (e) => useStore.getState().toast(`Could not open the board's window: ${String(e.payload)}`, "error"));
 }
+
+/** Every board's window closed: when the library closes or its vault locks, and with the main window. */
+export async function closeBoardWindows(): Promise<void> {
+  if (inPreview()) return;
+  const { getAllWebviewWindows } = await import("@tauri-apps/api/webviewWindow");
+  await Promise.all((await getAllWebviewWindows()).filter((w) => w.label.startsWith("board-")).map((w) => w.destroy()));
+}

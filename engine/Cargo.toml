@@ -4,7 +4,8 @@ version = "0.1.0"
 description = "Quire's local engine: its models and plugins' pipelines behind a line-based JSON protocol"
 authors = ["Kile"]
 edition = "2024"
-rust-version = "1.89"
+# wasmtime 50.0.5 (its security fixes) needs 1.97.
+rust-version = "1.97"
 publish = false
 
 # Koharu (MIT OR Apache-2.0) does the work: text detection, OCR, translation

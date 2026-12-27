@@ -148,6 +148,11 @@ impl<R: Runtime> Bridge<R> {
         self.0.run_mobile_plugin::<SiteBrowsed>("browseSite", BrowseSite { key, url, site, cookies, cap }).map(|b| b.json).map_err(|e| e.to_string())
     }
 
+    /// The cover put over the app as it left the screen taken off: the page has drawn what it shows now.
+    pub fn uncover(&self) -> Result<(), String> {
+        self.0.run_mobile_plugin::<serde_json::Value>("uncover", ()).map(|_| ()).map_err(|e| e.to_string())
+    }
+
     /// Every site's session gone, and any check still open.
     pub fn drop_sites(&self) -> Result<(), String> {
         self.0.run_mobile_plugin::<serde_json::Value>("dropSites", ()).map(|_| ()).map_err(|e| e.to_string())

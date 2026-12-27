@@ -52,7 +52,7 @@ describe("a video's tile", () => {
 
   it("shows it is a video by its play button and the film strip by its name, not a word", async () => {
     const { host, unmount } = await tile(video());
-    expect(posters.asked).toEqual(["asset://localhost/%2Fvol%2FClips%2Fa.mp4?v=7"]);
+    expect(posters.asked).toEqual(["media://localhost/%2Fvol%2FClips%2Fa.mp4?v=7"]);
     expect(host.querySelector(".thumb-play")).not.toBeNull();
     expect(host.querySelector(".thumb-name svg")).not.toBeNull();
     expect(host.querySelector(".thumb-badges")!.textContent).toBe("");

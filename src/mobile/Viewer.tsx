@@ -7,17 +7,19 @@ import { useViewStats } from "../lib/stats";
 import { Modal } from "../components/Modal";
 import { OwnFolderPicker } from "../components/OwnFolderPicker";
 import { PageTurn } from "../components/PageTurn";
+import { AlbumEnd } from "../components/AlbumEnd";
 import { FacesButton, FacesPanel } from "../components/FacesInPicture";
 import { Popover } from "../components/Popover";
 import { SeriesBadge } from "../components/SeriesBadge";
 import { SeriesStrip } from "../components/SeriesStrip";
+import { BurstStrip } from "../components/BurstStrip";
 import { TagEditor } from "../components/TagPicker";
 import { VersionSwitch } from "../components/VersionSwitch";
 import { artistKeyOf, useArtists } from "../artistsStore";
 import { bucketOf } from "../lib/filing";
 import { basename } from "../lib/format";
 import { haptic } from "../lib/haptics";
-import { isTypingTarget } from "../lib/hotkeys";
+import { dialogOpen, isTypingTarget } from "../lib/hotkeys";
 import { useShell } from "../lib/platform";
 import type { Target } from "../lib/types";
 import { directionFor, usePlugins } from "../plugins/store";
@@ -109,10 +111,11 @@ export function MobileViewer({ over }: { over?: boolean }) {
   const forward = rtl ? s.prev : s.next;
   const back = rtl ? s.next : s.prev;
 
-  // A keyboard on a tablet: the same keys as on a computer.
+  // A keyboard on a tablet: the same keys as on a computer, while nothing lies over the picture
+  // (Settings, a dialog, the lock): a letter, ⌫ or a digit there must not file, trash or rate it.
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (isTypingTarget(e.target) || sheet || document.querySelector(".modal-backdrop")) return;
+      if (isTypingTarget(e.target) || sheet || dialogOpen() || useLock.getState().locked) return;
       const st = useStore.getState();
       const cur = st.queue[st.index];
       const key = e.key.toLowerCase();
@@ -403,6 +406,7 @@ export function MobileViewer({ over }: { over?: boolean }) {
           <>
             <MediaStage item={current} videoRef={videoRef} fit={s.fitMode} loop={show.loop} onEnded={show.onEnded} />
             <PageTurn item={current} index={s.index} fit={s.fitMode} />
+            <AlbumEnd forward="swipe" />
           </>
         ) : (
           <div className="fitbox">
@@ -428,6 +432,7 @@ export function MobileViewer({ over }: { over?: boolean }) {
       </div>
 
       <SeriesStrip />
+      <BurstStrip />
       <FacesPanel videoRef={videoRef} />
 
       <div className="m-hud m-hud-top">

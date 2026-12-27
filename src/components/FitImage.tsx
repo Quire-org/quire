@@ -36,18 +36,29 @@ export function useFitSize(el: HTMLElement | null, natural: Natural | null, mode
   return { width: Math.round(natural.w * scale), height: Math.round(natural.h * scale) };
 }
 
+/** Allowed short of the screen's pixels before a copy counts as stretched (a few percent can't be seen). */
+const STRETCH_SLACK = 1.1;
+
+/** A copy drawn bigger than it is: fewer pixels across than the screen shows it at, so it looks soft. */
+export function stretched(size: { width: number } | null, natural: Natural | null, ratio: number): boolean {
+  return !!size && !!natural?.w && size.width * ratio > natural.w * STRETCH_SLACK;
+}
+
 /**
  * An image fitted (or filling) its parent box, portrait or landscape. `zoomable` adds the click-to-loupe.
- * `full` is the same picture whole: once `upgrade` is true it is read in the background and put in
- * `src`'s place the moment it can be drawn, in the same element, so nothing flashes or moves.
+ * `full` is the same picture whole: once `upgrade` is true, or `src` turns out smaller than the screen
+ * shows it, it is read in the background and put in `src`'s place the moment it can be drawn, in the
+ * same element, so nothing flashes or moves.
  */
 export function FitImage({ src, full, upgrade, mode = "fit", className = "", alt = "", onError, blurBackdrop, zoomable, overlayKey }: { src: string; full?: string; upgrade?: boolean; mode?: FitMode; className?: string; alt?: string; onError?: () => void; blurBackdrop?: boolean; zoomable?: boolean; overlayKey?: string }) {
   const [el, setEl] = useState<HTMLDivElement | null>(null);
   const [natural, setNatural] = useState<Natural | null>(null);
   useEffect(() => setNatural(null), [src]);
   const [drawn, setDrawn] = useState<string | null>(null);
+  const size = useFitSize(el, natural, mode);
+  const wanted = upgrade || stretched(size, natural, window.devicePixelRatio || 1);
   useEffect(() => {
-    if (!full || !upgrade || drawn === full) return;
+    if (!full || !wanted || drawn === full) return;
     let alive = true;
     const im = new Image();
     im.src = full;
@@ -56,9 +67,8 @@ export function FitImage({ src, full, upgrade, mode = "fit", className = "", alt
     return () => {
       alive = false;
     };
-  }, [full, upgrade, drawn]);
+  }, [full, wanted, drawn]);
   const shown = full && drawn === full ? full : src;
-  const size = useFitSize(el, natural, mode);
   const img = (
     <img
       key={src}

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { ArrowCounterClockwise, ArrowSquareOut, CaretRight, MagnifyingGlass, X } from "@phosphor-icons/react";
 import { Thumb } from "./Thumb";
 import { ArtistIcon } from "./ArtistIcon";
@@ -18,6 +18,7 @@ import { seriesCount, seriesIndex } from "../lib/series";
 import { formatBytes, formatDate, formatTime } from "../lib/format";
 import { statsOn, useAlbumStats, useItemDuels, useItemStats } from "../lib/stats";
 import { LABEL } from "./TopNav";
+import { useLayer } from "./layers";
 import type { Album, FaceView, ItemSource, MediaInfo, MediaItem, VersionLink } from "../lib/types";
 
 /**
@@ -45,11 +46,13 @@ export function InfoPanel() {
     close();
   }, [screen]);
 
-  // Esc closes it (before the screen's own Esc), unless a dialog or a field has the key.
+  // Esc closes it (before the screen's own Esc), unless a dialog or a field has the key, or something
+  // opened over it (the Filters panel under it waits its turn).
+  const isTop = useLayer(!!item || !!album);
   useEffect(() => {
     if (!item && !album) return;
     const onKey = (e: KeyboardEvent) => {
-      if (e.key !== "Escape" || document.querySelector(".modal-backdrop, .context-menu, .pop")) return;
+      if (e.key !== "Escape" || !isTop() || document.querySelector(".modal-backdrop, .context-menu, .pop")) return;
       const t = e.target as HTMLElement | null;
       if (t && (t.tagName === "INPUT" || t.tagName === "TEXTAREA" || t.isContentEditable)) return;
       e.stopImmediatePropagation();
@@ -58,7 +61,7 @@ export function InfoPanel() {
     };
     window.addEventListener("keydown", onKey, true);
     return () => window.removeEventListener("keydown", onKey, true);
-  }, [item, album]);
+  }, [item, album, isTop]);
 
   useEffect(() => {
     void useTags.getState().load();
@@ -328,14 +331,17 @@ function Scores({ rows }: { rows: readonly (readonly [string, number])[] }) {
   );
 }
 
-/** Who is in these pictures: each named person once (with how many of the pictures they are in, for an album), surest face first. */
-function usePeopleIn(keys: Set<string>): { person: Person; face: FaceView | undefined; count: number }[] {
+/**
+ * Who is in these pictures (`has`: whether a key is one of them): each named person once (with how
+ * many of the pictures they are in, for an album), surest face first.
+ */
+function usePeopleIn(has: (key: string) => boolean): { person: Person; face: FaceView | undefined; count: number }[] {
   const faces = usePeople((s) => s.faces);
   const doc = usePeople((s) => s.doc);
   return useMemo(() => {
     const out = new Map<string, { person: Person; face: FaceView | undefined; keys: Set<string> }>();
     for (const f of faces) {
-      if (!keys.has(f.key)) continue;
+      if (!has(f.key)) continue;
       const a = doc?.faces[String(f.id)];
       const person = a && !a.auto ? doc?.people[a.p] : undefined;
       if (!person) continue;
@@ -347,16 +353,18 @@ function usePeopleIn(keys: Set<string>): { person: Person; face: FaceView | unde
       }
     }
     // Those in it with no face to show it.
-    for (const k of keys)
-      for (const id of doc?.present?.[k] ?? []) {
+    for (const [k, ids] of Object.entries(doc?.present ?? {})) {
+      if (!has(k)) continue;
+      for (const id of ids) {
         const person = doc?.people[id];
         if (!person) continue;
         const was = out.get(id);
         if (was) was.keys.add(k);
         else out.set(id, { person, face: undefined, keys: new Set([k]) });
       }
+    }
     return [...out.values()].map((x) => ({ person: x.person, face: x.face, count: x.keys.size })).sort((a, b) => b.count - a.count || a.person.name.localeCompare(b.person.name));
-  }, [faces, doc, keys]);
+  }, [faces, doc, has]);
 }
 
 /* ---------- a picture ---------- */
@@ -384,15 +392,17 @@ function ItemInfo({ item, onClose }: { item: MediaItem; onClose: () => void }) {
     };
   }, [item.primary, root]);
 
-  const keys = useMemo(() => new Set([item.key]), [item.key]);
-  const people = usePeopleIn(keys);
+  const isItem = useCallback((k: string) => k === item.key, [item.key]);
+  const people = usePeopleIn(isItem);
   const hasArtist = useArtists((s) => !!s.doc?.items[artistKeyOf(item)]?.length);
-  const rating = library?.ratings[item.key];
+  // An album's page carries its album's rating and tags (one for the album, set from any page).
+  const rating = item.albumKey ? library?.albumRatings[originalOf(item.albumKey)] : library?.ratings[item.key];
   const series = useMemo(() => seriesIndex(library?.series).get(item.key), [library?.series, item.key]);
   const target = item.targetId ? library?.targets.find((t) => t.id === item.targetId)?.name : null;
   const album = item.albumKey ? albums.find((a) => a.key === item.albumKey) : undefined;
   const source = library?.sources?.[item.key];
-  const itemTags = tags?.tags[item.key] ?? [];
+  const tagKey = item.albumKey ? albumKeyOf(item.albumKey) : item.key;
+  const itemTags = tags?.tags[tagKey] ?? [];
   const exif = info?.exif;
   const camera: [string, ReactNode][] = exif
     ? [
@@ -446,7 +456,7 @@ function ItemInfo({ item, onClose }: { item: MediaItem; onClose: () => void }) {
           />
         </Section>
         <Versions item={item} />
-        <Section label="Tags">
+        <Section label={item.albumKey ? "Tags (the album's)" : "Tags"}>
           <TagChips tags={itemTags} />
         </Section>
         <Viewing itemKey={item.key} />
@@ -466,7 +476,7 @@ function ItemInfo({ item, onClose }: { item: MediaItem; onClose: () => void }) {
             <Rows rows={camera} />
           </Section>
         )}
-        <Suggestions keyOf={item.key} autoKey={item.key} have={itemTags} />
+        <Suggestions keyOf={tagKey} autoKey={item.key} have={itemTags} />
         {(item.kind === "image" || item.kind === "raw" || item.kind === "video") && (
           <More label="Faces" onOpen={() => setScoring(true)}>
             <FaceFinders item={item} scoring={scoring} />
@@ -695,8 +705,10 @@ function AlbumInfo({ album, onClose }: { album: Album; onClose: () => void }) {
     if (!useStore.getState().allItems.length) void useStore.getState().loadAll();
   }, []);
   const key = albumKeyOf(album.key);
+  // Its pages: a folder's pictures as scanned, a PDF's by their keys under it ("book.pdf#3").
   const pages = useMemo(() => new Set(all.filter((i) => i.albumKey === album.key).map((i) => i.key)), [all, album.key]);
-  const people = usePeopleIn(pages);
+  const isPage = useCallback((k: string) => (album.pdf ? k.startsWith(`${album.key}#`) : pages.has(k)), [album.pdf, album.key, pages]);
+  const people = usePeopleIn(isPage);
   const translation = library?.albumTranslations?.[album.key];
   const other = translation ? albums.find((a) => a.key === translation) : null;
   const albumTags = tags?.tags[key] ?? [];

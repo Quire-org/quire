@@ -102,6 +102,8 @@ export interface FindItem {
   views: number;
   /** Its language (ISO 639-1), where the platform says. */
   language?: string;
+  /** A comic or manga, where the platform says: its pages come in as an album unless said otherwise. */
+  comic?: boolean;
 }
 /** A work like a picture of yours, and how alike (0 to 1), from Find source. */
 export interface FindMatch {
@@ -240,6 +242,7 @@ function cleanItem(p: PluginInfo, v: Record<string, unknown>): FindItem | null {
     likes: num(v.likes),
     views: num(v.views),
     ...language(v.language),
+    ...(v.comic === true ? { comic: true } : {}),
   };
 }
 

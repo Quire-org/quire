@@ -9,7 +9,7 @@ import { describePermission } from "../plugins/permissions";
 import { nextLoad, notifySettings } from "../plugins/host";
 import { useEngine } from "../plugins/engine";
 import { GitHubRepos } from "../components/GitHubRepos";
-import { GitHubSignIn } from "../components/GitHubSignIn";
+import { afterGitHubError, GitHubSignIn } from "../components/GitHubSignIn";
 import { isSource } from "../lib/githubRepos";
 import { IS_MOBILE } from "../lib/platform";
 import type {
@@ -72,6 +72,7 @@ export function PluginsDialog() {
       setPending({ kind: "install", source: value.trim(), found });
     } catch (e) {
       s.toast(String(e), "error");
+      afterGitHubError(e);
     } finally {
       setBusy(false);
     }
@@ -120,7 +121,10 @@ export function PluginsDialog() {
       if (pending.kind === "update" && /changed/i.test(String(e))) {
         s.toast("It changed again: look once more", "warn");
         await lookAgain(pending.info.id);
-      } else s.toast(String(e), "error");
+      } else {
+        s.toast(String(e), "error");
+        afterGitHubError(e);
+      }
     } finally {
       setBusy(false);
     }
@@ -148,6 +152,7 @@ export function PluginsDialog() {
       });
       const n = res.filter((r) => r.update).length;
       const failed = res.filter((r) => r.error).length;
+      for (const r of res) if (r.error) afterGitHubError(r.error);
       s.toast(
         n
           ? `${n} update${n === 1 ? "" : "s"} available`

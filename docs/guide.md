@@ -45,7 +45,8 @@ How Quire works, screen by screen, and its keys. The [README](../README.md) has 
   random sticker shows the shapes of the stickers it may pick, black with a white edge and a
   question mark, one after another, and is one of its picks once Arrange ends; a pick is kept
   within the square it was placed in. Arrange also says which folders the Home may show pictures from (all, all but some,
-  only some). What the library opens on (Home, Sort, or where you were) is set in Settings › Look
+  only some): every picture block keeps to it, faces and work waiting included, and a folder
+  renamed in Finder takes its setting along. What the library opens on (Home, Sort, or where you were) is set in Settings › Look
   and reading. Kept with the
   library, in its vault when it has one, following folders and pictures through moves. Seeing a
   picture on the Home isn't a view: only the viewer counts one.
@@ -67,7 +68,8 @@ How Quire works, screen by screen, and its keys. The [README](../README.md) has 
   on the computer, with the plugins you installed.
 - **Sorting moves files** on disk, immediately. The last actions can be undone with
   `⌘Z`. Target folders can be anywhere; folders inside the opened root are excluded from
-  the unsorted queue.
+  the unsorted queue. Sort keeps your place: back from another screen, it opens on the picture
+  you left, or the next one if that was sorted meanwhile.
 - **Buckets** (Professional, Personal…) are target folders that file by the day: what goes
   in lands in `<folder>/<year>/<day>/`, parts of 1000 past that. Inside a bucket you make
   your own folders at any depth (`Professional/Weddings/James & Amy`), and each files the
@@ -75,6 +77,9 @@ How Quire works, screen by screen, and its keys. The [README](../README.md) has 
   `⇧` and a bucket's key sorts into one, and *Organise what's here* files pictures left
   loose in them (moved there in Finder, say) where they are. A folder of yours can't be
   named like a year or a day (`2019`, `2026-03-14`): the app would take it for its own.
+  Copies already in the library that Import leaves out can go to the trash: each only once it
+  is read the same byte for byte as the copy kept, its rating, tags and the rest kept with that
+  copy, and `⌘Z` brings them all back.
 - **Delete** moves to `_deleted/` inside the root. Settings → Trash shows what is there,
   lets you restore items (back to where they came from; an album trashed whole comes back
   whole, with its rating, tags and translation link), and has an *Empty trash* button that
@@ -114,13 +119,16 @@ How Quire works, screen by screen, and its keys. The [README](../README.md) has 
 - **Albums** (`A`): pick one or more *album folders* in Settings. Every subfolder of an album
   folder is an album: it never appears in the main grid or the sorting queue, and the Albums
   screen shows it as one card with the first image as cover. Albums get their own 1 to 10
-  rating and can be moved to a target folder as a whole. A PDF directly in an album folder is
+  rating (`⌘Z` undoes one). An album stays in its album folder: its pages aren't sorted into
+  targets, and it moves as a folder, in Files. A PDF directly in an album folder is
   an album too (pages drawn by pdfium; tagged, compared for duplicates and encrypted like any
   other), never a picture of its own; Import puts PDFs there, and *Find albums* offers ones
   elsewhere, those the tagger takes for comics first. The sidebar filters albums by
   album folder, content (photos only, videos, both), rating and name, orders by name, date,
-  size, count or rating, shuffles, and *Slideshow* flips through everything in the visible
-  albums. Folders with URL-escaped names
+  size, count or rating, shuffles, and *Slideshow* (`⏎`) plays the visible albums one after
+  another, each one read as the slideshow comes to it. In the viewer `Home` and `End` go to an
+  album's first and last page; its last page stops there and says *End*, and `→` once more goes
+  on to the next album of a slideshow. Folders with URL-escaped names
   (`My%20Trip`, `Z%C3%BCrich`) can be decoded to their real names, either on demand with a
   preview of every rename, or automatically on each album scan (option on the Albums screen).
 - **Drive health** (Settings → Drive health) shows the volume's bus (SD, USB, NVMe...),
@@ -167,11 +175,32 @@ How Quire works, screen by screen, and its keys. The [README](../README.md) has 
   both passphrase and code means the files are gone: there is no other way in, by design.
   **Quick unlock**: the Vault dialog can remember the vault on the current computer. On macOS
   the data key is kept in your Keychain and handed out only after Touch ID (or the login
-  password); on Windows it is a file only your user can read in the app's data folder, handed
-  out after Windows Hello. Linux has no standard prompt, so there the login session is the
+  password); on Windows it is a file in the app's data folder, sealed by Windows to your
+  account and handed out after Windows Hello. Linux has no standard prompt, so there the login session is the
   only gate. Only on that machine; passphrase and recovery code keep working. (The Keychain
   binds its trust to the exact binary: an unsigned development build may show an "allow
   access" dialog after a rebuild, which can hide behind the window. A signed release doesn't.)
+  On a phone or tablet the vault locks as Quire leaves the screen, and nothing of the library
+  shows on coming back before the lock does. With Face ID on, it is asked for at once, as the
+  app starts and as it comes back; the lock opens with the passphrase or the recovery code too.
+  **A new passphrase or recovery code** (in the Vault page, on the computer or the phone) asks
+  you to show it's you first, in whichever way you have: the current passphrase, the recovery
+  code, or Touch ID / Face ID on a Mac or phone that remembers the vault. So a passphrase
+  forgotten because Touch ID always opens the vault can still be replaced. For this, Touch ID
+  and Face ID must be your finger or face: the login password or the phone's passcode isn't
+  enough, and Windows Hello and Linux don't offer it (the passphrase or code does). Right after
+  unlocking with the recovery code, a new passphrase needs no other proof for ten minutes. A new
+  recovery code is shown until you tick that it is saved: Settings stays on it till then. A
+  recovery code isn't used up by unlocking: it keeps working until you make a new one, which
+  replaces it.
+  **Recent unlocks** lists each unlock, new passphrase and new recovery code: when, on which
+  device (the name it gives itself) and how. It is kept inside the vault, encrypted, the
+  latest 100 unlocks (new passphrases and codes always stay); unlocks from one device the same
+  way, each within half an hour of the last, are one line ("Unlocked 12 times with Face ID").
+  Wrong passphrases or codes, at unlock or on the Vault page, are counted on the device they
+  were typed on and show with its next unlock (nothing can be written into a locked vault):
+  unlocking there then says so ("2 wrong tries on this device since the last unlock"). A library without a vault
+  keeps no such log, and removing the vault removes it.
   What a vault cannot do: stop someone who has your passphrase, or who sits at your unlocked
   Mac, from reading the files. Blob sizes also remain visible.
   The vault spreads its files over 256 folders, so no folder grows huge (a vault from an
@@ -204,7 +233,10 @@ How Quire works, screen by screen, and its keys. The [README](../README.md) has 
   only media. Icon view (thumbnails for media, typed glyphs for the rest, size slider) or
   list view; double-click a media file to open it in the viewer with its folder as the queue. Drag files from the desktop onto it to add them (encrypted on the way in when
   a vault is open), drag rows onto folders or breadcrumbs to move them, rename, delete,
-  export, new folder.
+  export, new folder. A RAW and its JPEG, a live photo's clip and a sidecar move, rename and
+  delete with their picture. Delete (`⌫`) puts into the trash, where *Restore* puts each back;
+  `⌥⌫` (or ⌥-click on Delete) deletes for good, after saying how many files that is with what is
+  in the folders. `⌘Z` takes back a rename, a move or a trashing done here.
 - **Backup** (top bar or Settings → Backup…) mirrors the opened folder into a folder on
   another drive, remembered in the library file. A plan is shown first: unchanged files
   (same path, size and time) are skipped, new and changed files copied, files you moved
@@ -251,6 +283,21 @@ How Quire works, screen by screen, and its keys. The [README](../README.md) has 
   whole in Sort and the viewer ("SERIES 2/4"), and one target key files all of it, undone as
   one. Apart, each picture comes on its own. A series is no duplicate, and it follows its
   pictures through moves.
+- **Bursts**: shots taken a moment apart by one camera, to choose from. When the picture on show
+  in Sort is one of a burst, a strip under it says so; *Choose* (`⇧B`) brings up the whole burst,
+  one shot large and the rest in a strip: `←`/`→` go through it, `K` keeps a shot (as many as you
+  like), `Z` or a click zooms in, and every shot stays zoomed at the same spot so focus and eyes can
+  be compared shot by shot. The sharpest shot is marked, never chosen for you. `⏎` keeps the ticked
+  ones and puts the rest in the trash (one `⌘Z` brings them back); *Keep all as a series* keeps every
+  one, and *Not a burst* leaves them alone, and neither is offered as a burst again. On a phone or
+  tablet it is a swipe deck, winner stays: each shot is set against the one you have (right: better,
+  left: not, up: keep both), then what is kept and what goes shows, each a tap to change, before
+  anything goes. Duplicates lists every burst among what it scanned, under *Bursts*. A burst is told
+  by when each shot was taken (to the fraction of a second when the file has it) and an iPhone's own
+  burst mark; looks only split one where the scene changes, so shots cropped their own ways still
+  count. Pictures whose files don't say when they were taken are never in one. The longest pause
+  between two shots is set in Settings → Look and reading (off, or 1 to 5 seconds; 2 at first). The
+  time and camera are read once per picture, with its look-alike fingerprint (in Activity).
 - **People** (`P`, in Collections): the real people in the photos and the characters in the
   drawings, together. Faces are found on this computer (SCRFD and AuraFace for photos, and
   for drawings, optionally, deepghs' anime face detector and CCIP; download them in Settings →
@@ -333,8 +380,13 @@ How Quire works, screen by screen, and its keys. The [README](../README.md) has 
   artist's works show as pictures at their own shapes, and the artists you follow as a list
   with their recent works. Click looks closer (every page, the tags, related works under it,
   a link to the site); `Space` or a tile's corner puts a work in the basket, a shortlist kept
-  with the library, and importing is chosen there: `Space` (or `⌘A` for all) chooses works, and
-  in a work of several pages, unticking a page leaves it out. `C` asks "Do I have this?"
+  with the library (up to 1,000 works; a full one says so and takes no more), and importing is
+  chosen there: `Space` (or `⌘A`, or Choose all in its head, for all) chooses works, and
+  in a work of several pages, unticking a page leaves it out, and while reading one, `P` (or
+  Pick page) picks the page you are on: the work then brings in only the pages picked, and goes into
+  the basket chosen to import. Taking the last picked page out again undoes that: the work leaves
+  the basket (or is no longer chosen) if picking put it there. The bar of what is chosen shows
+  once something is. `C` asks "Do I have this?"
   (Find's own record, the work's id in a file name, and the picture itself against the
   duplicate check's fingerprints); in the basket, "Look for them all" asks it of every work in
   Activity, and what it said is kept with the basket ("In library", "Not in library"). A
@@ -388,6 +440,7 @@ How Quire works, screen by screen, and its keys. The [README](../README.md) has 
 | `⌫` / `Delete` | Move to trash |
 | `⌘Z` | Undo |
 | `←` `→` | Previous / next |
+| `Home` `End` | An album's first / last page (else the queue's) |
 | `Space`, `M`, `,` `.` | Video: play/pause, mute, scrub 5s |
 | `S` | Shuffle the queue |
 | `B` | Browse everything (`Esc` back) |
@@ -403,11 +456,11 @@ How Quire works, screen by screen, and its keys. The [README](../README.md) has 
 | `Z` / click | Loupe: 200% at the cursor, click again to fit; Z cycles fit / 100% / 200% |
 | `⏎` | Slideshow: auto-advance on a timer (2 to 60 s, picked next to the button); videos play to the end. Hides the HUD like H by default (toggle next to the interval); Esc pauses |
 | `C` | Immersive mode (hides the HUD, black background, hidden cursor) |
-| `H` | Hide / show the HUD in the viewer, or both the top bar and sidebar on the list screens (each also has its own toggle) |
+| `H` | Hide / show the HUD in the viewer, or both the top bar and sidebar on the list screens (each also has its own toggle); in Find, the bar of works chosen to import goes too (`I` still imports) |
 | `R` | Surprise me |
 | `[` `]` `\` | Playback speed down / up / reset |
 | `G` | Settings |
-| `I` | Info, beside the picture: who is in it and made it, where it lives and came from, what it was made from, tags, file and camera |
+| `I` | Info, beside the picture: who is in it and made it, where it lives and came from, what it was made from, tags, file and camera (an album's page: the album's rating and tags) |
 | `O` | Plugin overlays off and on; on an edited picture, what it was made from |
 | `F` | Fullscreen |
 | `?` | Key reference |

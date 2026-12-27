@@ -35,6 +35,7 @@ const MobileArtists = lazy(() => import("./Artists").then((m) => ({ default: m.M
 const KeepDialog = lazy(() => import("../components/KeepDialog").then((m) => ({ default: m.KeepDialog })));
 const FindSourceDialog = lazy(() => import("../components/FindSourceDialog").then((m) => ({ default: m.FindSourceDialog })));
 const SeriesAddDialog = lazy(() => import("../components/SeriesAdd").then((m) => ({ default: m.SeriesAddDialog })));
+const BurstDeck = lazy(() => import("./BurstDeck").then((m) => ({ default: m.BurstDeck })));
 const FindLogin = lazy(() => import("../components/FindLogin").then((m) => ({ default: m.FindLogin })));
 const MobileScrapbook = lazy(() => import("./Scrapbook").then((m) => ({ default: m.MobileScrapbook })));
 
@@ -82,7 +83,7 @@ export default function MobileApp() {
   // A keyboard on a tablet: the Mac's keys for its screens (B, A, L, P, W, K; ⇧H the Home; ⌘, Settings).
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.ctrlKey || e.altKey || e.repeat || isTypingTarget(e.target) || dialogOpen() || document.querySelector(".settings-screen, .swipe-deck")) return;
+      if (e.ctrlKey || e.altKey || e.repeat || isTypingTarget(e.target) || dialogOpen() || useLock.getState().locked || document.querySelector(".swipe-deck")) return;
       const st = useStore.getState();
       if (st.screen === "welcome") return;
       const key = e.key.toLowerCase();
@@ -160,6 +161,7 @@ export default function MobileApp() {
         <KeepDialog />
         <FindSourceDialog />
         <SeriesAddDialog />
+        <BurstDeck />
         <FindLogin />
         <InfoPanel />
         {settings && <Settings />}

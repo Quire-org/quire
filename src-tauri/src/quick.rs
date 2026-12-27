@@ -18,7 +18,9 @@
 //!   login session alone.
 //!
 //! The passphrase and recovery code stay valid; this is a convenience slot
-//! that lives only on this computer.
+//! that lives only on this computer. As a proof that the open vault is the person's (before its
+//! passphrase or recovery code changes) the key is let out after Touch ID or Face ID alone, never the
+//! login password or the passcode, and not at all on Windows or Linux (`proves_owner`).
 
 use std::path::Path;
 #[cfg(not(target_os = "ios"))]
@@ -55,7 +57,7 @@ fn named(root: &Path) -> String {
 
 /// A library's name in the store: a hash of its path, so the path itself shows nowhere (not in a file
 /// name, not in Keychain Access). SHA-256, the same from one build of the app to the next.
-fn root_name(root: &Path) -> String {
+pub(crate) fn root_name(root: &Path) -> String {
     use sha2::Digest;
     format!("vault-{}", hex::encode(&sha2::Sha256::digest(named(root).as_bytes())[..8]))
 }
@@ -269,17 +271,23 @@ pub fn forget(root: &Path) -> Result<(), String> {
     forget_file(root)
 }
 
-/// Prompt the user, then return the stored key. A key an earlier version kept in a file, or under
-/// Media Sorter's Keychain service, goes into Quire's Keychain item here and the old one is deleted,
-/// so a library remembered before stays remembered.
+/// Prompt the user, then return the stored key.
 #[cfg(target_os = "macos")]
 pub fn unlock(root: &Path, reason: &str) -> Result<[u8; 32], String> {
+    key_after(root, || authenticate(reason))
+}
+
+/// The stored key once `check` lets it out. A key an earlier version kept in a file, or under Media
+/// Sorter's Keychain service, goes into Quire's Keychain item here and the old one is deleted, so a
+/// library remembered before stays remembered.
+#[cfg(target_os = "macos")]
+fn key_after(root: &Path, check: impl FnOnce() -> Result<(), String>) -> Result<[u8; 32], String> {
     let old_file = key_file(root)?;
     let found = in_keychain(root);
     if found.is_none() && !old_file.is_file() {
         return Err("this folder is not remembered on this computer".into());
     }
-    authenticate(reason)?;
+    check()?;
     if old_file.is_file() {
         let key = read_key_file(&old_file)?;
         // The move into the Keychain failing is no reason to keep the user out: the file stays, and
@@ -381,8 +389,17 @@ pub fn authenticate_for_setup() -> Result<(), String> {
 }
 
 
+/// Biometrics or the account password: the system picks the available one.
 #[cfg(target_os = "macos")]
 fn authenticate(reason: &str) -> Result<(), String> {
+    use objc2_local_authentication::LAPolicy;
+    evaluate(LAPolicy::DeviceOwnerAuthentication, reason, "Use passphrase", "this Mac cannot authenticate the user").map(drop)
+}
+
+/// The system's prompt for `policy`, waited for (two minutes at most). The context comes back once it
+/// is answered: it was kept alive the while, as the system cancels a prompt whose context goes.
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+fn evaluate(policy: objc2_local_authentication::LAPolicy, reason: &str, cancel: &str, cannot: &str) -> Result<objc2::rc::Retained<objc2_local_authentication::LAContext>, String> {
     use block2::RcBlock;
     use objc2_foundation::{NSError, NSString};
     use objc2_local_authentication::{LAContext, LAPolicy};
@@ -392,13 +409,15 @@ fn authenticate(reason: &str) -> Result<(), String> {
     // SAFETY: LocalAuthentication's calls on an LAContext made here and kept alive for them; the reply
     // block is a heap block the system retains until it calls it, and it reads `error` only after
     // checking it isn't null (the framework passes a valid NSError or null).
-    unsafe {
+    let ctx = unsafe {
         let ctx = LAContext::new();
-        ctx.setLocalizedCancelTitle(Some(&NSString::from_str("Use passphrase")));
-        // Biometrics or the account password: the system picks the available one.
-        let policy = LAPolicy::DeviceOwnerAuthentication;
+        ctx.setLocalizedCancelTitle(Some(&NSString::from_str(cancel)));
+        if policy == LAPolicy::DeviceOwnerAuthenticationWithBiometrics {
+            // A finger or a face alone: no "Use Password…" button on the prompt.
+            ctx.setLocalizedFallbackTitle(Some(&NSString::from_str("")));
+        }
         if let Err(e) = ctx.canEvaluatePolicy_error(policy) {
-            return Err(format!("this Mac cannot authenticate the user: {}", e.localizedDescription()));
+            return Err(format!("{cannot}: {}", e.localizedDescription()));
         }
         let block = RcBlock::new(move |ok: objc2::runtime::Bool, error: *mut NSError| {
             let res = if ok.as_bool() {
@@ -411,8 +430,78 @@ fn authenticate(reason: &str) -> Result<(), String> {
             let _ = tx.send(res);
         });
         ctx.evaluatePolicy_localizedReason_reply(policy, &NSString::from_str(reason), &block);
+        ctx
+    };
+    rx.recv_timeout(std::time::Duration::from_secs(120)).map_err(|_| "authentication timed out".to_string())??;
+    Ok(ctx)
+}
+
+/// Whether this device's key may show the vault is the person's before its passphrase or recovery code
+/// changes: only where the system can ask for a finger or a face alone (Touch ID, Face ID). A login
+/// password or a phone's passcode, which someone may have watched being typed, is not enough for that.
+/// So not on Windows (Windows Hello always takes the PIN as well), nor on Linux (nothing is asked at
+/// all): the passphrase or the recovery code shows it there.
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+pub fn proves_owner() -> bool {
+    use objc2_local_authentication::{LAContext, LAPolicy};
+    // SAFETY: an LAContext made here, only asked whether it could; nothing is shown.
+    unsafe { LAContext::new().canEvaluatePolicy_error(LAPolicy::DeviceOwnerAuthenticationWithBiometrics).is_ok() }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "ios")))]
+pub fn proves_owner() -> bool {
+    false
+}
+
+/// The prompt for a finger or a face alone, never a password or passcode instead.
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+fn biometrics(reason: &str) -> Result<objc2::rc::Retained<objc2_local_authentication::LAContext>, String> {
+    use objc2_local_authentication::LAPolicy;
+    let cannot = if cfg!(target_os = "ios") { "Face ID can't be used for this" } else { "Touch ID can't be used for this on this Mac" };
+    evaluate(LAPolicy::DeviceOwnerAuthenticationWithBiometrics, reason, "Cancel", cannot)
+}
+
+/// The stored key, as a proof that the open vault is the person's (see `proves_owner`): after Touch ID
+/// alone.
+#[cfg(target_os = "macos")]
+pub fn key_for_proof(root: &Path, reason: &str) -> Result<[u8; 32], String> {
+    key_after(root, || biometrics(reason).map(drop))
+}
+
+/// The stored key, as a proof that the open vault is the person's (see `proves_owner`): Face ID is
+/// asked first, and the item is read with the context it was answered in, which may ask nothing more
+/// (the Keychain alone would take the passcode too).
+#[cfg(target_os = "ios")]
+pub fn key_for_proof(root: &Path, reason: &str) -> Result<[u8; 32], String> {
+    use core_foundation::base::{CFType, TCFType};
+    use objc2_local_authentication::LAContext;
+    use security_framework::item::{ItemClass, ItemSearchOptions, Limit, SearchResult};
+    let ctx = biometrics(reason)?;
+    // SAFETY: the LAContext Face ID was answered in, kept alive by `ctx`; an Objective-C object is a
+    // CFType, retained by `wrap_under_get_rule` for the search.
+    let answered = unsafe {
+        ctx.setInteractionNotAllowed(true);
+        CFType::wrap_under_get_rule((&*ctx as *const LAContext).cast())
+    };
+    for account in [root_name(root), old_root_name(root)] {
+        let found = ItemSearchOptions::new().class(ItemClass::generic_password()).service(KEYCHAIN_SERVICE).account(&account).load_data(true).limit(Limit::Max(1)).local_authentication_context(Some(answered.clone())).search();
+        match found {
+            Ok(found) => {
+                if let Some(SearchResult::Data(stored)) = found.into_iter().next() {
+                    return decode_key(&Zeroizing::new(stored));
+                }
+            }
+            Err(e) if e.code() == ITEM_NOT_FOUND => {}
+            Err(e) if e.code() == WOULD_ASK => return Err("the Keychain asked for more than Face ID: use the passphrase or the recovery code".into()),
+            Err(e) => return Err(format!("could not read the key from the Keychain: {e}")),
+        }
     }
-    rx.recv_timeout(std::time::Duration::from_secs(120)).map_err(|_| "authentication timed out".to_string())?
+    Err("this folder is not remembered on this device".into())
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "ios")))]
+pub fn key_for_proof(_root: &Path, _reason: &str) -> Result<[u8; 32], String> {
+    Err("only Touch ID or Face ID can show it's you this way: use the passphrase or the recovery code".into())
 }
 
 #[cfg(target_os = "windows")]

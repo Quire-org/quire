@@ -2,6 +2,7 @@ mod albumcmds;
 mod albums;
 mod assets;
 mod backup;
+mod capture;
 mod claim;
 mod disk;
 mod documents;
@@ -44,6 +45,7 @@ mod tagging;
 #[cfg(test)]
 mod tests;
 mod thumbs;
+mod unlocks;
 mod update;
 mod vault;
 mod vaultcmds;
@@ -55,7 +57,7 @@ use claim::Claim;
 use downloads::find_staging;
 use fsx::Ctx;
 use plugincmds::{plugin_base, registry, PluginsState};
-use protocols::{content_type, own_cors, own_pages_only, own_webview, own_window_asked, refused, thumb_for, vault_answer, vault_object};
+use protocols::{content_type, file_answer, own_cors, own_pages_only, own_webview, own_window_asked, refused, thumb_for, vault_answer, vault_object};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 use tagging::{flush_tag_index, IndexState};
@@ -234,6 +236,12 @@ pub fn run() {
         .manage(update::UpdateState::default())
         .manage(engine::EngineState::default())
         .manage(IndexState::default())
+        // The app's own pages, where plugins' frames run, without WebRTC (see `no_peer_connections`).
+        .on_page_load(|webview, payload| {
+            if payload.event() == tauri::webview::PageLoadEvent::Started && own_webview(webview.label()) {
+                plugins::no_peer_connections(webview);
+            }
+        })
         .setup(|app| {
             let _ = APP.set(app.handle().clone());
             // A bundled app ships pdfium among its resources.
@@ -299,6 +307,18 @@ pub fn run() {
                 }
                 responder.respond(reply.body(body).unwrap());
             });
+        })
+        // media://localhost/<path> (http://media.localhost/<path> on Windows): a picture or video as it is
+        // on the drive, in ranges (a video seeks), from the places the library lets in (assets.rs).
+        .register_asynchronous_uri_scheme_protocol("media", |ctx, request, responder| {
+            if !own_webview(ctx.webview_label()) || !own_window_asked(request.headers()) {
+                return responder.respond(refused());
+            }
+            let path = PathBuf::from(percent_encoding::percent_decode_str(request.uri().path().trim_start_matches('/')).decode_utf8_lossy().into_owned());
+            let range = request.headers().get("range").and_then(|v| v.to_str().ok()).map(String::from);
+            let head = request.method() == tauri::http::Method::HEAD;
+            let cors = own_cors(request.headers());
+            tauri::async_runtime::spawn_blocking(move || responder.respond(file_answer(&path, range.as_deref(), head, cors.as_deref())));
         })
         // A download waiting for Import, shown in its review: read through its key (see staged.rs).
         .register_asynchronous_uri_scheme_protocol("staged", |ctx, request, responder| {
@@ -367,6 +387,7 @@ pub fn run() {
             albumcmds::album_rename_plan,
             albumcmds::album_rename_apply,
             mediainfo::image_hash,
+            mediainfo::capture_info,
             mediainfo::file_fingerprint,
             mediainfo::raw_preview,
             disk::drive_info,
@@ -389,8 +410,8 @@ pub fn run() {
             vaultcmds::vault_forget,
             vaultcmds::vault_lock,
             vaultcmds::vault_change_passphrase,
-            vaultcmds::vault_reset_passphrase,
             vaultcmds::vault_new_recovery_code,
+            vaultcmds::vault_unlocks,
             vaultcmds::vault_encrypt_all,
             vaultcmds::vault_unsharded,
             vaultcmds::vault_adopt,
@@ -457,7 +478,7 @@ pub fn run() {
             plugincmds::github_my_repos,
             plugincmds::github_search_repos,
             #[cfg(target_os = "ios")]
-            ios::ios_pick_folder,
+            ios::ios_pick_library,
             #[cfg(target_os = "ios")]
             ios::ios_restore_folder,
             #[cfg(target_os = "ios")]
@@ -470,6 +491,8 @@ pub fn run() {
             ios::ios_haptic,
             #[cfg(target_os = "ios")]
             ios::ios_flushed,
+            #[cfg(target_os = "ios")]
+            ios::ios_uncover,
             downloads::artist_avatar_save,
             downloads::find_download,
             downloads::find_clear,
@@ -492,7 +515,6 @@ pub fn run() {
             enginecmds::engine_choose,
             enginecmds::engine_download,
             enginecmds::engine_cancel_download,
-            enginecmds::engine_cancel,
             enginecmds::engine_remove,
             plugincmds::plugin_log,
             mediainfo::read_media_image,

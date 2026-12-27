@@ -155,7 +155,7 @@ mod path_tests {
             (vec![format!("{r}/.vault")], format!("{r}/Dest")),
             (vec![format!("{r}/a.jpg"), format!("{r}/Dest/../../outside.jpg")], format!("{r}/Dest")),
         ] {
-            assert!(move_paths(&vs, &root, &paths, &dest, &jobctl::none()).is_err(), "{paths:?} -> {dest}");
+            assert!(move_paths(&vs, &root, &paths, &dest, &jobctl::none(), |_, _, _| {}).is_err(), "{paths:?} -> {dest}");
         }
         assert!(root.join("a.jpg").is_file() && base.join("outside.jpg").is_file() && root.join(".vault/index.enc").is_file());
         assert!(!base.join("Elsewhere").exists());
@@ -163,15 +163,34 @@ mod path_tests {
         // Stopped before it began: nothing moved, and that is what it says.
         let stopped = jobctl::register("move-paths-test", None, None);
         jobctl::stop("move-paths-test");
-        assert!(move_paths(&vs, &root, &[format!("{r}/a.jpg")], "Dest", &stopped.ctl).unwrap().is_empty());
+        assert!(move_paths(&vs, &root, &[format!("{r}/a.jpg")], "Dest", &stopped.ctl, |_, _, _| {}).unwrap().is_empty());
         assert!(root.join("a.jpg").is_file());
-        assert_eq!(move_paths(&vs, &root, &[format!("{r}/x/../a.jpg")], "Dest", &jobctl::none()).unwrap(), [s(&root.join("Dest").join("a.jpg"))]);
+        assert_eq!(move_paths(&vs, &root, &[format!("{r}/x/../a.jpg")], "Dest", &jobctl::none(), |_, _, _| {}).unwrap(), [s(&root.join("Dest").join("a.jpg"))]);
         // A sort target the library keeps outside it: once the library names it, moved there.
         let mut lib = Library::default();
         lib.targets.push(library::Target { id: "s".into(), name: "Sorted".into(), path: s(&sorted), hotkey: "1".into(), bucket: false });
         library::remember_places(&root, &lib.places());
-        assert_eq!(move_paths(&vs, &root, &[format!("{r}/b.jpg")], &s(&sorted), &jobctl::none()).unwrap(), [s(&sorted.join("b.jpg"))]);
+        assert_eq!(move_paths(&vs, &root, &[format!("{r}/b.jpg")], &s(&sorted), &jobctl::none(), |_, _, _| {}).unwrap(), [s(&sorted.join("b.jpg"))]);
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn a_pictures_files_move_together_onto_names_alike() {
+        let root = tmp("pairs");
+        for f in ["a.JPG", "a.CR2", "a.xmp", "b.txt", "Dest/a.JPG"] {
+            put(&root.join(f), f.as_bytes());
+        }
+        let s = |p: &Path| p.to_string_lossy().into_owned();
+        let vs: VaultLock = RwLock::new(None);
+        let mut said = vec![];
+        // The JPEG and the RAW given apart, a text file between them: the picture's files go as one,
+        // all with the name free for each ("a (1)", as the JPEG's is taken), told in the order given.
+        let out = move_paths(&vs, &root, &[s(&root.join("a.JPG")), s(&root.join("b.txt")), s(&root.join("a.CR2")), s(&root.join("a.xmp"))], "Dest", &jobctl::none(), |done, total, _| said.push((done, total))).unwrap();
+        let d = root.join("Dest");
+        assert_eq!(out, [s(&d.join("a (1).JPG")), s(&d.join("b.txt")), s(&d.join("a (1).CR2")), s(&d.join("a (1).xmp"))]);
+        assert_eq!(std::fs::read(d.join("a (1).CR2")).unwrap(), b"a.CR2");
+        assert_eq!(said, [(3, 4), (4, 4)]);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -356,7 +375,8 @@ mod document_safety_tests {
     use crate::documents::{load_json, read_library, save_json, stats_docs, stats_log, write_library, STATS, STATS_OPEN};
     use crate::files::restore;
     use crate::tagging::{read_tags, tag_index_lock};
-    use crate::vaultcmds::{catch_up, free_place, new_recovery_code, remove_vault, settle, Encrypted, VaultJob};
+    use crate::unlocks::{By, What};
+    use crate::vaultcmds::{catch_up, change_passphrase, free_place, new_recovery_code, remove_vault, settle, unlocked, Encrypted, Proof, VaultJob};
 
     fn tmp(name: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("ms-docsafety-{name}-{}", std::process::id()));
@@ -515,14 +535,47 @@ mod document_safety_tests {
             v.object_path(s.id())
         };
         let encrypting = VaultJob::Encrypt.start(&root).unwrap();
-        assert!(new_recovery_code(&vs, pass).unwrap_err().contains("Encrypting is still running"));
+        assert!(new_recovery_code(&vs, Proof::Passphrase(pass.into())).unwrap_err().contains("Encrypting is still running"));
         assert!(remove_vault(&vs, root.clone(), None, tauri::ipc::Channel::new(|_| Ok(()))).unwrap_err().contains("Encrypting is still running"));
         assert!(VaultJob::Encrypt.start(&root).is_err());
         drop(encrypting);
         // Checked against the header: the object Encrypt hasn't named yet stays.
-        assert!(new_recovery_code(&vs, "not the passphrase").is_err());
-        new_recovery_code(&vs, pass).unwrap();
+        assert!(new_recovery_code(&vs, Proof::Passphrase("not the passphrase".into())).is_err());
+        new_recovery_code(&vs, Proof::Passphrase(pass.into())).unwrap();
         assert!(pending.is_file());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_new_passphrase_or_code_takes_the_old_passphrase_or_the_recovery_code() {
+        let root = tmp("vault-proof");
+        let pass = "a long enough passphrase";
+        let v = Vault::create(&root, pass).unwrap();
+        let code = v.set_recovery_code().unwrap();
+        let vs: VaultLock = RwLock::new(Some(v));
+        let log = || vs.read().unwrap().as_ref().map(crate::unlocks::read).unwrap();
+        // Nothing changes on a wrong proof, nor before the new passphrase is long enough.
+        assert!(change_passphrase(&vs, Proof::Passphrase("not the passphrase".into()), "second passphrase").is_err());
+        assert!(change_passphrase(&vs, Proof::Recovery("AAAA-BBBB-CCCC-DDDD-EEEE-FFFF-GGGG-HHHH".into()), "second passphrase").is_err());
+        assert!(change_passphrase(&vs, Proof::Passphrase(pass.into()), "short").is_err());
+        assert!(log().is_empty());
+        // The recovery code, while the vault is open: the forgotten passphrase isn't needed.
+        change_passphrase(&vs, Proof::Recovery(code.clone()), "second passphrase").unwrap();
+        assert!(Vault::unlock(&root, pass).is_err() && Vault::unlock(&root, "second passphrase").is_ok());
+        // Without a recovery unlock first, no new passphrase on the say-so of the screen alone.
+        assert!(change_passphrase(&vs, Proof::Recovered, "third passphrase").is_err());
+        unlocked(&vs, &root, By::Recovery);
+        // A recovery unlock stands in for a new passphrase alone, not a new code.
+        assert!(new_recovery_code(&vs, Proof::Recovered).is_err());
+        change_passphrase(&vs, Proof::Recovered, "third passphrase").unwrap();
+        assert!(change_passphrase(&vs, Proof::Recovered, "fourth passphrase").is_err(), "once only");
+        // No key kept on this device (and none ever on Windows or Linux): no change on its say-so.
+        assert!(change_passphrase(&vs, Proof::Device, "fourth passphrase").is_err());
+        // A new code from the old one: the old stops working.
+        let fresh = new_recovery_code(&vs, Proof::Recovery(code.clone())).unwrap();
+        assert!(Vault::unlock_with_recovery(&root, &code).is_err() && Vault::unlock_with_recovery(&root, &fresh).is_ok());
+        let seen: Vec<_> = log().iter().map(|e| (e.what, e.by)).collect();
+        assert_eq!(seen, [(What::RecoveryCode, By::Recovery), (What::Passphrase, By::Recovery), (What::Unlock, By::Recovery), (What::Passphrase, By::Recovery)]);
         let _ = fs::remove_dir_all(&root);
     }
 

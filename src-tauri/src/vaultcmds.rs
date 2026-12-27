@@ -9,10 +9,12 @@ use crate::fsx::{self, Ctx};
 use crate::jobs::{control, in_batches};
 use crate::tagging::{flush_tag_index, tag_index_lock};
 use crate::vault::{self, Vault};
+use crate::unlocks::{self, By, What};
 use crate::{blocking, drive, formerly, jobctl, libdocs, library, media, ops, pdf, quick, thumbs, with_ctx, with_ctx_read, VS, VaultLock};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 /* ---------------- vault ---------------- */
 
@@ -26,9 +28,13 @@ pub(crate) struct VaultStatus {
     plaintext_files: usize,
     plaintext_bytes: u64,
     encrypted_files: usize,
-    /// Quick unlock: "touchid", "hello" or "keyring", and whether this folder is remembered here.
+    /// Quick unlock: "touchid", "faceid", "hello" or "none" (see `quick::method`), and whether this
+    /// folder is remembered here.
     quick_method: String,
     quick_remembered: bool,
+    /// Whether the key remembered here may show it's the person's before the passphrase or recovery
+    /// code changes (Touch ID or Face ID alone: see `quick::proves_owner`).
+    quick_proves: bool,
     /// The drive's format as the system names it ("msdos" for FAT, "exfat", "apfs"…), when known.
     format: Option<String>,
     /// Encrypted files whose entry doesn't note its object's header yet (see `vault_mark`).
@@ -50,6 +56,7 @@ pub(crate) async fn vault_status(vs: VS<'_>, root: String) -> Result<VaultStatus
             (open.is_some(), open.map(|v| v.entries().iter().filter(|e| e.rel.rsplit('/').next() != Some(fsx::KEEP)).count()).unwrap_or(0), open.map(Vault::unmarked).unwrap_or(0))
         };
         let plain = if exists { fsx::plaintext_files(&root) } else { vec![] };
+        let quick_remembered = exists && quick::is_remembered(&root);
         Ok(VaultStatus {
             exists,
             unlocked,
@@ -58,7 +65,8 @@ pub(crate) async fn vault_status(vs: VS<'_>, root: String) -> Result<VaultStatus
             plaintext_bytes: plain.iter().map(|f| f.size).sum(),
             encrypted_files,
             quick_method: quick::method().to_string(),
-            quick_remembered: exists && quick::is_remembered(&root),
+            quick_remembered,
+            quick_proves: quick_remembered && quick::proves_owner(),
             format: fsx::fs_kind(&root),
             unmarked,
         })
@@ -132,6 +140,103 @@ fn vault_opened(vs: &VaultLock, root: &Path) {
     }
 }
 
+/// The vault at `root` just unlocked here, `by` what: in its log, and whether it was the recovery
+/// code noted for the new passphrase that follows (see `Proof::Recovered`). The wrong tries made on
+/// this device since its last unlock come back, to be said.
+pub(crate) fn unlocked(vs: &VaultLock, root: &Path, by: By) -> u32 {
+    let mut r = recovered();
+    r.retain(|(p, _)| p != root);
+    if by == By::Recovery {
+        r.push((root.to_path_buf(), Instant::now()));
+    }
+    drop(r);
+    vs.read().unwrap_or_else(|p| p.into_inner()).as_ref().filter(|v| v.root == root).map_or(0, |v| unlocks::record(v, What::Unlock, by))
+}
+
+/// What a wrong current passphrase is called when one is asked for to change something.
+const CURRENT_WRONG: &str = "current passphrase is wrong";
+
+/// An unlock or a proof that failed: a wrong passphrase or recovery code is counted on this device.
+fn unlock_failed(root: &Path, e: String) -> String {
+    if e == vault::WRONG_PASSPHRASE || e == vault::WRONG_CODE || e == CURRENT_WRONG {
+        unlocks::wrong_try(root);
+    }
+    e
+}
+
+/// The vaults this run of the app opened with their recovery code, and when: for `RECOVERED_FOR`
+/// after it, one new passphrase may follow without another proof (and nothing else), until the vault
+/// locks. By vault, as tests open many at once.
+static RECOVERED: Mutex<Vec<(PathBuf, Instant)>> = Mutex::new(Vec::new());
+
+/// How long a recovery unlock stands in for a proof of the new passphrase that follows it.
+const RECOVERED_FOR: Duration = Duration::from_secs(10 * 60);
+
+fn recovered() -> std::sync::MutexGuard<'static, Vec<(PathBuf, Instant)>> {
+    RECOVERED.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+/// The recovery unlock of `root` forgotten: used, or the vault made, taken apart or locked.
+fn forget_recovered(root: &Path) {
+    recovered().retain(|(p, _)| p != root);
+}
+
+/// How the person shows the open vault is theirs before its passphrase or recovery code changes.
+#[derive(Deserialize)]
+#[serde(tag = "by", content = "secret", rename_all = "lowercase")]
+pub(crate) enum Proof {
+    Passphrase(String),
+    Recovery(String),
+    /// The key this device keeps for the vault, handed out after Touch ID or Face ID alone (see
+    /// `quick::proves_owner`).
+    Device,
+    /// Opened with the recovery code just now (see `RECOVERED`): for a new passphrase only.
+    Recovered,
+}
+
+/// `f` on the open vault once `proof` shows it is the person's, noted in its log as `what`. A device's
+/// key is asked for first, with nothing of the vault held while its prompt is up.
+fn after_proof<T>(vs: &VaultLock, proof: Proof, what: What, doing: &str, f: impl FnOnce(&Vault) -> Result<T, String>) -> Result<T, String> {
+    let device_key = match proof {
+        Proof::Device => {
+            let root = vs.read().unwrap_or_else(|p| p.into_inner()).as_ref().map(|v| v.root.clone()).ok_or("vault is locked")?;
+            not_while_a_vault_job_runs(&root, doing)?;
+            Some((zeroize::Zeroizing::new(quick::key_for_proof(&root, &format!("{doing} of the media vault"))?), root))
+        }
+        _ => None,
+    };
+    let guard = vs.write().unwrap_or_else(|p| p.into_inner());
+    let v = guard.as_ref().ok_or("vault is locked")?;
+    not_while_a_vault_job_runs(&v.root, doing)?;
+    let by = match proof {
+        Proof::Passphrase(p) => {
+            v.check_passphrase(&p, CURRENT_WRONG).map_err(|e| unlock_failed(&v.root, e))?;
+            By::Passphrase
+        }
+        Proof::Recovery(code) => {
+            v.check_recovery_code(&code, vault::WRONG_CODE).map_err(|e| unlock_failed(&v.root, e))?;
+            By::Recovery
+        }
+        Proof::Device => match &device_key {
+            Some((key, root)) if *root == v.root && v.is_key(key) => By::Device,
+            _ => return Err("the key kept on this device doesn't open this vault".into()),
+        },
+        Proof::Recovered => {
+            if what != What::Passphrase {
+                return Err("show it's you with the passphrase or the recovery code".into());
+            }
+            match recovered().iter().find(|(p, _)| *p == v.root) {
+                Some((_, at)) if at.elapsed() < RECOVERED_FOR => By::Recovery,
+                Some(_) => return Err("the recovery code was used more than ten minutes ago: show it's you with it again".into()),
+                None => return Err("unlock with the recovery code first".into()),
+            }
+        }
+    };
+    let out = f(v)?;
+    unlocks::record(v, what, by);
+    Ok(out)
+}
+
 /// Create a vault and return its recovery code (shown once).
 #[tauri::command]
 pub(crate) async fn vault_create(vs: VS<'_>, root: String, passphrase: String) -> Result<String, String> {
@@ -140,6 +245,7 @@ pub(crate) async fn vault_create(vs: VS<'_>, root: String, passphrase: String) -
     blocking(move || {
         let root = PathBuf::from(root);
         let v = Vault::create(&root, &passphrase)?;
+        forget_recovered(&root);
         let code = v.set_recovery_code()?;
         // Every document and scrapbook picture of the library goes in (see `libdocs`).
         libdocs::move_in(&v, &root)?;
@@ -151,29 +257,31 @@ pub(crate) async fn vault_create(vs: VS<'_>, root: String, passphrase: String) -
 }
 
 #[tauri::command]
-pub(crate) async fn vault_unlock(vs: VS<'_>, root: String, passphrase: String) -> Result<(), String> {
+/// The wrong tries made on this device since the vault's last unlock come back, to be said.
+pub(crate) async fn vault_unlock(vs: VS<'_>, root: String, passphrase: String) -> Result<u32, String> {
     let vs = vs.share();
     blocking(move || {
         let root = PathBuf::from(root);
         not_while_a_vault_job_runs(&root, "unlock it")?;
-        let v = Vault::unlock(&root, &passphrase)?;
+        let v = Vault::unlock(&root, &passphrase).map_err(|e| unlock_failed(&root, e))?;
         *vs.write().unwrap_or_else(|p| p.into_inner()) = Some(v);
         vault_opened(&vs, &root);
-        Ok(())
+        Ok(unlocked(&vs, &root, By::Passphrase))
     })
     .await
 }
 
 #[tauri::command]
-pub(crate) async fn vault_unlock_recovery(vs: VS<'_>, root: String, code: String) -> Result<(), String> {
+/// As `vault_unlock`, with the recovery code.
+pub(crate) async fn vault_unlock_recovery(vs: VS<'_>, root: String, code: String) -> Result<u32, String> {
     let vs = vs.share();
     blocking(move || {
         let root = PathBuf::from(root);
         not_while_a_vault_job_runs(&root, "unlock it")?;
-        let v = Vault::unlock_with_recovery(&root, &code)?;
+        let v = Vault::unlock_with_recovery(&root, &code).map_err(|e| unlock_failed(&root, e))?;
         *vs.write().unwrap_or_else(|p| p.into_inner()) = Some(v);
         vault_opened(&vs, &root);
-        Ok(())
+        Ok(unlocked(&vs, &root, By::Recovery))
     })
     .await
 }
@@ -200,9 +308,10 @@ pub(crate) fn vault_forget(root: String) -> Result<(), String> {
     quick::forget(Path::new(&root))
 }
 
-/// Unlock with the key remembered on this computer, after the OS prompt.
+/// Unlock with the key remembered on this computer, after the OS prompt. As `vault_unlock`, the wrong
+/// tries made here since the last unlock come back.
 #[tauri::command]
-pub(crate) async fn vault_unlock_quick(vs: VS<'_>, root: String) -> Result<(), String> {
+pub(crate) async fn vault_unlock_quick(vs: VS<'_>, root: String) -> Result<u32, String> {
     let vs = vs.share();
     blocking(move || {
         let root = PathBuf::from(&root);
@@ -211,7 +320,7 @@ pub(crate) async fn vault_unlock_quick(vs: VS<'_>, root: String) -> Result<(), S
         let v = Vault::unlock_with_key(&root, *key)?;
         *vs.write().unwrap_or_else(|p| p.into_inner()) = Some(v);
         vault_opened(&vs, &root);
-        Ok(())
+        Ok(unlocked(&vs, &root, By::Device))
     })
     .await
 }
@@ -237,6 +346,7 @@ pub(crate) fn lock_vault_now(vs: &VaultLock) {
     // Dropping the vault writes its index if anything is unsaved.
     *vs.write().unwrap_or_else(|p| p.into_inner()) = None;
     if let Some(root) = root {
+        forget_recovered(&root);
         let_go_of(Some(&root));
         thumbs::forget_under(&root.to_string_lossy());
     }
@@ -246,42 +356,37 @@ pub(crate) fn lock_vault_now(vs: &VaultLock) {
     ios::drop_sites();
 }
 
+/// A new passphrase for the open vault, once `proof` shows it is the person's.
 #[tauri::command]
-pub(crate) async fn vault_change_passphrase(vs: VS<'_>, old: String, new: String) -> Result<(), String> {
+pub(crate) async fn vault_change_passphrase(vs: VS<'_>, proof: Proof, new: String) -> Result<(), String> {
     let vs = vs.share();
-    blocking(move || {
-        let guard = vs.write().unwrap_or_else(|p| p.into_inner());
-        let v = guard.as_ref().ok_or("vault is locked")?;
-        not_while_a_vault_job_runs(&v.root, "change the passphrase")?;
-        v.change_passphrase(&old, &new)
-    })
-    .await
+    blocking(move || change_passphrase(&vs, proof, &new)).await
 }
 
-#[tauri::command]
-pub(crate) async fn vault_reset_passphrase(vs: VS<'_>, new: String) -> Result<(), String> {
-    let vs = vs.share();
-    blocking(move || {
-        let guard = vs.write().unwrap_or_else(|p| p.into_inner());
-        guard.as_ref().ok_or("vault is locked")?.reset_passphrase(&new)
-    })
-    .await
+pub(crate) fn change_passphrase(vs: &VaultLock, proof: Proof, new: &str) -> Result<(), String> {
+    vault::check_new_passphrase(new)?;
+    let root = after_proof(vs, proof, What::Passphrase, "change the passphrase", |v| v.reset_passphrase(new).map(|()| v.root.clone()))?;
+    forget_recovered(&root);
+    Ok(())
 }
 
+/// A new recovery code for the open vault, once `proof` shows it is the person's. The old one stops working.
 #[tauri::command]
-pub(crate) async fn vault_new_recovery_code(vs: VS<'_>, passphrase: String) -> Result<String, String> {
+pub(crate) async fn vault_new_recovery_code(vs: VS<'_>, proof: Proof) -> Result<String, String> {
     let vs = vs.share();
-    blocking(move || new_recovery_code(&vs, &passphrase)).await
+    blocking(move || new_recovery_code(&vs, proof)).await
 }
 
-/// A new recovery code for the open vault, once its passphrase is given: checked against the vault's
-/// header, never by opening the vault a second time.
-pub(crate) fn new_recovery_code(vs: &VaultLock, passphrase: &str) -> Result<String, String> {
-    let guard = vs.write().unwrap_or_else(|p| p.into_inner());
-    let v = guard.as_ref().ok_or("vault is locked")?;
-    not_while_a_vault_job_runs(&v.root, "make a new recovery code")?;
-    v.check_passphrase(passphrase, "passphrase is wrong")?;
-    v.set_recovery_code()
+/// Checked against the vault's header, never by opening the vault a second time.
+pub(crate) fn new_recovery_code(vs: &VaultLock, proof: Proof) -> Result<String, String> {
+    after_proof(vs, proof, What::RecoveryCode, "make a new recovery code", Vault::set_recovery_code)
+}
+
+/// The open vault's log of unlocks, new passphrases and new recovery codes, newest first.
+#[tauri::command]
+pub(crate) async fn vault_unlocks(vs: VS<'_>) -> Result<Vec<unlocks::Event>, String> {
+    let vs = vs.share();
+    blocking(move || unlocks::load(vs.read().unwrap_or_else(|p| p.into_inner()).as_ref().ok_or("vault is locked")?)).await
 }
 
 #[derive(Serialize, Clone)]
@@ -756,6 +861,7 @@ pub(crate) async fn vault_remove(vs: VS<'_>, root: String, job: Option<String>, 
 
 pub(crate) fn remove_vault(vs: &VaultLock, root: PathBuf, job: Option<String>, on_progress: tauri::ipc::Channel<VaultProgress>) -> Result<usize, String> {
     let _running = VaultJob::Remove.start(&root)?;
+    forget_recovered(&root);
     let (_job, ctl) = control(job.as_deref(), "Taking the vault apart", "Vault");
     // Every decrypted copy made, by object: (id, its name in the vault then, where the copy is).
     let mut made: Vec<(String, String, PathBuf)> = vec![];
@@ -873,6 +979,25 @@ mod encrypt_tests {
     use crate::jobs::in_batches;
     use std::fs;
     use std::sync::RwLock;
+
+    #[test]
+    fn a_recovery_unlock_stands_in_for_a_new_passphrase_for_ten_minutes() {
+        let root = std::env::temp_dir().join(format!("ms-recovered-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let vs: VaultLock = RwLock::new(Some(Vault::create(&root, "a long enough passphrase").unwrap()));
+        unlocked(&vs, &root, By::Recovery);
+        // Longer ago than that (the machine may not have been up so long: then there is nothing to try).
+        if let Some(long_ago) = Instant::now().checked_sub(RECOVERED_FOR) {
+            recovered().iter_mut().filter(|(p, _)| *p == root).for_each(|(_, at)| *at = long_ago);
+            assert!(change_passphrase(&vs, Proof::Recovered, "second passphrase").unwrap_err().contains("ten minutes"));
+        }
+        // Locked, it is forgotten.
+        unlocked(&vs, &root, By::Recovery);
+        lock_vault_now(&vs);
+        assert!(!recovered().iter().any(|(p, _)| *p == root));
+        let _ = fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn a_vault_kept_in_one_folder_reads_as_it_is_and_moves_into_folders() {

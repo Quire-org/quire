@@ -8,7 +8,7 @@
  * canvas; a clip whose frame sequence appears inside a longer video's
  * sequence is reported as contained in it.
  */
-import type { MediaItem } from "./types";
+import type { CaptureInfo, MediaItem } from "./types";
 import { releaseVideo } from "./video";
 
 export type H64 = readonly [number, number];
@@ -119,11 +119,52 @@ function dhashOf(src: Drawable): { hash: H64; informative: boolean } {
   return { hash: bitsToH64(bits), informative: Math.sqrt(varsum / 72) > 6 };
 }
 
+/**
+ * The colour signature, as the Rust hasher makes it (dupes.rs `colours`): the share of the picture in
+ * each of 8 hues × 3 saturations × 3 brightnesses, one hex digit a bin (the square root of its share,
+ * 0 to 15). Two frames of a burst share their colours even when the subject moved or each was
+ * cropped its own way.
+ */
+function colourOf(src: Drawable): string {
+  const N = 96;
+  const [, ctx] = canvas(N, N);
+  ctx.drawImage(src, 0, 0, N, N);
+  const px = ctx.getImageData(0, 0, N, N).data;
+  const bins = new Array<number>(72).fill(0);
+  const at = (x: number, n: number) => Math.min(n - 1, Math.floor(x * n));
+  for (let i = 0; i < px.length; i += 4) {
+    const [r, g, b] = [px[i], px[i + 1], px[i + 2]];
+    const max = Math.max(r, g, b);
+    const span = max - Math.min(r, g, b);
+    let hue = 0;
+    if (span) hue = (max === r ? (((g - b) / span) % 6 + 6) % 6 : max === g ? (b - r) / span + 2 : (r - g) / span + 4) / 6;
+    const sat = max ? span / max : 0;
+    bins[at(hue, 8) * 9 + at(sat, 3) * 3 + at(max / 256, 3)]++;
+  }
+  const total = N * N;
+  return bins.map((n) => Math.round(Math.sqrt(n / total) * 15).toString(16)).join("");
+}
+
+/** How much two colour signatures share, 0 (nothing) to 1 (the same colours in the same shares). */
+export function colourOverlap(a: string, b: string): number {
+  if (a.length !== 72 || b.length !== 72) return 0;
+  const shares = (s: string) => {
+    const v = [...s].map((ch) => parseInt(ch, 16) ** 2);
+    const sum = v.reduce((x, y) => x + y, 0) || 1;
+    return v.map((x) => x / sum);
+  };
+  const [x, y] = [shares(a), shares(b)];
+  let n = 0;
+  for (let i = 0; i < 72; i++) n += Math.min(x[i], y[i]);
+  return n;
+}
+
 export interface ImageSig {
   phash: H64;
   /** pHash of each quarter, when the Rust hasher made it (the canvas fallback has none). */
   quads?: H64[];
   dhash: H64;
+  colour?: string;
   width: number;
   height: number;
 }
@@ -131,7 +172,7 @@ export interface ImageSig {
 function loadImage(url: string): Promise<HTMLImageElement> {
   return new Promise((resolve, reject) => {
     const img = new Image();
-    // Media comes from another origin (asset protocol / dev server); without this the canvas is tainted.
+    // Media comes from another origin (the media and vault protocols); without this the canvas is tainted.
     img.crossOrigin = "anonymous";
     img.onload = () => resolve(img);
     img.onerror = () => reject(new Error("image decode failed"));
@@ -141,7 +182,7 @@ function loadImage(url: string): Promise<HTMLImageElement> {
 
 export async function hashImageUrl(url: string): Promise<ImageSig> {
   const img = await loadImage(url);
-  return { phash: phashOf(img), dhash: dhashOf(img).hash, width: img.naturalWidth, height: img.naturalHeight };
+  return { phash: phashOf(img), dhash: dhashOf(img).hash, colour: colourOf(img), width: img.naturalWidth, height: img.naturalHeight };
 }
 
 export interface VideoSig {
@@ -211,7 +252,9 @@ export interface CachedSig {
   size: number;
   modified: number;
   fp?: string;
-  image?: { phash: string; quads?: string[]; dhash: string; width: number; height: number };
+  image?: { phash: string; quads?: string[]; dhash: string; colour?: string; width: number; height: number };
+  /** When it was taken and by which camera (null: its file doesn't say), for bursts; undefined: not read yet. */
+  capture?: CaptureInfo | null;
   video?: { frames: string[]; info: string; duration: number; width: number; height: number };
   error?: string;
 }
@@ -732,7 +775,18 @@ function videoCandidates(entries: DupeEntry[], vids: number[], opts: MatchOption
   return [...pairs].sort((a, b) => a - b).map((k) => [Math.floor(k / n), k % n]);
 }
 
-export function findGroups(entries: DupeEntry[], opts: MatchOptions, progress: Progress = () => {}): DupeGroup[] {
+/**
+ * Each item once, by its key (the first of each kept). One listed twice (a folder walked twice, a
+ * vault's files seen again under a target outside the library) would be its own exact copy, and
+ * "Remove exact duplicates" could then trash the only copy there is.
+ */
+export function oncePerKey<T extends { item: { key: string } }>(list: T[]): T[] {
+  const seen = new Set<string>();
+  return list.filter((e) => !seen.has(e.item.key) && !!seen.add(e.item.key));
+}
+
+export function findGroups(all: DupeEntry[], opts: MatchOptions, progress: Progress = () => {}): DupeGroup[] {
+  const entries = oncePerKey(all);
   const n = entries.length;
   const uf = new UnionFind(n);
   const notes: string[][] = Array.from({ length: n }, () => []);
@@ -1010,7 +1064,9 @@ export interface ExactPlan {
  */
 export function planExact(groups: DupeGroup[], info: (m: DupeMember) => { tags: string[]; fp?: string; rating?: number }): ExactPlan[] {
   const out: ExactPlan[] = [];
-  for (const g of groups) {
+  for (const found of groups) {
+    // One item listed twice is no copy of itself.
+    const g = { ...found, members: oncePerKey(found.members) };
     if (g.kind !== "exact" || g.members.length < 2) continue;
     if (g.members.some((m) => m.video || m.item.kind === "video")) continue;
     const meta = new Map(g.members.map((m) => [m, info(m)]));

@@ -34,20 +34,33 @@ pub fn with_suffix(file: &Path, n: u32) -> PathBuf {
 pub fn move_file(src: &Path, dst: &Path) -> io::Result<()> {
     match fs::rename(src, dst) {
         Ok(()) => Ok(()),
-        Err(e) if is_cross_device(&e) => {
-            // A copy cut short (the other drive full) is taken away again, so no half of a file is
-            // left to be scanned as a picture; a whole one keeps the file's own time, its identity.
-            if let Err(e) = fs::copy(src, dst) {
-                let _ = fs::remove_file(dst);
-                return Err(e);
-            }
-            if let Ok(m) = fs::metadata(src).and_then(|m| m.modified()) {
-                let _ = fs::File::options().write(true).open(dst).and_then(|f| f.set_modified(m));
-            }
-            fs::remove_file(src)
-        }
+        Err(e) if is_cross_device(&e) => move_by_copy(src, dst),
         Err(e) => Err(e),
     }
+}
+
+/// A move onto another drive: a copy, then the file gone where it was. A copy cut short (the other
+/// drive full) is taken away again, so no half of a file is left to be scanned as a picture; so is a
+/// whole one when the file can't be removed where it was (a locked card): the move didn't happen, and
+/// trying it again doesn't leave another copy each time ("a (1).jpg", "a (2).jpg"…).
+fn move_by_copy(src: &Path, dst: &Path) -> io::Result<()> {
+    if let Err(e) = copy_keeping_time(src, dst) {
+        let _ = fs::remove_file(dst);
+        return Err(e);
+    }
+    fs::remove_file(src).inspect_err(|_| {
+        let _ = fs::remove_file(dst);
+    })
+}
+
+/// A file copied with its modified time, which is part of how the library knows it (a copy dated now
+/// is taken for a changed file, and looked at again).
+pub fn copy_keeping_time(src: &Path, dst: &Path) -> io::Result<()> {
+    fs::copy(src, dst)?;
+    if let Ok(m) = fs::metadata(src).and_then(|m| m.modified()) {
+        let _ = fs::File::options().write(true).open(dst).and_then(|f| f.set_modified(m));
+    }
+    Ok(())
 }
 
 fn is_cross_device(e: &io::Error) -> bool {
@@ -88,6 +101,31 @@ fn count_files(dir: &Path) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_move_by_copy_whose_source_stays_leaves_no_copy() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!("quire-ops-copy-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let (card, dst) = (root.join("card"), root.join("dst"));
+        fs::create_dir_all(&card).unwrap();
+        fs::create_dir_all(&dst).unwrap();
+        fs::write(card.join("a.jpg"), b"aaaa").unwrap();
+        let when = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        fs::File::options().write(true).open(card.join("a.jpg")).unwrap().set_modified(when).unwrap();
+        // A card locked against writing: the file can't go from it.
+        fs::set_permissions(&card, fs::Permissions::from_mode(0o555)).unwrap();
+        let failed = move_by_copy(&card.join("a.jpg"), &dst.join("a.jpg"));
+        fs::set_permissions(&card, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(failed.is_err());
+        assert!(card.join("a.jpg").is_file() && !dst.join("a.jpg").exists(), "the copy taken away again");
+        // Free to go: moved, with its own time.
+        move_by_copy(&card.join("a.jpg"), &dst.join("a.jpg")).unwrap();
+        assert!(!card.join("a.jpg").exists());
+        assert_eq!(fs::metadata(dst.join("a.jpg")).unwrap().modified().unwrap(), when);
+        let _ = fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn moves_group_with_shared_suffix_on_collision() {

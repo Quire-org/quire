@@ -257,25 +257,33 @@ mod guess_tests {
     }
 }
 
-/// Move a folder to an exact target path (rename, or copy + delete across devices). A copy across
-/// devices waits between files while `ctl` is paused; stopped, what was copied goes again and the
-/// folder stays where it was ("stopped").
-pub fn move_dir_to(dir: &Path, target: &Path, ctl: &crate::jobctl::Control) -> Result<(), String> {
+/// A folder renamed to an exact target path; `false` once done. Where that can't be done (the target
+/// is on another drive), the target is taken instead, made as an empty folder, and `true` comes back:
+/// the folder is to be copied there (`copy_across`).
+pub fn rename_or_take(dir: &Path, target: &Path) -> Result<bool, String> {
     if target.starts_with(dir) {
         return Err("cannot move a folder into itself".into());
     }
     match fs::rename(dir, target) {
-        Ok(()) => Ok(()),
+        Ok(()) => Ok(false),
         Err(e) if e.kind() == std::io::ErrorKind::CrossesDevices || e.raw_os_error() == Some(18) => {
-            if let Err(e) = copy_recursive(dir, target, ctl) {
-                // Never half a folder left on the other drive: the whole of it is still where it was.
-                let _ = fs::remove_dir_all(target);
-                return Err(e);
-            }
-            fs::remove_dir_all(dir).map_err(|e| e.to_string())
+            fs::create_dir(target).map_err(|e| format!("create {}: {e}", target.display()))?;
+            Ok(true)
         }
         Err(e) => Err(format!("move {}: {e}", dir.display())),
     }
+}
+
+/// A folder copied onto another drive (into `target`, taken by `rename_or_take`) and then deleted
+/// where it was. Waits between files while `ctl` is paused; stopped, what was copied goes again and
+/// the folder stays where it was ("stopped").
+pub fn copy_across(dir: &Path, target: &Path, ctl: &crate::jobctl::Control) -> Result<(), String> {
+    if let Err(e) = copy_recursive(dir, target, ctl) {
+        // Never half a folder left on the other drive: the whole of it is still where it was.
+        let _ = fs::remove_dir_all(target);
+        return Err(e);
+    }
+    fs::remove_dir_all(dir).map_err(|e| e.to_string())
 }
 
 fn copy_recursive(src: &Path, dst: &Path, ctl: &crate::jobctl::Control) -> Result<(), String> {
@@ -289,7 +297,8 @@ fn copy_recursive(src: &Path, dst: &Path, ctl: &crate::jobctl::Control) -> Resul
         if entry.file_type().map_err(|e| e.to_string())?.is_dir() {
             copy_recursive(&entry.path(), &to, ctl)?;
         } else {
-            fs::copy(entry.path(), &to).map_err(|e| e.to_string())?;
+            // With its own time: a copy dated now would be taken for a changed file.
+            crate::ops::copy_keeping_time(&entry.path(), &to).map_err(|e| e.to_string())?;
         }
     }
     Ok(())
@@ -310,8 +319,11 @@ mod tests {
         let job = crate::jobctl::register("copydir-test", None, None);
         crate::jobctl::stop("copydir-test");
         assert_eq!(copy_recursive(&base.join("src"), &base.join("dst"), &job.ctl), Err("stopped".to_string()));
+        let when = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        fs::File::options().write(true).open(base.join("src/inner/c.jpg")).unwrap().set_modified(when).unwrap();
         copy_recursive(&base.join("src"), &base.join("all"), &crate::jobctl::Control::default()).unwrap();
         assert!(base.join("all/inner/c.jpg").is_file() && base.join("src/inner/c.jpg").is_file());
+        assert_eq!(fs::metadata(base.join("all/inner/c.jpg")).unwrap().modified().unwrap(), when, "the file's own time kept");
         let _ = fs::remove_dir_all(&base);
     }
 
@@ -328,7 +340,7 @@ mod tests {
         fs::write(ar.join("Trip/sub/c.png"), b"xyz").unwrap();
         fs::write(ar.join("loose.jpg"), b"x").unwrap();
 
-        let mut ctx = Ctx::new(&root, None);
+        let ctx = Ctx::new(&root, None);
         let albums = scan_albums(&ctx, &root, &[("Albums".into(), ar.clone())]);
         assert_eq!(albums.iter().map(|a| a.name.as_str()).collect::<Vec<_>>(), vec!["Party", "Trip"]);
         let trip = &albums[1];
@@ -338,7 +350,8 @@ mod tests {
         assert_eq!(trip.key, "Albums/Trip");
         assert_eq!(trip.cover.as_ref().unwrap().name, "b");
 
-        let moved = ctx.move_dir(&ar.join("Trip"), &root.join("Keep"), &crate::jobctl::Control::default()).unwrap();
+        let vs: crate::VaultLock = std::sync::RwLock::new(None);
+        let moved = crate::files::move_folder(&vs, &root, &ar.join("Trip"), &root.join("Keep"), &crate::jobctl::Control::default()).unwrap();
         assert_eq!(moved, root.join("Keep/Trip"));
         assert!(moved.join("sub/c.png").exists());
         let _ = fs::remove_dir_all(&root);

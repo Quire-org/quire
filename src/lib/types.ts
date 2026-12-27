@@ -29,11 +29,34 @@ export interface VaultStatus {
   encryptedFiles: number;
   /** Encrypted files whose index entry has no fingerprint yet (an older backend doesn't say): `vaultMark` notes them. */
   unmarked?: number;
-  /** "touchid" | "faceid" | "hello" | "keyring" */
+  /** "touchid" | "faceid" | "hello" | "none" */
   quickMethod: string;
   /** The drive's format as the system names it: "msdos" (FAT), "exfat", "apfs"…, when known. */
   format?: string | null;
   quickRemembered: boolean;
+  /** Whether the key remembered here may show it's the owner before the passphrase or recovery code changes: Touch ID or Face ID alone (never on Windows or Linux). */
+  quickProves?: boolean;
+}
+
+/** How someone shows the open vault is theirs before its passphrase or recovery code changes (vaultcmds.rs `Proof`). */
+export type VaultProof = { by: "passphrase" | "recovery"; secret: string } | { by: "device" } | { by: "recovered" };
+
+/** One line of the vault's log of who got in (unlocks.rs), kept inside the vault. */
+export interface VaultEvent {
+  /** Unix time in milliseconds. */
+  at: number;
+  what: "unlock" | "passphrase" | "recovery-code";
+  by: "passphrase" | "recovery" | "device";
+  /** For "device": "touchid" | "faceid" | "hello" | "none". */
+  how?: string;
+  /** The name the device gives itself. */
+  device: string;
+  /** "mac" | "iphone" | "ipad" | "windows" | "linux" */
+  kind: string;
+  /** Wrong passphrases or recovery codes typed on that device since its unlock before. */
+  wrongBefore?: number;
+  /** How many unlocks this line stands for: the same device the same way, each within half an hour of the last (`at` is the latest). */
+  times?: number;
 }
 
 /** This build of the app, and why it can't update itself when it can't (a dev build, say). */
@@ -178,6 +201,8 @@ export interface Library {
   series?: string[][];
   /** Pictures said not to be a series, though they looked it: "<key>|<key>", in order. */
   seriesNot?: string[];
+  /** Pictures of a burst already chosen from (the ones kept): not offered as a burst again (see lib/bursts.ts). */
+  burstsDone?: string[];
   /** What is in the trash and where it came from: trash key → the key it had (an album folder's too), so Restore puts it back there. */
   trashFrom?: Record<string, string>;
   /** The settings set while this library was open, kept with it so any copy of the app opening it has them (see lib/librarySettings). */
@@ -197,6 +222,8 @@ export interface ShownSettings {
   slideshow?: { interval: number; hideUi: boolean };
   pageTurns?: boolean;
   seriesTogether?: boolean;
+  /** Bursts: the longest pause between their shots, in seconds (0: none offered). */
+  burstGap?: number;
   /** Viewing statistics kept (lib/stats); on unless false. */
   stats?: boolean;
   boardPictures?: "copy" | "link";
@@ -417,8 +444,22 @@ export interface ImageHashResult {
   /** pHash of each quarter (top-left, top-right, bottom-left, bottom-right): a local edit leaves most of them alike. */
   quads?: string[];
   dhash: string;
+  /** How much of the picture is in each colour: 72 hex digits (see lib/dupes.ts `colourOf`). */
+  colour?: string;
   width: number;
   height: number;
+}
+
+/** When a picture was taken and by which camera, from its EXIF (capture.rs): what tells a burst. */
+export interface CaptureInfo {
+  /** Milliseconds, the camera's clock read as UTC (only compared within one camera). */
+  at: number;
+  /** Whether `at` has the fraction of a second (else whole seconds). */
+  subsec: boolean;
+  /** Make, model and serial number, as far as the file says. */
+  camera?: string;
+  /** The burst the camera says it belongs to (an iPhone's burst id). */
+  burst?: string;
 }
 
 export interface TrashInfo {

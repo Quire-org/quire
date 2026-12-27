@@ -8,9 +8,10 @@ import { api, fileSrc, stagedSrc } from "../lib/api";
 import { PART, albumsWhole, dayOf, exactCopies, filedFolder, folderName, folderUnder, madeFromKnown, partOf, planParts, sizeCandidates, typedFolders, within, type Duplicate, type Incoming } from "../lib/filing";
 import { folderLabel, useOwnFolders } from "./OwnFolderPicker";
 import { useVersions } from "../versionsStore";
-import { naturalCompare } from "../lib/format";
+import { naturalCompare, uid } from "../lib/format";
 import { isEnter } from "../lib/hotkeys";
-import { wasStopped } from "../lib/jobs";
+import { steppedJob, wasStopped } from "../lib/jobs";
+import type { MediaItem } from "../lib/types";
 
 type Into = "bucket" | "album";
 type Step = { at: "choose" } | { at: "looking" } | { at: "review"; incoming: Incoming[]; dupes: Duplicate[] } | { at: "importing" } | { at: "done"; folders: string[]; count: number };
@@ -40,6 +41,59 @@ export function importedLine(count: number, failed: number, duplicates: number):
   const left = duplicates ? `${duplicates} duplicate${duplicates === 1 ? "" : "s"} left out` : "";
   if (!failed) return { text: `Imported ${files(count)}${left ? `, ${left}` : ""}`, tone: "ok" };
   return { text: `Imported ${files(count)}; ${failed} couldn't be brought in${left ? `, ${left}` : ""}`, tone: "warn" };
+}
+
+/** What putting the copies left behind into the trash says. */
+export function trashedLine(t: { trashed: number; carried: number; left: number }): string {
+  const copies = (n: number) => `${n} cop${n === 1 ? "y" : "ies"}`;
+  return [
+    `${copies(t.trashed)} already in the library moved to the trash (⌘Z puts them back)`,
+    ...(t.carried ? [`what they carried kept with the other cop${t.carried === 1 ? "y" : "ies"}`] : []),
+    ...(t.left ? [`${copies(t.left)} not the same byte for byte left where ${t.left === 1 ? "it is" : "they are"}`] : []),
+  ].join("; ");
+}
+
+/**
+ * Copies in the library left out of an import as exact copies, into the trash, each only once it is
+ * the same byte for byte as the one kept (the fingerprint said so from parts of each file). What each
+ * carries (its rating, tags, artist, source, people) goes to the one kept first, and all of them go as
+ * one step that ⌘Z takes back. A job in Activity. `moved`: where the import moved files of the library
+ * to, for a copy kept that was itself moved in.
+ */
+export async function trashCopies(dupes: Duplicate[], moved: Map<string, string>): Promise<{ trashed: number; carried: number; left: number }> {
+  const { sameBytes, carryOnto } = await import("../dupesStore");
+  const byPath = new Map(useStore.getState().allItems.flatMap((i) => i.files.map((f) => [f, i] as const)));
+  const groups = new Map<MediaItem, MediaItem[]>();
+  let left = 0;
+  for (const d of dupes) {
+    const copy = byPath.get(d.path);
+    const kept = byPath.get(moved.get(d.of) ?? d.of);
+    if (!copy || !kept || copy.key === kept.key) left++;
+    else groups.set(kept, [...(groups.get(kept) ?? []), copy]);
+  }
+  const total = [...groups.values()].reduce((a, l) => a + l.length, 0);
+  const { job, gate } = steppedJob({ title: `Putting ${total} cop${total === 1 ? "y" : "ies"} into the trash`, source: "Import", total });
+  const batch = uid();
+  let done = 0;
+  let trashed = 0;
+  let carried = 0;
+  try {
+    for (const [kept, copies] of groups) {
+      // A copy kept and those that go are done whole: paused or stopped between them.
+      if (!(await gate.pass())) break;
+      const same = await sameBytes(kept, copies);
+      left += copies.length - same.length;
+      if ((await carryOnto(kept, same)).length) carried++;
+      for (const c of same) {
+        job.update({ done: done++, detail: c.name, items: [{ key: kept.key, name: `keeping ${kept.name}` }] });
+        if (await useStore.getState().trashItem(c, true, batch)) trashed++;
+      }
+      done += copies.length - same.length;
+    }
+  } finally {
+    job.finish();
+  }
+  return { trashed, carried, left };
 }
 
 export function ImportDialog() {
@@ -211,18 +265,15 @@ export function ImportDialog() {
       const inside = new Set(incoming.filter((f) => f.inside).map((f) => f.path));
       const moved = plan.map((p, i) => [p.src, placed[i]] as [string, string | null]).filter((m): m is [string, string] => !!m[1] && inside.has(m[0]));
       if (moved.length) s.relocatePaths(moved);
-      // Exact copies already in the library, left behind: to the trash if asked.
-      const extra = dupes.filter((d) => !keep.has(d.path) && inside.has(d.path)).map((d) => d.path);
-      if (trashDupes && extra.length) {
-        const trash = `${root}/${s.library.trashDir}`;
-        const went = await api.fsMove(root, extra, trash, "Import");
-        s.relocatePaths(extra.map((p, i) => [p, went[i]] as [string, string]).filter(([, to]) => !!to));
-      }
+      // Exact copies already in the library, left behind: to the trash if asked (see trashCopies).
+      const extra = dupes.filter((d) => !keep.has(d.path) && inside.has(d.path));
+      const trashed = trashDupes && extra.length ? await trashCopies(extra, new Map(moved)) : null;
       useStore.setState({ allStale: true, albumsLoaded: false });
       await s.rescan(true);
       const count = placed.filter(Boolean).length;
       const said = importedLine(count, plan.length - count, skipped.size);
       s.toast(said.text, said.tone);
+      if (trashed) s.toast(trashedLine(trashed), trashed.left ? "warn" : "ok");
       ran.current = true;
       if (!settle()) setStep({ at: "done", folders: [...new Set(plan.map((p) => p.dest))], count });
     } catch (e) {
@@ -476,7 +527,7 @@ function Review({ incoming, dupes, keep, setKeep, trashDupes, setTrashDupes, onB
           </div>
           {insideDupes > 0 && (
             <label className="check small">
-              <input type="checkbox" checked={trashDupes} onChange={(e) => setTrashDupes(e.target.checked)} /> Put the {insideDupes} left out that are in the library already into the trash
+              <input type="checkbox" checked={trashDupes} onChange={(e) => setTrashDupes(e.target.checked)} /> Put the {insideDupes} left out that are in the library already into the trash, their ratings and tags kept with the other copy
             </label>
           )}
         </>

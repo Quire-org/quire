@@ -5,6 +5,7 @@ use crate::fsx::{self, Ctx};
 use crate::jobs::{control, in_batches};
 use crate::library::{self, resolve, LibraryPlaces};
 use crate::media::{self, MediaItem};
+use crate::vaultcmds::VaultProgress;
 use crate::{blocking, jobctl, versions, with_ctx, with_ctx_read, VS, VaultLock};
 use serde::Serialize;
 use std::path::{Path, PathBuf};
@@ -121,13 +122,30 @@ pub(crate) async fn move_dir(vs: VS<'_>, root: String, dir: String, dest: String
         let root = PathBuf::from(root);
         let dir = library::movable(&root, Path::new(&dir))?;
         let dest_dir = library::in_library(&root, &resolve(&root, &dest))?;
-        with_ctx(&vs, &root, |ctx| {
-            // Nothing of the library made or moved in the clear beside a locked vault.
-            ctx.not_beside_a_locked_vault()?;
-            ctx.move_dir(&dir, &dest_dir, &ctl).map(|p| p.to_string_lossy().into_owned())
-        })
+        move_folder(&vs, &root, &dir, &dest_dir, &ctl).map(|p| p.to_string_lossy().into_owned())
     })
     .await
+}
+
+/// A folder moved whole into `dest_dir`, its disk part and its vault part. The vault is held only to
+/// name it and to have the vault's part follow: a copy onto another drive (file by file, paused as
+/// long as Activity has it paused) holds nothing, so the library's encrypted pictures still show
+/// meanwhile.
+pub(crate) fn move_folder(vs: &VaultLock, root: &Path, dir: &Path, dest_dir: &Path, ctl: &jobctl::Control) -> Result<PathBuf, String> {
+    let (target, copy) = with_ctx(vs, root, |ctx| {
+        // Nothing of the library made or moved in the clear beside a locked vault.
+        ctx.not_beside_a_locked_vault()?;
+        let (target, copy) = ctx.move_dir_start(dir, dest_dir)?;
+        if !copy {
+            ctx.move_dir_end(dir, &target)?;
+        }
+        Ok::<_, String>((target, copy))
+    })?;
+    if copy {
+        crate::albums::copy_across(dir, &target, ctl)?;
+        with_ctx(vs, root, |ctx| ctx.move_dir_end(dir, &target))?;
+    }
+    Ok(target)
 }
 
 /* ---------------- files tab ---------------- */
@@ -218,40 +236,103 @@ pub(crate) async fn fs_mkdir(vs: VS<'_>, root: String, dir: String, name: String
     .await
 }
 
+/// How far a job over many files has got, for Activity: `done` of `total`, and the key of the file
+/// it is on.
+pub(crate) fn told(on_progress: tauri::ipc::Channel<VaultProgress>, root: &Path) -> impl FnMut(usize, usize, &Path) + use<'_> {
+    move |done, total, at| {
+        let _ = on_progress.send(VaultProgress { done, total, bytes: 0, total_bytes: 0, current: media::rel_key(root, at) });
+    }
+}
+
 /// Move files and folders into `dest` (a logical folder), as an Activity job (`job`: Pause and Stop
-/// reach it between them). Returns new paths, in the order given: when stopped, of the first ones
-/// (those moved).
+/// reach it between them; `on_progress`: how many have moved). Returns new paths, in the order
+/// given: when stopped, of those moved ("" for one not moved before one that did).
 #[tauri::command]
-pub(crate) async fn fs_move(vs: VS<'_>, root: String, paths: Vec<String>, dest: String, job: Option<String>) -> Result<Vec<String>, String> {
+pub(crate) async fn fs_move(vs: VS<'_>, root: String, paths: Vec<String>, dest: String, job: Option<String>, on_progress: tauri::ipc::Channel<VaultProgress>) -> Result<Vec<String>, String> {
     let vs = vs.share();
     blocking(move || {
         let (_job, ctl) = control(job.as_deref(), "Moving files", "Files");
-        move_paths(&vs, &PathBuf::from(root), &paths, &dest, &ctl)
+        let root = PathBuf::from(root);
+        move_paths(&vs, &root, &paths, &dest, &ctl, told(on_progress, &root))
     })
     .await
 }
 
+/// What moves as one, by place in `paths`: a folder; a picture's files (a RAW and its JPEG, a live
+/// photo's still and its clip, a sidecar: one folder, one name, as `media::build_items` groups them),
+/// onto names alike (`a (1).jpg` beside `a (1).cr2`, never one renamed and one not); any other file.
+fn moved_together(paths: &[PathBuf], dirs: &[bool]) -> Vec<Vec<usize>> {
+    let mut units: Vec<Vec<usize>> = Vec::new();
+    let mut pictures: std::collections::HashMap<(PathBuf, String), usize> = std::collections::HashMap::new();
+    for (i, p) in paths.iter().enumerate() {
+        if let Some(group) = (!dirs[i]).then(|| media::picture_group(p, Path::new(""))).flatten() {
+            if let Some(&u) = pictures.get(&group) {
+                units[u].push(i);
+                continue;
+            }
+            pictures.insert(group, units.len());
+        }
+        units.push(vec![i]);
+    }
+    units
+}
+
 /// `fs_move`'s work: what is moved and where to are in the library (`library::movable`,
-/// `library::in_library`), all of them checked before anything moves.
-pub(crate) fn move_paths(vs: &VaultLock, root: &Path, paths: &[String], dest: &str, ctl: &jobctl::Control) -> Result<Vec<String>, String> {
+/// `library::in_library`), all of them checked before anything moves. `told`: how many have moved.
+pub(crate) fn move_paths(vs: &VaultLock, root: &Path, paths: &[String], dest: &str, ctl: &jobctl::Control, mut told: impl FnMut(usize, usize, &Path)) -> Result<Vec<String>, String> {
     let dest_dir = library::in_library(root, &resolve(root, dest))?;
     let paths = paths.iter().map(|p| library::movable(root, Path::new(p))).collect::<Result<Vec<_>, _>>()?;
+    if paths.iter().any(|p| dest_dir.starts_with(p)) {
+        return Err("cannot move a folder into itself".to_string());
+    }
+    // Which are folders, on the drive or only in the vault.
+    let dirs: Vec<bool> = with_ctx_read(vs, root, |ctx| paths.iter().map(|p| p.is_dir() || ctx.subdirs(p.parent().unwrap_or(root)).iter().any(|d| d == p)).collect());
+    let units = moved_together(&paths, &dirs);
     // One failing halfway: what moved before it is told all the same (as `MovedSome`), so the
     // app can follow those files; else their ratings and tags would wait for the next scan.
-    let mut out = vec![];
-    let moved = in_batches(vs, root, ctl, &paths, |ctx, p| {
-        // Nothing of the library made or moved in the clear beside a locked vault.
-        ctx.not_beside_a_locked_vault()?;
-        if dest_dir.starts_with(p) {
-            return Err("cannot move a folder into itself".to_string());
+    let mut out = vec![String::new(); paths.len()];
+    let (mut done, total) = (0, paths.len());
+    let mut at = 0;
+    let mut moved = Ok(());
+    while at < units.len() && ctl.go_on() {
+        let step = if dirs[units[at][0]] {
+            // A folder on its own (see `move_folder`: a copy onto another drive holds no vault).
+            let i = units[at][0];
+            move_folder(vs, root, &paths[i], &dest_dir, ctl).map(|np| {
+                out[i] = np.to_string_lossy().into_owned();
+                done += 1;
+                told(done, total, &paths[i]);
+                1
+            })
+        } else {
+            // The files up to the next folder, each picture's together, in batches.
+            let end = units[at..].iter().position(|u| dirs[u[0]]).map_or(units.len(), |n| at + n);
+            in_batches(vs, root, ctl, &units[at..end], |ctx, unit| {
+                // Nothing of the library made or moved in the clear beside a locked vault.
+                ctx.not_beside_a_locked_vault()?;
+                let files: Vec<PathBuf> = unit.iter().map(|&i| paths[i].clone()).collect();
+                for (&i, np) in unit.iter().zip(ctx.move_group(&files, &dest_dir)?) {
+                    out[i] = np.to_string_lossy().into_owned();
+                }
+                done += unit.len();
+                told(done, total, &paths[unit[0]]);
+                Ok(())
+            }, |_| {})
+        };
+        match step {
+            Ok(n) => at += n,
+            Err(e) => {
+                moved = Err(e);
+                break;
+            }
         }
-        let is_dir = p.is_dir() || ctx.subdirs(p.parent().unwrap_or(root)).iter().any(|d| d == p);
-        let np = if is_dir { ctx.move_dir(p, &dest_dir, ctl)? } else { ctx.move_group(std::slice::from_ref(p), &dest_dir)?.swap_remove(0) };
-        out.push(np.to_string_lossy().into_owned());
-        Ok(())
-    }, |_| {});
+    }
+    // Those not reached (stopped) are left off the end.
+    while out.last().is_some_and(String::is_empty) {
+        out.pop();
+    }
     match moved {
-        Ok(_) => Ok(out),
+        Ok(()) => Ok(out),
         Err(e) if out.is_empty() => Err(e),
         Err(e) => Err(format!("MovedSome:{}:{e}", serde_json::to_string(&out).unwrap_or_default())),
     }
@@ -284,10 +365,10 @@ pub(crate) fn rename_entry(ctx: &mut Ctx, root: &Path, p: &Path, new_name: &str)
 }
 
 /// Delete files and folders for good (the Files tab's own trash is the app trash folder), as an Activity
-/// job (`job`: Pause and Stop reach it between files). Gives back how many files went: when stopped,
-/// those deleted so far.
+/// job (`job`: Pause and Stop reach it between files; `on_progress`: how many of the files in them
+/// have gone). Gives back how many files went: when stopped, those deleted so far.
 #[tauri::command]
-pub(crate) async fn fs_delete(vs: VS<'_>, root: String, paths: Vec<String>, job: Option<String>) -> Result<usize, String> {
+pub(crate) async fn fs_delete(vs: VS<'_>, root: String, paths: Vec<String>, job: Option<String>, on_progress: tauri::ipc::Channel<VaultProgress>) -> Result<usize, String> {
     let root = PathBuf::from(root);
     // Deleting for good: only inside the library, never the library itself or anything hidden in it
     // (its vault, its own files), whatever path was handed over.
@@ -311,6 +392,8 @@ pub(crate) async fn fs_delete(vs: VS<'_>, root: String, paths: Vec<String>, job:
         })?;
         // Versions among them take the originals kept for them along (as emptying the trash does).
         let mut gone: Vec<String> = Vec::new();
+        let mut say = told(on_progress, &root);
+        say(0, files.len(), &root);
         let done = in_batches(&vs, &root, &ctl, &files, |ctx, f| {
             // Its size as stored: an encrypted file's from the vault (the drive has none by its name).
             if let Some((size, _)) = ctx.stat(f)
@@ -320,7 +403,7 @@ pub(crate) async fn fs_delete(vs: VS<'_>, root: String, paths: Vec<String>, job:
                 gone.push(fp);
             }
             ctx.remove(f)
-        }, |_| {});
+        }, |n| say(n, files.len(), &files[n - 1]));
         let reached = *done.as_ref().unwrap_or(&0);
         with_ctx(&vs, &root, |ctx| {
             // Each path all of whose files went goes itself (a folder, and what is left in it).
@@ -338,4 +421,40 @@ pub(crate) async fn fs_delete(vs: VS<'_>, root: String, paths: Vec<String>, job:
         done
     })
     .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::vault::Vault;
+    use std::sync::RwLock;
+
+    #[test]
+    fn folders_and_files_moved_together_take_the_vaults_part_along() {
+        let root = std::env::temp_dir().join(format!("ms-movepaths-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        for f in ["Trip/a.jpg", "Trip/b.jpg", "c.jpg", "d.jpg"] {
+            std::fs::create_dir_all(root.join(f).parent().unwrap()).unwrap();
+            std::fs::write(root.join(f), f.as_bytes()).unwrap();
+        }
+        let mut v = Vault::create(&root, "passphrase-123").unwrap();
+        // Half the folder encrypted, half plain on the drive; one loose file encrypted.
+        for f in ["Trip/a.jpg", "c.jpg"] {
+            v.add_file(&root.join(f), f).unwrap();
+            std::fs::remove_file(root.join(f)).unwrap();
+        }
+        let vs: VaultLock = RwLock::new(Some(v));
+        let s = |p: &str| root.join(p).to_string_lossy().into_owned();
+        let out = move_paths(&vs, &root, &[s("c.jpg"), s("Trip"), s("d.jpg")], "Keep", &jobctl::none(), |_, _, _| {}).unwrap();
+        assert_eq!(out, [s("Keep/c.jpg"), s("Keep/Trip"), s("Keep/d.jpg")]);
+        let read = |p: &str| with_ctx_read(&vs, &root, |ctx| ctx.read_all(&root.join(p)));
+        assert_eq!(read("Keep/Trip/a.jpg").unwrap(), b"Trip/a.jpg");
+        assert_eq!(read("Keep/Trip/b.jpg").unwrap(), b"Trip/b.jpg");
+        assert_eq!(read("Keep/c.jpg").unwrap(), b"c.jpg");
+        assert!(root.join("Keep/d.jpg").is_file() && !root.join("Trip").exists());
+        // Into itself: refused before anything moves.
+        assert!(move_paths(&vs, &root, &[s("Keep/d.jpg"), s("Keep")], "Keep/Trip", &jobctl::none(), |_, _, _| {}).is_err());
+        assert!(root.join("Keep/d.jpg").is_file());
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

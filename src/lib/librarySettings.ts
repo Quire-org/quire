@@ -27,6 +27,7 @@ function settingsNow(): ShownSettings {
     slideshow: { interval: s.slideshow.interval, hideUi: s.slideshow.hideUi },
     pageTurns: s.pageTurns,
     seriesTogether: s.seriesTogether,
+    burstGap: s.burstGap,
     boardPictures: s.boardPictures,
     boardFix: s.boardFix,
     fit: s.fitMode,
@@ -69,6 +70,7 @@ function show(v: ShownSettings) {
     }
     if (v.pageTurns !== undefined && v.pageTurns !== s.pageTurns) s.setPageTurns(v.pageTurns);
     if (v.seriesTogether !== undefined && v.seriesTogether !== s.seriesTogether) s.setSeriesTogether(v.seriesTogether);
+    if (v.burstGap !== undefined && v.burstGap !== s.burstGap) s.setBurstGap(v.burstGap);
     if (v.boardPictures && v.boardPictures !== s.boardPictures) s.setBoardPictures(v.boardPictures);
     if (v.boardFix !== undefined && JSON.stringify(v.boardFix) !== JSON.stringify(s.boardFix)) s.setBoardFix(v.boardFix);
     if (v.fit && v.fit !== s.fitMode) s.setFitMode(v.fit);

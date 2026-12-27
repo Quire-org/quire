@@ -637,7 +637,9 @@ pub fn prepare(ctx: &Ctx, primary: &Path, op: &Pipeline) -> Result<Prepared, Str
     }
     let stem = primary.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
     let vault = ctx.vault.as_deref();
-    let sink = vault.map(|v| Arc::new(v.keys()));
+    // The result goes where the picture is: into the vault only for a picture in the library's folder
+    // (one in a sort target kept elsewhere stays a plain file there).
+    let sink = vault.filter(|_| ctx.in_root(primary)).map(|v| Arc::new(v.keys()));
     let src = match (vault, ctx.vault_id(primary)) {
         (Some(v), Some(id)) => {
             let entry = v.entry_by_id(&id).ok_or("unknown object")?.clone();
@@ -758,7 +760,10 @@ pub fn finish(ctx: &mut Ctx, primary: &Path, files: &[PathBuf], produced: Produc
     // back: the picture is never out of sight with nothing in its place.
     let staged = if replace { dir.join(format!(".{}.{}.part", name, std::process::id())) } else { target.clone() };
     let rel = media::rel_key(&ctx.root, &staged);
-    match (made, ctx.vault.as_deref_mut()) {
+    // A folder outside the library's own (a sort target kept elsewhere) is written plain, never sealed
+    // into the vault under a name that isn't in the library.
+    let vault = if ctx.in_root(&dir) { ctx.vault.as_deref_mut() } else { None };
+    match (made, vault) {
         // commit removes the object itself if it can't take it.
         (Made::Sealed(s, _), Some(v)) => {
             v.commit(s, &rel)?;
@@ -882,6 +887,27 @@ mod tests {
         let out = image::load_from_memory(&bytes).unwrap();
         assert_eq!((out.width(), out.height()), (10, 30));
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn an_edit_in_a_folder_outside_the_library_stays_plain_there() {
+        let base = tmp("outside");
+        let (root, target) = (base.join("lib"), base.join("Elsewhere"));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&target).unwrap();
+        let src = target.join("a.png");
+        DynamicImage::ImageRgb8(ImageBuffer::from_fn(30, 10, |x, _| Rgb([x as u8 * 8, 0, 0]))).save(&src).unwrap();
+        let mut v = crate::vault::Vault::create(&root, "edit outside passphrase").unwrap();
+        let mut ctx = Ctx::new(&root, Some(&mut v));
+        let p = prepare(&ctx, &src, &Pipeline { rotate: 90, ..Default::default() }).unwrap();
+        assert!(p.work_dir().is_some(), "made plain, in a work folder");
+        drop(p);
+        let r = apply(&mut ctx, &Tools::default(), &src, std::slice::from_ref(&src), &Pipeline { rotate: 90, ..Default::default() }, false, &root.join("_deleted"), |_| {}).unwrap();
+        assert_eq!(r.new_primary, target.join("a rot90.png"));
+        assert!(r.new_primary.is_file(), "beside the picture, as a plain file");
+        assert!(ctx.vault.as_deref().unwrap().entries().is_empty(), "nothing sealed into the vault");
+        drop(ctx);
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     /// Every file under `dir`, outside the vault's own folder.

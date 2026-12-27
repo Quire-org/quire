@@ -1,6 +1,6 @@
 import { GearSix } from "@phosphor-icons/react";
 import { ActivityButton } from "../components/Activity";
-import { pickFolder } from "../lib/api";
+import { api } from "../lib/api";
 import { useStore } from "../store";
 
 /** Before a library is open: choosing its folder on the drive plugged in. Settings has the pages that need no library. */
@@ -8,7 +8,7 @@ export function MobileWelcome() {
   const openRoot = useStore((s) => s.openRoot);
   const loading = useStore((s) => s.loading);
   const pick = async () => {
-    const dir = await pickFolder("Choose your library").catch((e) => {
+    const dir = await api.iosPickLibrary().catch((e) => {
       useStore.getState().toast(String(e), "error");
       return null;
     });

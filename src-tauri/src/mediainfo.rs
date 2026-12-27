@@ -30,6 +30,19 @@ pub(crate) async fn image_hash(vs: VS<'_>, root: String, path: String, is_raw: b
     .await
 }
 
+/// When a picture was taken and by which camera (see capture.rs): what tells a burst. None when its
+/// file has no time in it.
+#[tauri::command]
+pub(crate) async fn capture_info(vs: VS<'_>, root: String, path: String) -> Result<Option<crate::capture::Capture>, String> {
+    let vs = vs.share();
+    blocking(move || {
+        let p = library::in_library(Path::new(&root), Path::new(&path))?;
+        // Read as it is parsed (in the vault, decrypted part by part): only what holds the EXIF.
+        with_ctx_read(&vs, Path::new(&root), |ctx| Ok(ctx.reader(&p).ok().and_then(crate::capture::capture_with)))
+    })
+    .await
+}
+
 #[tauri::command]
 pub(crate) async fn file_fingerprint(vs: VS<'_>, root: String, path: String) -> Result<String, String> {
     let vs = vs.share();

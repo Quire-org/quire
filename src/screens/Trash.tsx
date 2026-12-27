@@ -1,8 +1,8 @@
 import { useEffect, useState } from "react";
 import { applyMove, followMoves, useStore } from "../store";
-import { api, storedPath } from "../lib/api";
+import { api } from "../lib/api";
 import { stoppedLine, wasStopped } from "../lib/jobs";
-import { dirOf } from "../lib/moves";
+import { dirOf, keyAt } from "../lib/moves";
 import { Modal } from "../components/Modal";
 import { Thumb } from "../components/Thumb";
 import { formatBytes } from "../lib/format";
@@ -60,9 +60,9 @@ export function Trash() {
     try {
       const parent = dirOf(f.orig);
       const moved = await api.moveDir(s.root, `${s.root}/${f.key}`, parent ? `${s.root}/${parent}` : s.root, "Trash").catch((e) => (wasStopped(e) ? Promise.reject(e) : parent ? api.moveDir(s.root!, `${s.root}/${f.key}`, s.root!, "Trash") : Promise.reject(new Error(`could not restore ${f.name}`))));
-      const to = storedPath(s.root, moved);
+      const to = keyAt(s.root, moved);
       // The album's rating, tags, language, cover and translation link, and its pages' everything, go back with it.
-      followMoves([[f.key, to]]);
+      followMoves([[f.key, to]], false, true);
       const lib = useStore.getState().library!;
       useStore.setState({ library: { ...lib, trashFrom: Object.fromEntries(Object.entries(lib.trashFrom ?? {}).filter(([k]) => k !== f.key)) }, allStale: true, albumsLoaded: false });
       void useStore.getState().saveLibrary();

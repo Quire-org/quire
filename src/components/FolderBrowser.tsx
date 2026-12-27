@@ -8,6 +8,7 @@ import { fromRoot, within } from "../lib/filing";
 import { naturalCompare } from "../lib/format";
 import type { DirEntryInfo, Library, MediaItem } from "../lib/types";
 import { isEnter } from "../lib/hotkeys";
+import { IS_MOBILE } from "../lib/platform";
 
 /** Pictures shown on a folder's tile, from inside it. */
 const PREVIEWS = 4;
@@ -237,7 +238,8 @@ function FolderBrowser({ pick, root, onAnswer }: { pick: Pick; root: string; onA
             {rel || name}
             {reason && <span className="warn-text"> · {reason}</span>}
           </span>
-          {pick.outside && (
+          {/* A phone has no dialog for some other folder (see pickFolder). */}
+          {pick.outside && !IS_MOBILE && (
             <button className="btn ghost" onClick={() => void outside()} title="A folder that isn't in the library, in the system's dialog">
               <ArrowSquareOut /> Outside the library…
             </button>

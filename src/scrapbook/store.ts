@@ -193,7 +193,11 @@ onLibrary({
     await useScrapbook.getState().load();
     if (here()) useScrapbook.getState().follow(move);
   },
-  forgotten: ({ gone }) => useScrapbook.getState().forget(gone),
+  // Read first, as for a move: else what is gone stays on boards not read yet.
+  async forgotten({ gone, here }) {
+    await useScrapbook.getState().load();
+    if (here()) useScrapbook.getState().forget(gone);
+  },
 });
 
 // Another library: its own scrapbooks, read when asked for.

@@ -4,6 +4,7 @@
  * plugin by the frame a message came from, checks its permissions, and
  * performs the call. Nothing a plugin sends is trusted.
  */
+import { getVersion } from "@tauri-apps/api/app";
 import { convertFileSrc } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { api } from "../lib/api";
@@ -80,6 +81,10 @@ onLibrary({
   forgotten: ({ keys, folders }) => broadcast("forgotten", { keys, folders }),
 });
 
+/** The app's version, as plugins are told it: asked of the app once. */
+let appVersion: Promise<string> | null = null;
+const versionOfApp = () => (appVersion ??= getVersion().catch(() => ""));
+
 export async function sendInit(id: string) {
   const p = usePlugins.getState().byId(id);
   if (!p?.manifest) return;
@@ -90,7 +95,7 @@ export async function sendInit(id: string) {
       manifest: p.manifest,
       granted: [...grantedList(p)],
       settings: await settingsFor(p).catch(() => ({})),
-      appVersion: "0.1.0",
+      appVersion: await versionOfApp(),
       theme: useStore.getState().theme,
       mode: useStore.getState().mode,
     },
@@ -441,12 +446,14 @@ export async function dispatch(p: PluginInfo, method: string, args: Record<strin
       if (!st.root) throw new Error("no folder is open");
       const options = plainOptions(a.options ?? {});
       if (JSON.stringify(options).length > 32 << 20) throw new Error("the options are too large (32 MB at most)");
-      // Counted while it runs, so that Stop on the plugin's task can stop it (see cancelTask).
-      engineRuns.set(p.id, (engineRuns.get(p.id) ?? 0) + 1);
+      // A job of its own while it runs, so that Stop on the plugin's task can stop it (see cancelTask).
+      const job = `plugin-engine-${p.id}-${++engineRunCount}`;
+      const runs = engineRuns.get(p.id) ?? new Set<string>();
+      engineRuns.set(p.id, runs.add(job));
       const r = await api
-        .pluginEngineRun(p.id, st.root, it.primary, options)
+        .pluginEngineRun(p.id, st.root, it.primary, options, job)
         .catch(needModels)
-        .finally(() => engineRuns.set(p.id, (engineRuns.get(p.id) ?? 1) - 1));
+        .finally(() => runs.delete(job));
       return { bytes: r.pngBase64 ? fromBase64(r.pngBase64).buffer : null, mime: r.pngBase64 ? "image/png" : null, width: r.width, height: r.height, result: r.result, seconds: r.seconds };
     }
     case "media.save": {
@@ -965,13 +972,14 @@ export function clickButton(btn: PluginButton, context: { item?: MediaItem; item
   sendEvent(p.id, "button", payload);
 }
 
-/** How many engine runs each plugin has going now. */
-const engineRuns = new Map<string, number>();
+/** The engine runs each plugin has going now, by their job ids. */
+const engineRuns = new Map<string, Set<string>>();
+let engineRunCount = 0;
 
-/** Cancel on a task's pill: the plugin hears it and stops when it can; a run of its own in the engine is stopped at once (an older backend can't, and it ends when it ends). */
+/** Cancel on a task's pill: the plugin hears it and stops when it can; its own runs in the engine stop at once, waiting or running (no one else's work there). */
 export function cancelTask(pluginId: string, id: string) {
   usePlugins.getState().setTask(pluginId, id, { stopping: true });
-  if (engineRuns.get(pluginId)) void api.engineCancel().catch(() => {});
+  for (const job of engineRuns.get(pluginId) ?? []) void api.pluginEngineStop(job).catch(() => {});
   sendEvent(pluginId, "cancel", { id });
 }
 

@@ -1,6 +1,7 @@
 //! What the app's own protocols answer and who may ask: `thumb://` (small copies of pictures),
-//! `vault://` (an open vault's files, in ranges), the content types `staged://` and `vault://` send,
-//! and the checks that only the app's own window reaches them and the backend.
+//! `media://` (the library's files as they are on the drive, in ranges), `vault://` (an open vault's
+//! files, in ranges), the content types they and `staged://` send, and the checks that only the app's
+//! own window reaches them and the backend.
 
 use crate::vault::{self, Vault};
 use crate::video::{video_frame_at, video_input, video_thumb};
@@ -186,6 +187,7 @@ pub(crate) fn content_type(rel: &str) -> &'static str {
         Some("mkv") => "video/x-matroska",
         Some("avi") => "video/x-msvideo",
         Some("mts" | "m2ts") => "video/mp2t",
+        Some("mpg" | "mpeg") => "video/mpeg",
         _ => "application/octet-stream",
     }
 }
@@ -213,7 +215,7 @@ pub(crate) fn own_pages_only<R: tauri::Runtime>(commands: impl Fn(tauri::ipc::In
     }
 }
 
-/// Whether a request to the app's own protocols (thumb://, vault://) came from the app's own window.
+/// Whether a request to the app's own protocols (thumb://, media://, vault://) came from the app's own window.
 /// Every webview of the app can reach these protocols: a site's sign-in, check or session window is
 /// refused by its label first (`own_webview`). Inside the app's window, a plugin's frame
 /// (msplugin://localhost, or http://msplugin.localhost on Windows) may not have the library's pictures
@@ -286,6 +288,54 @@ pub(crate) fn vault_answer(found: Option<(Option<vault::Entry>, vault::Keys)>, r
             Ok(bytes) => reply(200, bytes, vec![("Content-Type", ct), ("Content-Length", entry.size.to_string())]),
             Err(e) => reply(500, e.into_bytes(), vec![]),
         },
+    }
+}
+
+/// The most of a file on the drive one ranged answer reads (`media://`), as `VAULT_RANGE_MAX`.
+const FILE_RANGE_MAX: u64 = 4 * 1024 * 1024;
+
+/// The `media://` protocol's answer for a file as it is on the drive, once the app's own window asked
+/// (`own_window_asked`): only from the places the library lets in (`assets::allowed`); the range asked
+/// for (at most `FILE_RANGE_MAX` of it), all of it, or for `head` only its length.
+pub(crate) fn file_answer(path: &Path, range: Option<&str>, head: bool, cors: Option<&str>) -> tauri::http::Response<Vec<u8>> {
+    use std::io::{Read, Seek, SeekFrom};
+    let reply = |status: u16, body: Vec<u8>, extra: Vec<(&str, String)>| {
+        let mut b = tauri::http::Response::builder().status(status).header("Accept-Ranges", "bytes");
+        if let Some(origin) = cors {
+            b = b.header("Access-Control-Allow-Origin", origin).header("Access-Control-Expose-Headers", "Content-Range");
+        }
+        for (k, v) in extra {
+            b = b.header(k, v);
+        }
+        b.body(body).unwrap()
+    };
+    if !crate::assets::allowed(path) {
+        return reply(403, b"not a file of the library".to_vec(), vec![]);
+    }
+    let opened = std::fs::File::open(path).and_then(|f| f.metadata().map(|m| (f, m.len())));
+    let (mut file, len) = match opened {
+        Ok(found) => found,
+        Err(e) => return reply(404, e.to_string().into_bytes(), vec![]),
+    };
+    let ct = content_type(&path.to_string_lossy()).to_string();
+    match vault::parse_range(range, len) {
+        Some((start, end)) => {
+            let end = end.min(start + FILE_RANGE_MAX);
+            let mut bytes = vec![0; (end - start) as usize];
+            match file.seek(SeekFrom::Start(start)).and_then(|_| file.read_exact(&mut bytes)) {
+                Ok(()) => reply(206, bytes, vec![("Content-Type", ct), ("Content-Range", format!("bytes {start}-{}/{len}", end - 1)), ("Content-Length", (end - start).to_string())]),
+                Err(e) => reply(500, e.to_string().into_bytes(), vec![]),
+            }
+        }
+        None if range.is_some() => reply(416, vec![], vec![("Content-Range", format!("bytes */{len}"))]),
+        None if head => reply(200, vec![], vec![("Content-Type", ct), ("Content-Length", len.to_string())]),
+        None => {
+            let mut bytes = Vec::with_capacity(len as usize);
+            match file.read_to_end(&mut bytes) {
+                Ok(_) => reply(200, bytes, vec![("Content-Type", ct)]),
+                Err(e) => reply(500, e.to_string().into_bytes(), vec![]),
+            }
+        }
     }
 }
 
@@ -393,5 +443,45 @@ mod own_protocol_tests {
         let r = answer(&v, &long_id, Some(&format!("bytes={VAULT_RANGE_MAX}-")), own);
         assert_eq!(r.body(), &long[VAULT_RANGE_MAX as usize..]);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_file_of_the_library_comes_in_ranges_and_nothing_outside_it() {
+        let base = std::env::temp_dir().join(format!("quire-media-answer-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("Lib/Clips")).unwrap();
+        std::fs::create_dir_all(base.join("Elsewhere")).unwrap();
+        let clip: Vec<u8> = (0..(FILE_RANGE_MAX as usize + 5000)).map(|i| (i % 251) as u8).collect();
+        let path = base.join("Lib/Clips/clip.mp4");
+        std::fs::write(&path, &clip).unwrap();
+        std::fs::write(base.join("Elsewhere/secret.jpg"), b"x").unwrap();
+        crate::assets::let_in(&crate::assets::for_root(&base.join("Lib")));
+        let own = Some("tauri://localhost");
+        let header = |r: &tauri::http::Response<Vec<u8>>, k: &str| r.headers().get(k).map(|v| v.to_str().unwrap().to_string());
+
+        // A video seeking: the range asked for, which the window may draw.
+        let r = file_answer(&path, Some("bytes=100-199"), false, own);
+        assert_eq!(r.status(), 206);
+        assert_eq!(r.body(), &clip[100..200]);
+        assert_eq!(header(&r, "Content-Type").as_deref(), Some("video/mp4"));
+        assert_eq!(header(&r, "Content-Range"), Some(format!("bytes 100-199/{}", clip.len())));
+        assert_eq!(header(&r, "Access-Control-Allow-Origin").as_deref(), own);
+        // From the start to the end: a few MiB, the answer saying which; the rest next.
+        let r = file_answer(&path, Some("bytes=0-"), false, None);
+        assert_eq!(r.body().len() as u64, FILE_RANGE_MAX);
+        assert_eq!(header(&r, "Content-Range"), Some(format!("bytes 0-{}/{}", FILE_RANGE_MAX - 1, clip.len())));
+        assert_eq!(header(&r, "Access-Control-Allow-Origin"), None);
+        assert_eq!(file_answer(&path, Some(&format!("bytes={FILE_RANGE_MAX}-")), false, None).body(), &clip[FILE_RANGE_MAX as usize..]);
+        // All of it, its length alone, past the end.
+        assert_eq!(file_answer(&path, None, false, own).body(), &clip);
+        let r = file_answer(&path, None, true, own);
+        assert_eq!((r.status().as_u16(), r.body().len(), header(&r, "Content-Length")), (200, 0, Some(clip.len().to_string())));
+        assert_eq!(file_answer(&path, Some("bytes=99999999-"), false, own).status(), 416);
+        // Missing in the library; anywhere outside it, there or not, is refused alike.
+        assert_eq!(file_answer(&base.join("Lib/none.mp4"), None, false, own).status(), 403);
+        assert_eq!(file_answer(&base.join("Elsewhere/secret.jpg"), None, false, own).status(), 403);
+        assert_eq!(file_answer(&base.join("Elsewhere/none.jpg"), None, false, own).status(), 403);
+        assert_eq!(file_answer(&base.join("Lib/../Elsewhere/secret.jpg"), None, false, own).status(), 403);
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

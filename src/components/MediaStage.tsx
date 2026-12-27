@@ -49,9 +49,6 @@ export function MediaStage({ item, videoRef, fit = "fit", loop = true, onEnded }
   return <ImageStage item={item} fit={fit} />;
 }
 
-/** How long the reader rests on a picture before its original is read in place of the screen-sized copy. */
-const DWELL_MS = 700;
-
 /**
  * What the viewer draws of a picture: on a phone or tablet a copy as big as the screen (an original
  * of 12 to 40 megapixels costs far more to decode than the screen can show), else the original.
@@ -91,15 +88,12 @@ function ImageStage({ item, fit }: { item: MediaItem; fit: FitMode }) {
   const unlocks = useLock((l) => l.generation);
   const [failed, setFailed] = useState(false);
   const [smallFailed, setSmallFailed] = useState(false);
-  // The original replaces the screen-sized copy when it is zoomed, or looked at for a moment.
-  const [dwelt, setDwelt] = useState(false);
+  // The original replaces the screen-sized copy only when it is zoomed (or the copy would look soft:
+  // see FitImage). Read for every page turned, a 40-megapixel original costs some 160 MB to decode.
   const zoomed = useStore((s) => s.zoom.level > 0);
   useEffect(() => {
     setFailed(false);
     setSmallFailed(false);
-    setDwelt(false);
-    const t = setTimeout(() => setDwelt(true), DWELL_MS);
-    return () => clearTimeout(t);
   }, [item.primary]);
   useEffect(() => {
     setFailed(false);
@@ -120,7 +114,7 @@ function ImageStage({ item, fit }: { item: MediaItem; fit: FitMode }) {
   if (failed) return <Unavailable item={item} reason={problem ?? "The webview cannot decode this image format."} />;
   const whole = mediaUrl(item);
   const small = smallFailed ? whole : screenSrc(root, item);
-  return <FitImage src={small} full={small === whole ? undefined : whole} upgrade={dwelt || zoomed} mode={fit} alt={item.name} onError={() => (small !== whole ? setSmallFailed(true) : setFailed(true))} zoomable overlayKey={item.key} />;
+  return <FitImage src={small} full={small === whole ? undefined : whole} upgrade={zoomed} mode={fit} alt={item.name} onError={() => (small !== whole ? setSmallFailed(true) : setFailed(true))} zoomable overlayKey={item.key} />;
 }
 
 function RawStage({ item, fit }: { item: MediaItem; fit: FitMode }) {

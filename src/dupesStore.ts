@@ -29,6 +29,7 @@ import { identityOf } from "./lib/reconcile";
 import { debounced } from "./lib/pending";
 import { onLibrary } from "./lib/libraryEvents";
 import { has } from "./lib/moves";
+import { findBursts, shotsOf } from "./lib/bursts";
 
 type Scope = "all" | "unsorted" | string;
 export type Sensitivity = keyof typeof SENSITIVITY;
@@ -66,7 +67,7 @@ interface DupesState {
   includeAlbums: boolean;
   sensitivity: Sensitivity;
   /** Which groups to list: all, or only exact copies, similar images, or videos. */
-  show: "all" | "exact" | "image" | "video";
+  show: "all" | "exact" | "image" | "video" | "bursts";
   includeVideos: boolean;
   running: boolean;
   progress: Progress;
@@ -135,12 +136,14 @@ async function signItem(item: MediaItem, cache: SigCache): Promise<void> {
       try {
         const url = item.kind === "raw" ? await rawPreviewUrl(item.primary) : mediaUrl(item);
         const sig: ImageSig = await hashImageUrl(url);
-        c.image = { phash: h64ToHex(sig.phash), quads: sig.quads?.map(h64ToHex), dhash: h64ToHex(sig.dhash), width: sig.width, height: sig.height };
+        c.image = { phash: h64ToHex(sig.phash), quads: sig.quads?.map(h64ToHex), dhash: h64ToHex(sig.dhash), colour: sig.colour, width: sig.width, height: sig.height };
       } catch (e2) {
         c.error = String(e2);
       }
     }
   }
+  // When and by which camera, for bursts: from the file's header, so also for what couldn't be decoded.
+  if (item.kind !== "video" && c.capture === undefined) c.capture = await api.captureInfo(item.primary).catch(() => null);
   cache[item.key] = c;
 }
 
@@ -173,41 +176,83 @@ let looking = false;
  * album in two languages). A job in Activity (pause, stop); one at a time, and not while the
  * duplicate check runs: `looked` is bumped as it goes and when it ends, so whoever waits asks again.
  * A picture that couldn't be read is not tried again until its file changes. True when every one of
- * them has been looked at; false when it didn't start, or was stopped.
+ * them has been looked at; false when it didn't start, or was stopped (`onStop` is told of a Stop).
  */
-export async function lookAt(items: MediaItem[], what: { title: string; source: string }): Promise<boolean> {
+export async function lookAt(items: MediaItem[], what: { title: string; source: string; onStop?: () => void }): Promise<boolean> {
   const root = useStore.getState().root;
   if (looking || !root) return false;
   await useDupes.getState().loadCache();
   const ds = useDupes.getState();
   if (looking || ds.running || ds.cacheRoot !== root) return false;
   const cache = ds.cache;
-  const todo = items.filter((i) => i.kind !== "video" && !(cacheValid(cache[i.key], i) && (cache[i.key].image || cache[i.key].error)));
-  if (!todo.length) return true;
+  const todo = items.filter((i) => i.kind !== "video" && !(cacheValid(cache[i.key], i) && (cache[i.key].image || cache[i.key].error) && cache[i.key].capture !== undefined));
+  if (!todo.length && !uncoloured(items, cache).length) return true;
   looking = true;
-  let done = 0;
   const bump = () => useDupes.setState({ looked: useDupes.getState().looked + 1 });
-  const { job, gate } = steppedJob({ title: what.title, source: what.source, total: todo.length });
   const save = () => api.saveCache(root, { version: CACHE_VERSION, sigs: cache, ignored: useDupes.getState().ignored, matched: useDupes.getState().matched }).catch(() => {});
-  try {
-    for (let k = 0; k < todo.length; k++) {
-      if (!(await gate.pass()) || useStore.getState().root !== root || useDupes.getState().running) break;
-      const it = todo[k];
-      job.update({ done: k, detail: `${k + 1} of ${todo.length}: ${it.name}`, items: [{ key: it.key, name: it.name }] });
-      await signItem(it, cache);
-      done = k + 1;
-      if (k % 25 === 24) {
-        bump();
-        await save();
+  /** `work` done on each of `list`, a job of its own; true when it got through all of them. */
+  const run = async (list: MediaItem[], work: (item: MediaItem, cache: SigCache) => Promise<void>, title: string) => {
+    if (!list.length) return true;
+    let done = 0;
+    const { job, gate } = steppedJob({ title, source: what.source, total: list.length, onStop: what.onStop });
+    try {
+      for (let k = 0; k < list.length; k++) {
+        if (!(await gate.pass()) || useStore.getState().root !== root || useDupes.getState().running) break;
+        const it = list[k];
+        job.update({ done: k, detail: `${k + 1} of ${list.length}: ${it.name}`, items: [{ key: it.key, name: it.name }] });
+        await work(it, cache);
+        done = k + 1;
+        if (k % 25 === 24) {
+          bump();
+          await save();
+        }
       }
+      await save();
+    } finally {
+      job.finish();
     }
-    await save();
+    return done === list.length;
+  };
+  try {
+    // What isn't looked at yet; then, of the bursts its times make, the shots looked at before colours
+    // were kept, whose colours tell a change of scene.
+    return (await run(todo, signItem, what.title)) && (await run(uncoloured(items, cache), colourItem, "Reading the colours of bursts"));
   } finally {
-    job.finish();
     looking = false;
     bump();
   }
-  return done === todo.length;
+}
+
+/**
+ * The pictures among `items` in a run of shots a moment apart (a burst, before looks split it) whose
+ * colours aren't known: looked at before colours were kept. Only these get them, a few to a burst,
+ * not the whole library again.
+ */
+function uncoloured(items: MediaItem[], cache: SigCache): MediaItem[] {
+  const gap = useStore.getState().burstGap;
+  if (!gap) return [];
+  const pics = items.filter((i) => i.kind !== "video" && cacheValid(cache[i.key], i) && cache[i.key].capture);
+  const byTime = shotsOf(pics.map((i) => i.key), cache).map(({ key, capture }) => ({ key, capture }));
+  const inRun = new Set(findBursts(byTime, gap).flat());
+  return pics.filter((i) => inRun.has(i.key) && cache[i.key].image && cache[i.key].image!.colour === undefined);
+}
+
+/** A picture's colours alone, into its entry: read again (in Rust, else in the webview); "" when they can't be. */
+async function colourItem(item: MediaItem, cache: SigCache): Promise<void> {
+  const c = cache[item.key];
+  if (!c?.image) return;
+  let colour = "";
+  try {
+    colour = (await api.imageHash(item.primary, item.kind === "raw")).colour ?? "";
+  } catch {
+    try {
+      const url = item.kind === "raw" ? await rawPreviewUrl(item.primary) : mediaUrl(item);
+      colour = (await hashImageUrl(url)).colour ?? "";
+    } catch {
+      // Not readable now: the shape alone tells a change of scene for this one.
+    }
+  }
+  c.image = { ...c.image, colour };
 }
 
 export function linkedHints(links: Record<string, VersionLink>, cache: SigCache): VersionHint[] {
@@ -543,10 +588,17 @@ function fromCache(i: MediaItem, cache: SigCache): DupeEntry {
 function needsWork(i: MediaItem, cache: SigCache, includeVideos: boolean): boolean {
   const c = cache[i.key];
   if (!cacheValid(c, i)) return true;
+  if (i.kind !== "video" && c.capture === undefined) return true;
   if (c.error) return false;
   if (i.kind === "video") return includeVideos && !c.video;
   return !c.image && !c.fp;
 }
+
+/** Hashed already, and only its time of taking still to read (from its header): next to no work. */
+const onlyCapture = (i: MediaItem, cache: SigCache) => {
+  const c = cache[i.key];
+  return i.kind !== "video" && cacheValid(c, i) && c.capture === undefined && !!(c.image || c.error);
+};
 
 function estimateFor(items: MediaItem[], cache: SigCache, includeVideos: boolean, readMBps: number | null): Estimate {
   const mbps = readMBps ?? DEFAULT_READ_MBPS;
@@ -556,7 +608,7 @@ function estimateFor(items: MediaItem[], cache: SigCache, includeVideos: boolean
   let newBytes = 0;
   let seconds = 0;
   for (const i of items) {
-    if (!needsWork(i, cache, includeVideos)) {
+    if (!needsWork(i, cache, includeVideos) || onlyCapture(i, cache)) {
       cached++;
       continue;
     }
@@ -999,6 +1051,8 @@ export const useDupes = create<DupesState>((set, get) => ({
     } finally {
       set({ running: false, paused: false });
     }
+    // Of the bursts found by time, the shots looked at before colours were kept: their colours too.
+    if (!cancelled() && useStore.getState().root === root) void lookAt(get().candidates, { title: "Reading the colours of bursts", source: "Duplicates" });
     // The scope changed meanwhile: matched again over what it takes in now (all of it in the cache).
     if (scopeChanged) {
       scopeChanged = false;

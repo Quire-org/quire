@@ -5,6 +5,7 @@ import { usePeople } from "../peopleStore";
 import { ArtistIcon } from "./ArtistIcon";
 import { FaceCrop, portraitOf } from "./faces";
 import type { FaceView } from "../lib/types";
+import { useLayer } from "./layers";
 
 /**
  * A screen's filters, the same everywhere: a Filters button (how many are on) with what they are set
@@ -58,15 +59,17 @@ export function FiltersButton({ filters, open, onToggle, onClear }: { filters: F
 
 /** Every filter in a panel over the grid, which changes behind it as they do. Esc or × closes it. */
 export function FiltersPanel({ filters, onClose, onClear }: { filters: Filter[]; onClose: () => void; onClear: () => void }) {
+  // Esc closes it only while it is on top: a dialog, a menu or Info opened over it goes first.
+  const isTop = useLayer(true);
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.key !== "Escape") return;
+      if (e.key !== "Escape" || !isTop()) return;
       e.stopImmediatePropagation();
       onClose();
     };
     window.addEventListener("keydown", onKey, true);
     return () => window.removeEventListener("keydown", onKey, true);
-  }, [onClose]);
+  }, [onClose, isTop]);
   const on = chipsOf(filters).length;
   return (
     <aside className="filters-panel panel" aria-label="Filters">

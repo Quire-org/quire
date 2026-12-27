@@ -32,10 +32,14 @@ export interface SavedSearch {
   checkedAt: number | null;
 }
 
-/** The number a work's id ends with, as works are counted on their platform; null when it has none. */
-export function idNumber(id: string): number | null {
+/**
+ * The number a work's id ends with, as works are counted on their platform, as its digits (leading
+ * zeros gone); null when it has none. Kept as text: a 19-digit id is past what a JavaScript number
+ * holds exactly, and two of them would read the same.
+ */
+export function idNumber(id: string): string | null {
   const m = /(\d+)$/.exec(id);
-  return m ? Number(m[1]) : null;
+  return m ? m[1].replace(/^0+(?=\d)/, "") : null;
 }
 
 /** Whether a work came after the mark (none: everything is). Ids without numbers can't say: not new. */
@@ -43,7 +47,8 @@ export function newer(id: string, mark: string | null): boolean {
   if (!mark) return true;
   const a = idNumber(id);
   const b = idNumber(mark);
-  return a != null && b != null && a > b;
+  // The longer number is the larger; of the same length, the one later in order.
+  return a != null && b != null && (a.length !== b.length ? a.length > b.length : a > b);
 }
 
 /** The newest of these works, and of the mark: the mark to keep. */

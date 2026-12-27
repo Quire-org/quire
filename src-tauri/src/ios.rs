@@ -6,8 +6,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use quire_ios_bridge::Bridge;
 use tauri::{AppHandle, Emitter, Manager, Wry};
 
+/// The library's folder, chosen in the system's picker. What is picked takes the place of the open
+/// library's folder and of the one remembered for the next launch, so this opens a library and is
+/// never a way to choose some other folder.
 #[tauri::command]
-pub async fn ios_pick_folder(app: AppHandle) -> Result<Option<String>, String> {
+pub async fn ios_pick_library(app: AppHandle) -> Result<Option<String>, String> {
     crate::blocking(move || app.state::<Bridge<Wry>>().pick_folder()).await
 }
 
@@ -31,6 +34,13 @@ pub async fn ios_close_folder(app: AppHandle) -> Result<(), String> {
 #[tauri::command]
 pub async fn ios_keep_awake(app: AppHandle, on: bool) -> Result<(), String> {
     crate::blocking(move || app.state::<Bridge<Wry>>().keep_awake(on)).await
+}
+
+/// The page has drawn what it shows on coming back to the screen (the lock, with a vault): the cover
+/// put over the app as it left comes off. Until then the library it showed before may still be there.
+#[tauri::command]
+pub async fn ios_uncover(app: AppHandle) -> Result<(), String> {
+    crate::blocking(move || app.state::<Bridge<Wry>>().uncover()).await
 }
 
 /// A touch felt under the finger: a tick, a tap of some weight, or the system's own for an error.

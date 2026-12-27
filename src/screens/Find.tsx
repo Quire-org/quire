@@ -3,7 +3,7 @@ import { FLOAT_EDGE, usePlaceAt } from "../components/floating";
 import { ConnectGate } from "../components/ConnectGate";
 import { useMayGoOnline } from "../lib/online";
 import { openUrl } from "@tauri-apps/plugin-opener";
-import { ArrowLeft, ArrowSquareOut, Basket, BookOpen, Check, CornersOut, DownloadSimple, FilmStrip, Heart, LinkSimple, MagnifyingGlass, PaintBrush, Plus, PuzzlePiece, SignOut, Sparkle, SquaresFour, Stack, Star, UserCircle, X } from "@phosphor-icons/react";
+import { ArrowLeft, ArrowSquareOut, Basket, BookOpen, Check, Checks, CornersOut, DownloadSimple, FilmStrip, Heart, LinkSimple, MagnifyingGlass, PaintBrush, Plus, Prohibit, PuzzlePiece, SignOut, Sparkle, SquaresFour, Stack, Star, UserCircle, X } from "@phosphor-icons/react";
 import { useJobs } from "../lib/jobs";
 import { useShallow } from "zustand/react/shallow";
 import { TopNav } from "../components/TopNav";
@@ -124,14 +124,27 @@ function queueSeen(platform: string, id: string) {
 
 /** The works on show: the basket's, or the platform's page (only what is new to the reader, when asked). */
 function useShown(): FindItem[] {
-  const { section, items, baskets, pluginId, onlyNew, seenBefore } = useFind(useShallow((s) => ({ section: s.view.section, items: s.items, baskets: s.baskets, pluginId: s.pluginId, onlyNew: s.onlyNew, seenBefore: s.seenBefore })));
-  return useMemo(() => (section === BASKET ? (baskets[pluginId!] ?? []) : onlyNew ? items.filter((i) => !seenBefore.has(i.id)) : items), [section, baskets, pluginId, onlyNew, items, seenBefore]);
+  const { section, items, baskets, pluginId, onlyNew, seenBefore, hideTakenOut, takenOut } = useFind(useShallow((s) => ({ section: s.view.section, items: s.items, baskets: s.baskets, pluginId: s.pluginId, onlyNew: s.onlyNew, seenBefore: s.seenBefore, hideTakenOut: s.hideTakenOut, takenOut: s.takenOut })));
+  const platform = useFinders((s) => (pluginId ? s.finders[pluginId]?.platform : undefined));
+  return useMemo(() => {
+    if (section === BASKET) return baskets[pluginId!] ?? [];
+    const out = hideTakenOut && platform ? takenOut[platform] : undefined;
+    return items.filter((i) => !(onlyNew && seenBefore.has(i.id)) && !(out && i.id in out));
+  }, [section, baskets, pluginId, onlyNew, items, seenBefore, hideTakenOut, takenOut, platform]);
+}
+
+/** Something open over Find that the keys belong to (a dialog, a menu, Settings, Import, a sign-in): Find's keys leave them be. */
+function keysElsewhere() {
+  const st = useStore.getState();
+  return dialogOpen() || st.settingsOpen || st.importOpen || st.pluginsOpen || st.helpOpen || !!useFinders.getState().login;
 }
 
 function FindBody() {
   const f = useFind();
   const finder = useFinders((s) => s.finders[f.pluginId!]);
   const shown = useShown();
+  // H puts the frame away (the bars and the side panel): the choosing bar goes with it. I still imports.
+  const chromeAway = useStore((s) => !IS_MOBILE && s.navCollapsed && s.sideCollapsed);
   const [focus, setFocus] = useState(0);
   // The focused work is marked once the keyboard has been used here (a click puts the mark away again).
   const [keyed, setKeyed] = useState(false);
@@ -185,7 +198,7 @@ function FindBody() {
     const s = useFind.getState();
     const picked = s.picks.some((p) => p.id === item.id);
     const kept = (s.baskets[s.pluginId!] ?? []).some((b) => b.id === item.id);
-    const as = importAsOf((s.baskets[s.pluginId!] ?? []).find((b) => b.id === item.id), !!useFinders.getState().finders[s.pluginId!]?.albums);
+    const as = importAsOf((s.baskets[s.pluginId!] ?? []).find((b) => b.id === item.id) ?? item, !!useFinders.getState().finders[s.pluginId!]?.albums);
     const inBasket = s.view.section === BASKET && !looks.length;
     const at = { x: e.clientX, y: e.clientY };
     const items: MenuItem[] = [
@@ -218,9 +231,8 @@ function FindBody() {
         useFind.setState({ picks: [...shown] });
         return;
       }
-      if (e.metaKey || e.ctrlKey || e.altKey || isTypingTarget(e.target) || menu || dialogOpen()) return;
+      if (e.metaKey || e.ctrlKey || e.altKey || isTypingTarget(e.target) || menu || keysElsewhere()) return;
       const st = useStore.getState();
-      if (st.settingsOpen || st.importOpen || st.pluginsOpen || st.helpOpen || useFinders.getState().login) return;
       const key = e.key.toLowerCase();
       const s = useFind.getState();
       if (checkAt && key === "escape") return void (setCheckAt(null), e.preventDefault());
@@ -235,6 +247,7 @@ function FindBody() {
         else if (key === "s" && it) s.toggleBasket(it);
         else if (key === "c" && it) void s.check(it);
         else if (key === "o" && it?.url) void openUrl(it.url);
+        else if (key === "i" && s.picks.length) void s.pull();
         // As everywhere: the bars and panels away (here the work's own too, only its pages left), or back.
         else if (key === "h") (IS_MOBILE ? s.setPageOnly(!s.pageOnly) : st.toggleChrome());
         else return;
@@ -315,13 +328,16 @@ function FindBody() {
             )}
           </>
         )}
-        {(f.picks.length > 0 || (f.view.section === BASKET && shown.length > 0)) && <PickBar shown={shown} />}
+        {!chromeAway && f.picks.length > 0 && <PickBar />}
       </main>
       <ContextMenu at={menu?.at ?? null} items={menu?.items ?? []} onClose={() => setMenu(null)} />
       {checkAt && <CheckPopover at={checkAt} onClose={() => setCheckAt(null)} />}
     </div>
   );
 }
+
+/** When a work was taken out of the basket, as a date. */
+const outDate = (at: number) => new Date(at).toLocaleDateString("en-GB", { day: "numeric", month: "short", year: "numeric" });
 
 function MenuLabel({ text, keyName }: { text: string; keyName: string }) {
   return (
@@ -345,7 +361,7 @@ function FindSide() {
 
   const view = f.view;
   const current = view.section === "artist" ? null : finder.sections.find((s) => s.id === view.section);
-  const opts = view.section === "artist" ? finder.artistOptions : (current?.options ?? []);
+  const opts = current?.options ?? [];
 
   return (
     <aside className="browse-side panel find-side">
@@ -394,9 +410,9 @@ function FindSide() {
             <input type="range" min={140} max={440} step={20} value={tile} onChange={(e) => f.setTile(Number(e.target.value))} title="How big the works are" />
           </div>
 
-          {opts.length > 0 && view.section !== BASKET && !current?.query && (
+          {opts.length > 0 && view.section !== BASKET && view.section !== "artist" && !current?.query && (
             <>
-              <div className="label">{view.section === "ranking" ? "Ranking" : view.section === "artist" ? "Works" : "Show"}</div>
+              <div className="label">{view.section === "ranking" ? "Ranking" : "Show"}</div>
               {opts.length > 4 ? (
                 <Select value={view.option} options={opts} searchable={opts.length > 12} onChange={(v) => f.open({ option: v })} />
               ) : (
@@ -612,7 +628,7 @@ const TAG_GROUPS: [TagKind, string][] = [
 
 /* ---------- results ---------- */
 
-type Marks = { picked: Set<string>; kept: Set<string>; album: Set<string>; series: Set<string>; have: Set<string>; fresh: Set<string>; since: Set<string> };
+type Marks = { picked: Set<string>; kept: Set<string>; album: Set<string>; series: Set<string>; have: Set<string>; fresh: Set<string>; since: Set<string>; out: Record<string, number> };
 
 /** The ways a work of several pages comes in, in the order offered, and in words. */
 const IMPORT_AS: ImportAs[] = ["album", "series", "singles"];
@@ -621,13 +637,15 @@ const AS_LABEL: Record<ImportAs, string> = { album: "Album", series: "Series", s
 
 /**
  * What a page of a work of several shows and does: kept or left out (its tick), the series it is in
- * (1, 2…; 0 for none; its badge takes it out), and, while a series is being chosen, chosen or not.
+ * (1, 2…; 0 for none; its badge takes it out), while a series is being chosen, chosen or not, and
+ * picked to come in (reading, P): the work then brings in only the pages picked. `onOnly` keeps it
+ * alone (⌥-click on its tick); `onMenu` is its right-click (only this page, all but this page).
  */
-type PageMarks = { keep: boolean; onToggle: () => void; series: number; onSeries: () => void; picking: boolean; chosen: boolean; onChoose: () => void };
+type PageMarks = { keep: boolean; onToggle: () => void; onOnly: () => void; onMenu: (e: React.MouseEvent) => void; series: number; onSeries: () => void; picking: boolean; chosen: boolean; onChoose: () => void; picked: boolean; onPick: () => void };
 
 /** Marks for tiles: picked, in the basket (and to come in as an album), in the library (brought in, or found by a check), and checked and not in it. */
 function useMarks(): Marks {
-  const f = useFind(useShallow((s) => ({ picks: s.picks, baskets: s.baskets, pluginId: s.pluginId, checks: s.checks, visit: s.visit, items: s.items, seenBefore: s.seenBefore })));
+  const f = useFind(useShallow((s) => ({ picks: s.picks, baskets: s.baskets, pluginId: s.pluginId, checks: s.checks, visit: s.visit, items: s.items, seenBefore: s.seenBefore, takenOut: s.takenOut })));
   const finder = useFinders((s) => s.finders[f.pluginId!]);
   const imported = useHave(finder.platform);
   return useMemo(() => {
@@ -640,8 +658,8 @@ function useMarks(): Marks {
     for (const id of have) fresh.delete(id);
     const basket = (f.baskets[f.pluginId!] ?? []) as BasketItem[];
     const asOf = (b: BasketItem) => importAsOf(b, finder.albums);
-    return { picked: new Set(f.picks.map((p) => p.id)), kept: new Set(basket.map((b) => b.id)), album: new Set(basket.filter((b) => asOf(b) === "album").map((b) => b.id)), series: new Set(basket.filter((b) => asOf(b) === "series").map((b) => b.id)), have, fresh, since };
-  }, [f.picks, f.baskets, f.pluginId, f.checks, imported, f.visit, f.items, f.seenBefore, finder.albums]);
+    return { picked: new Set(f.picks.map((p) => p.id)), kept: new Set(basket.map((b) => b.id)), album: new Set(basket.filter((b) => asOf(b) === "album").map((b) => b.id)), series: new Set(basket.filter((b) => asOf(b) === "series").map((b) => b.id)), have, fresh, since, out: f.takenOut[finder.platform] ?? {} };
+  }, [f.picks, f.baskets, f.pluginId, f.checks, imported, f.visit, f.items, f.seenBefore, f.takenOut, finder.albums, finder.platform]);
 }
 
 /** The width of an element, as it changes. */
@@ -684,7 +702,7 @@ function Results({ shown, focus, setFocus, keyed, setKeyed, onOpen, onContext, s
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.metaKey || e.ctrlKey || e.altKey || isTypingTarget(e.target) || !shown.length || kind !== "works") return;
-      if (useStore.getState().importOpen || document.querySelector(".find-preview, .context-menu")) return;
+      if (keysElsewhere() || document.querySelector(".find-preview")) return;
       const k = e.key;
       let to = focus;
       if (k === "ArrowRight") to = Math.min(shown.length - 1, focus + 1);
@@ -712,6 +730,7 @@ function Results({ shown, focus, setFocus, keyed, setKeyed, onOpen, onContext, s
   }, [focus, rows, shown.length, setFocus, setKeyed, kind]);
 
   const onlyNew = useFind((s) => s.onlyNew);
+  const hideTakenOut = useFind((s) => s.hideTakenOut);
   const cameFrom = useFind((s) => s.cameFrom);
   const heading = basket ? "Basket" : f.view.section === "artist" ? (f.artist?.name ?? f.title ?? f.view.author?.name ?? "Artist") : (finder.sections.find((s) => s.id === f.view.section)?.label ?? "");
   const count = kind === "artists" ? f.artists.length : shown.length;
@@ -734,14 +753,21 @@ function Results({ shown, focus, setFocus, keyed, setKeyed, onOpen, onContext, s
         <span className="grow" />
         {f.loading && <span className="dim small">Loading…</span>}
         {basket && <BasketCheck shown={shown} marks={marks} />}
+        {basket && shown.length > 0 && <ChooseAll shown={shown} />}
         {!basket && kind === "works" && (
           <button className={`btn sm ${onlyNew ? "active" : "ghost"}`} onClick={() => f.setOnlyNew(!onlyNew)} title={onlyNew ? "Show everything again" : "Only works that hadn't passed your screen before you opened this list"}>
             <Sparkle /> New to me
           </button>
         )}
+        {!basket && kind === "works" && (
+          <button className={`btn sm ${hideTakenOut ? "active" : "ghost"}`} onClick={() => useFind.getState().setHideTakenOut(!hideTakenOut)} title={hideTakenOut ? "Show the works you took out of the basket again" : "Leave out the works you took out of the basket after a closer look"}>
+            <Prohibit /> Hide taken out
+          </button>
+        )}
       </div>
       <div className="find-grid" ref={scroller} onMouseDown={() => setKeyed(false)}>
         {f.view.section === "artist" && f.artist && <ArtistHeader artist={f.artist} />}
+        {f.view.section === "artist" && <ArtistTabs />}
         {f.view.section === "artist" && f.view.author && finder.artistTags && <ArtistTags authorId={f.view.author.id} />}
         {kind === "artists" ? (
           <ArtistsGrid artists={f.artists} onOpenWork={onOpen} />
@@ -756,7 +782,7 @@ function Results({ shown, focus, setFocus, keyed, setKeyed, onOpen, onContext, s
             </button>
           </div>
         ) : !f.loading && !count ? (
-          <div className="find-note dim">{onlyNew && f.items.length && !basket ? "Nothing new to you here: everything has passed your screen before. New to me shows everything again." : basket ? "Nothing kept for later yet. Right-click a work and choose Into the basket, or press S on it, to keep it here until you've looked at it." : f.view.section === "search" && !f.view.query ? "Type what to look for, then ⏎. Tags work best." : "Nothing here."}</div>
+          <div className="find-note dim">{onlyNew && f.items.length && !basket ? "Nothing new to you here: everything has passed your screen before. New to me shows everything again." : hideTakenOut && f.items.length && !basket ? "Everything here is something you took out of the basket. Hide taken out shows them again." : basket ? "Nothing kept for later yet. Right-click a work and choose Into the basket, or press S on it, to keep it here until you've looked at it." : f.view.section === "search" && !f.view.query ? "Type what to look for, then ⏎. Tags work best." : "Nothing here."}</div>
         ) : null}
         <div ref={end} className="find-end" />
       </div>
@@ -885,7 +911,7 @@ function WorkGrid({ items, rows, focus, showFocus = false, marks, root, corner, 
 function Tile({ item, index, width, focused, marks, corner, onCorner, onOpen, onContext, root }: { item: FindItem; index: number | null; width: number; focused: boolean; marks: Marks; corner: Corner; onCorner: () => void; onOpen: () => void; onContext: (e: React.MouseEvent) => void; root: React.RefObject<HTMLElement | null> }) {
   const pluginId = useFind((s) => s.pluginId);
   // Its badge goes round the ways it can come in: an album, a series, single pictures.
-  const as: ImportAs = marks.album.has(item.id) ? "album" : marks.series.has(item.id) ? "series" : "singles";
+  const as: ImportAs = marks.album.has(item.id) ? "album" : marks.series.has(item.id) ? "series" : !marks.kept.has(item.id) && item.comic && item.pages > 1 ? "album" : "singles";
   const onAlbum = () => useFind.getState().setImportAs(item, IMPORT_AS[(IMPORT_AS.indexOf(as) + 1) % IMPORT_AS.length]);
   const ref = useRef<HTMLDivElement>(null);
   const [seen, setSeen] = useState(false);
@@ -963,6 +989,11 @@ function Tile({ item, index, width, focused, marks, corner, onCorner, onOpen, on
         {marks.since.has(item.id) && (
           <span className="find-badge new" title="New since you last opened this search">
             New
+          </span>
+        )}
+        {item.id in marks.out && !kept && (
+          <span className="find-badge" title={`You took it out of the basket on ${outDate(marks.out[item.id])}`}>
+            <Prohibit /> Taken out
           </span>
         )}
         {item.adult && <span className="find-badge alarm">18+</span>}
@@ -1083,6 +1114,24 @@ function ArtistTags({ authorId }: { authorId: string }) {
   );
 }
 
+/** An artist's kinds of work (illustrations, manga…) as tabs on their page, as the platform has them. */
+function ArtistTabs() {
+  const pluginId = useFind((s) => s.pluginId);
+  const option = useFind((s) => s.view.option);
+  const open = useFind((s) => s.open);
+  const opts = useFinders((s) => s.finders[pluginId!]?.artistOptions);
+  if (!opts || opts.length < 2) return null;
+  return (
+    <div className="chips find-artist-tabs" role="tablist" aria-label="Their works">
+      {opts.map((o) => (
+        <button key={o.value} role="tab" aria-selected={option === o.value} className={`btn sm ${option === o.value ? "active" : "ghost"}`} onClick={() => open({ option: o.value })}>
+          {o.label}
+        </button>
+      ))}
+    </div>
+  );
+}
+
 function ArtistHeader({ artist }: { artist: FindArtist }) {
   const pluginId = useFind((s) => s.pluginId);
   const finder = useFinders((s) => s.finders[pluginId!]);
@@ -1115,13 +1164,14 @@ function ArtistHeader({ artist }: { artist: FindArtist }) {
     <div className="find-artist-head">
       {avatar.src ? <img src={avatar.src} alt="" /> : <UserCircle size={56} />}
       <div className="find-artist-names">
-        <h2>{artist.name}</h2>
+        <h2 className="ellipsis" title={artist.name}>
+          {artist.name}
+        </h2>
         <span className="small dim">
           {artist.account && `@${artist.account}`}
           {artist.works ? ` · ${artist.works.toLocaleString("en-GB")} works` : ""}
         </span>
       </div>
-      <span className="grow" />
       <FollowButton pluginId={pluginId!} artistId={artist.id} name={artist.name} followed={artist.followed} onChange={(followed) => useFind.setState((s) => ({ artist: s.artist?.id === artist.id ? { ...s.artist, followed } : s.artist }))} />
       {mine ? (
         <button className="btn sm" onClick={() => useStore.getState().openArtists(mine.id)} title="Their page in Artists (W)">
@@ -1166,7 +1216,7 @@ function useStacked(): boolean {
 }
 
 function Preview({ item: listed, index, count, depth, onClose, onBack, onMove, onRelated, onContext, choosing }: { item: FindItem; index: number; count: number; depth: number; onClose: () => void; onBack: () => void; onMove: (i: number) => void; onRelated: (list: FindItem[], index: number) => void; onContext: OnContext; choosing: boolean }) {
-  const f = useFind(useShallow((s) => ({ pluginId: s.pluginId, picks: s.picks, baskets: s.baskets, togglePick: s.togglePick, toggleBasket: s.toggleBasket, setPages: s.setPages, setImportAs: s.setImportAs, setSeries: s.setSeries, check: s.check, open: s.open })));
+  const f = useFind(useShallow((s) => ({ pluginId: s.pluginId, picks: s.picks, baskets: s.baskets, togglePick: s.togglePick, toggleBasket: s.toggleBasket, setPages: s.setPages, pickPage: s.pickPage, setImportAs: s.setImportAs, setSeries: s.setSeries, check: s.check, open: s.open })));
   const finder = useFinders((s) => s.finders[f.pluginId!]);
   const [work, setWork] = useState<{ view: FindWorkView | null; error: string | null }>({ view: null, error: null });
   // The work in full once its own page has come (a list may say little of it: no tags, no artist).
@@ -1217,7 +1267,7 @@ function Preview({ item: listed, index, count, depth, onClose, onBack, onMove, o
   const only = entry?.only;
   const keeps = (i: number) => !only || only.includes(i);
   const keptCount = only ? only.length : total;
-  const as = importAsOf(entry, finder.albums);
+  const as = importAsOf(entry ?? item, finder.albums);
   const togglePage = (i: number) => {
     // As the basket is now, not as it was drawn: two ticks in a row both count.
     const st = useFind.getState();
@@ -1239,7 +1289,17 @@ function Preview({ item: listed, index, count, depth, onClose, onBack, onMove, o
     setPicking(null);
   };
   const outOfSeries = (i: number) => f.setSeries(item, (entry?.series ?? []).map((g) => g.filter((p) => p !== i)));
-  const pageMarks = (i: number) => ({ keep: keeps(i), onToggle: () => togglePage(i), series: seriesNo(i), onSeries: () => outOfSeries(i), picking: !!picking, chosen: !!picking?.includes(i), onChoose: () => choose(i) });
+  // Picked while reading (P): only pages picked that way read "Picked", not pages kept after unticks in the grid.
+  // Right-click on a page: it alone, or every page but it (one of thirty wanted: no 29 unticks).
+  const [pageMenu, setPageMenu] = useState<{ at: { x: number; y: number }; page: number } | null>(null);
+  const onlyPage = (i: number) => f.setPages(item, [i]);
+  const allBut = (i: number) => f.setPages(item, Array.from({ length: total }, (_, k) => k).filter((k) => k !== i));
+  const openPageMenu = (i: number) => (e: React.MouseEvent) => {
+    e.preventDefault();
+    e.stopPropagation();
+    setPageMenu({ at: { x: e.clientX, y: e.clientY }, page: i });
+  };
+  const pageMarks = (i: number) => ({ keep: keeps(i), onToggle: () => togglePage(i), onOnly: () => onlyPage(i), onMenu: openPageMenu(i), series: seriesNo(i), onSeries: () => outOfSeries(i), picking: !!picking, chosen: !!picking?.includes(i), onChoose: () => choose(i), picked: !!entry?.picked && !!only?.includes(i), onPick: () => f.pickPage({ ...item, pages: total }, i) });
   // H: only its pages, everything around them away (as the top bar and side panel). On a phone or
   // tablet only in the album reader, whose middle brings everything back.
   const chromeAway = useStore((s) => s.navCollapsed && s.sideCollapsed);
@@ -1321,6 +1381,11 @@ function Preview({ item: listed, index, count, depth, onClose, onBack, onMove, o
             </button>
           )}
         </div>
+        {!kept && item.id in marks.out && (
+          <div className="find-taken-out small dim">
+            <Prohibit /> You took this out of the basket on {outDate(marks.out[item.id])}.
+          </div>
+        )}
         {total > 1 && item.kind !== "animation" && (
           <div className="find-import-as small">
             <div className="row">
@@ -1387,6 +1452,21 @@ function Preview({ item: listed, index, count, depth, onClose, onBack, onMove, o
           )}
         </div>
         <CheckResult id={item.id} />
+        <ContextMenu
+          at={pageMenu?.at ?? null}
+          onClose={() => setPageMenu(null)}
+          items={
+            pageMenu
+              ? [
+                  { label: <MenuLabel text={`Only page ${pageMenu.page + 1}`} keyName="⌥-click" />, onClick: () => onlyPage(pageMenu.page) },
+                  { label: `All but page ${pageMenu.page + 1}`, onClick: () => allBut(pageMenu.page) },
+                  { separator: true },
+                  { label: keeps(pageMenu.page) ? `Leave page ${pageMenu.page + 1} out` : `Keep page ${pageMenu.page + 1}`, onClick: () => togglePage(pageMenu.page) },
+                  ...(keptCount < total ? [{ label: "Tick all", onClick: () => f.setPages(item, null) }] : []),
+                ]
+              : []
+          }
+        />
         {groups.map(([label, list]) => (
           <div key={label} className="find-tag-group">
             <div className="label">{label}</div>
@@ -1504,6 +1584,7 @@ function AlbumPages({ pages, marks, picking, error, children }: { pages: FindWor
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [grid]);
   const keptCount = pages.reduce((n, _, i) => n + (marks(i).keep ? 1 : 0), 0);
+  const pickedCount = pages.reduce((n, _, i) => n + (marks(i).picked ? 1 : 0), 0);
   const [turn, setTurn] = useState<{ id: number; src: string; forward: boolean; ms: number } | null>(null);
   const lastTurn = useRef(0);
   const endRef = useRef<HTMLDivElement>(null);
@@ -1534,7 +1615,7 @@ function AlbumPages({ pages, marks, picking, error, children }: { pages: FindWor
   };
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.metaKey || e.ctrlKey || e.altKey || e.shiftKey || isTypingTarget(e.target)) return;
+      if (e.metaKey || e.ctrlKey || e.altKey || e.shiftKey || isTypingTarget(e.target) || keysElsewhere()) return;
       const k = e.key;
       // (Not while a series' pages are chosen: that is done on all of them, whatever was last chosen.)
       if (k.toLowerCase() === "g") return void (e.preventDefault(), !picking && setGrid(!grid));
@@ -1545,7 +1626,7 @@ function AlbumPages({ pages, marks, picking, error, children }: { pages: FindWor
       else if (k === back) go(at - 1);
       else if (k === "Home") go(0);
       else if (k === "End") go(pages.length - 1);
-      else if (k.toLowerCase() === "p" && !end) marks(at).onToggle();
+      else if (k.toLowerCase() === "p" && !end && !picking) marks(at).onPick();
       else return;
       e.preventDefault();
     };
@@ -1644,6 +1725,15 @@ function AlbumPages({ pages, marks, picking, error, children }: { pages: FindWor
       </div>
       )}
       {error && <div className="find-note find-error">{error}</div>}
+      {/* With only the page showing (H), where the reading is and picking the page stay in a corner. */}
+      {!grid && !end && (
+        <div className="find-reader-corner">
+          <span className="mono small">
+            {at + 1} / {pages.length}
+          </span>
+          {!picking && <PickPage marks={marks(at)} picked={pickedCount} />}
+        </div>
+      )}
       <div className="find-reader-bar">
         {!grid && (
           <button className="btn sm ghost" onClick={() => setRtl(!rtl)} title="Which way its pages read">
@@ -1654,6 +1744,7 @@ function AlbumPages({ pages, marks, picking, error, children }: { pages: FindWor
           {grid ? <BookOpen /> : <SquaresFour />} {grid ? "Read" : "All pages"}
         </button>
         <span className="mono small">{grid ? `${pages.length} pages${keptCount < pages.length ? `, ${keptCount} kept` : ""}` : end ? "End" : `${at + 1} / ${pages.length}`}</span>
+        {!grid && !end && !picking && <PickPage marks={marks(at)} picked={pickedCount} />}
         {grid ? (
           <span className="faint small find-grid-hint">{picking ? `${IS_MOBILE ? "Tap" : "Click"} the pages of the series` : `${IS_MOBILE ? "Tap" : "Click"} a number to keep or leave out that page, a page to read from it`}</span>
         ) : IS_MOBILE ? (
@@ -1661,7 +1752,7 @@ function AlbumPages({ pages, marks, picking, error, children }: { pages: FindWor
             <CornersOut /> Only the page
           </button>
         ) : (
-          <span className="faint small">{rtl ? "← next · → back" : "→ next · ← back"} · P keeps or leaves out this page · ⇧ another work · G all pages · H only the page</span>
+          <span className="faint small">{rtl ? "← next · → back" : "→ next · ← back"} · ⇧ another work · G all pages · H only the page</span>
         )}
       </div>
       {!grid && (
@@ -1688,7 +1779,7 @@ function StripPage({ thumb, index, on, marks, onOpen, root, margin = "0px 400px"
   }, [seen, root, margin]);
   const img = useFindImage(pluginId, thumb, seen);
   return (
-    <div ref={box} data-page={index} className={`find-strip-page ${on ? "on" : ""} ${marks.keep ? "" : "left-out"} ${marks.chosen ? "chosen" : ""}`}>
+    <div ref={box} data-page={index} className={`find-strip-page ${on ? "on" : ""} ${marks.keep ? "" : "left-out"} ${marks.chosen ? "chosen" : ""}`} onContextMenu={marks.picking ? undefined : marks.onMenu}>
       <button className="find-strip-pic" onClick={marks.picking ? marks.onChoose : onOpen} title={marks.picking ? `Page ${index + 1}: ${marks.chosen ? "not in" : "in"} the series` : `Page ${index + 1}`}>
         {img.src ? <img src={img.src} alt="" draggable={false} /> : <span className="find-ph" />}
       </button>
@@ -1698,12 +1789,27 @@ function StripPage({ thumb, index, on, marks, onOpen, root, margin = "0px 400px"
   );
 }
 
-/** A page's tick: kept (the default) or left out. */
+/** A page's tick: kept (the default) or left out; ⌥-click keeps it alone. */
 function KeepTick({ index, marks }: { index: number; marks: PageMarks }) {
   return (
-    <button className={`find-page-keep ${marks.keep ? "on" : ""}`} onClick={marks.onToggle} title={marks.keep ? `Leave page ${index + 1} out` : `Keep page ${index + 1}`}>
+    <button
+      className={`find-page-keep ${marks.keep ? "on" : ""}`}
+      onClick={(e) => (e.altKey ? marks.onOnly() : marks.onToggle())}
+      title={`${marks.keep ? `Leave page ${index + 1} out` : `Keep page ${index + 1}`} (⌥-click: only this page; right-click for more)`}
+    >
       {marks.keep ? <Check /> : null}
       <span className="mono">{index + 1}</span>
+    </button>
+  );
+}
+
+/** Picking the page being read to come in (P): picked, the work brings in only the pages picked. */
+function PickPage({ marks, picked }: { marks: PageMarks; picked: number }) {
+  return (
+    <button className={`btn sm ${marks.picked ? "active" : "ghost"} find-pick-page`} onClick={marks.onPick} title={marks.picked ? "Picked: only the pages picked come in. Click to take this one out (P)" : picked ? "Pick this page too (P)" : "Pick this page: only the pages picked come in (P)"}>
+      {marks.picked ? <Check /> : <Plus />} {marks.picked ? "Picked" : "Pick page"}
+      {picked > 0 && <span className="mono">{picked}</span>}
+      <kbd className="kbd">P</kbd>
     </button>
   );
 }
@@ -1724,7 +1830,7 @@ function PreviewPage({ url, thumb, page }: { url: string; thumb: string | null; 
   const small = useFindImage(pluginId, thumb, !big.src);
   const src = big.src ?? small.src;
   return (
-    <div className={`find-preview-page ${page && !page.keep ? "left-out" : ""} ${page?.chosen ? "chosen" : ""} ${page?.picking ? "choosing" : ""}`} onClick={page?.picking ? page.onChoose : undefined}>
+    <div className={`find-preview-page ${page && !page.keep ? "left-out" : ""} ${page?.chosen ? "chosen" : ""} ${page?.picking ? "choosing" : ""}`} onClick={page?.picking ? page.onChoose : undefined} onContextMenu={page && !page.picking ? page.onMenu : undefined}>
       {src ? <img src={src} alt="" draggable={false} /> : <span className="find-ph" />}
       {page && !page.picking && <KeepTick index={page.index} marks={page} />}
       {page && <SeriesMark marks={page} />}
@@ -1948,8 +2054,20 @@ function CheckPopover({ at, onClose }: { at: CheckAt; onClose: () => void }) {
 /* ---------- the picks ---------- */
 
 /** Importing from the basket: what is chosen of it, and bringing that in. */
-function PickBar({ shown }: { shown: FindItem[] }) {
-  const f = useFind(useShallow((s) => ({ picks: s.picks, pulling: s.pulling, clearPicks: s.clearPicks, pull: s.pull, baskets: s.baskets, pluginId: s.pluginId, inBasket: s.view.section === BASKET })));
+/** The whole basket chosen to import (⌘A): in its head, so it is there before anything is chosen. */
+function ChooseAll({ shown }: { shown: FindItem[] }) {
+  const picks = useFind((s) => s.picks);
+  const pulling = useFind((s) => s.pulling);
+  if (shown.every((it) => picks.some((p) => p.id === it.id))) return null;
+  return (
+    <button className="btn sm ghost" onClick={() => useFind.setState({ picks: [...shown] })} disabled={pulling} title="Choose all of the basket to import (⌘A)">
+      <Checks /> Choose all
+    </button>
+  );
+}
+
+function PickBar() {
+  const f = useFind(useShallow((s) => ({ picks: s.picks, pulling: s.pulling, clearPicks: s.clearPicks, pull: s.pull, baskets: s.baskets, pluginId: s.pluginId })));
   const basket = (f.baskets[f.pluginId!] ?? []) as BasketItem[];
   const finder = useFinders((s) => s.finders[f.pluginId!]);
   // What comes in: a work as an album (on an album platform with no page left out: whole, however
@@ -1969,7 +2087,6 @@ function PickBar({ shown }: { shown: FindItem[] }) {
       if (as === "singles") series += entry?.series?.length ?? 0;
     }
   }
-  const all = f.inBasket && shown.length > 0 && shown.every((it) => f.picks.some((p) => p.id === it.id));
   return (
     <div className="find-pickbar panel">
       <span className="find-pick-count">
@@ -1979,11 +2096,6 @@ function PickBar({ shown }: { shown: FindItem[] }) {
         <span className="dim small">{[albums ? `${albums} as album${albums === 1 ? "" : "s"}` : "", series ? `${series} series` : "", files ? `${files} single picture${files === 1 ? "" : "s"}` : ""].filter(Boolean).join(", ")}</span>
       </span>
       <span className="grow" />
-      {f.inBasket && !all && (
-        <button className="btn ghost" onClick={() => useFind.setState({ picks: [...shown] })} disabled={f.pulling} title="Choose all of the basket (⌘A)">
-          <span className="find-pick-verb">Choose </span>all
-        </button>
-      )}
       {f.picks.length > 0 && (
         <button className="btn ghost" onClick={f.clearPicks} disabled={f.pulling}>
           <span className="find-pick-verb">Choose </span>none

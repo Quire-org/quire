@@ -4,6 +4,7 @@ import { useDupes } from "../dupesStore";
 import { IS_MOBILE } from "../lib/platform";
 import { useStore } from "../store";
 import { lookForSeries, useSuggestedSeries } from "../seriesStore";
+import { useBurstOf } from "../burstsStore";
 import { Mini } from "./Thumb";
 
 /**
@@ -19,6 +20,8 @@ export function SeriesStrip() {
   const unsorted = useStore((s) => s.unsorted);
   const current = useStore((s) => s.queue[s.index]);
   const others = useSuggestedSeries(sorting ? current : undefined, queue);
+  // A shot of a burst is chosen from (BurstStrip), not offered as a series too.
+  const burst = useBurstOf(sorting ? current : undefined, queue);
   const [left, setLeft] = useState<Set<string>>(new Set());
   useEffect(() => setLeft(new Set()), [current?.key]);
   // What waits in Sort is looked at once (new pictures as they come). A phone or tablet doesn't look:
@@ -28,7 +31,7 @@ export function SeriesStrip() {
     if (IS_MOBILE) void useDupes.getState().loadCache();
     else void lookForSeries(unsorted);
   }, [sorting, unsorted]);
-  if (!sorting || !current || !root || !others.length) return null;
+  if (!sorting || !current || !root || !others.length || burst) return null;
   const byKey = new Map(queue.map((q) => [q.key, q]));
   const picked = others.filter((k) => !left.has(k));
   const keep = () => {

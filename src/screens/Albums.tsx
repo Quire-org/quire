@@ -21,14 +21,14 @@ import { OptionRow } from "../components/OptionRow";
 import { PluginIcon } from "../components/PluginButtons";
 import { usePlugins } from "../plugins/store";
 import { clickButton } from "../plugins/host";
+import { keyAt } from "../lib/moves";
 import { albumPages, eachOnce, followMoves, originalOf, useStore, type AlbumFilters } from "../store";
 import { revertAll, useVersions } from "../versionsStore";
 import { useScrollMemory } from "../lib/scrollMemory";
-import { useRef as useScrollRef } from "react";
-import { api, mediaUrl, rawPreviewUrl, canThumb, storedPath, thumbUrl } from "../lib/api";
+import { api, mediaUrl, rawPreviewUrl, canThumb, thumbUrl } from "../lib/api";
 import { notForAlbums, pickLibraryFolder } from "../components/FolderBrowser";
 import { videoPoster } from "../lib/poster";
-import { dialogOpen, isTypingTarget } from "../lib/hotkeys";
+import { dialogOpen, isControlTarget, isTypingTarget } from "../lib/hotkeys";
 import { formatBytes, formatDate, shuffled, naturalCompare } from "../lib/format";
 import type { Album, AlbumRename, ItemSource, MediaItem } from "../lib/types";
 import { versionPairs, type PageLooks } from "../lib/versions";
@@ -52,11 +52,6 @@ const CARD_H = 320;
 /** Rows rendered above and below the view, so a scroll by a little never shows a gap. */
 const OVERSCAN = 2;
 
-/** Album folders: rated, categorised and opened as a whole. */
-/**
- * An album's language, in its right-click menu; with a translated version, that one's too (it has no
- * card of its own to set it on): read live, so a pick shows at once.
- */
 /** Plugins' buttons for an album, as entries of its right-click menu (a separator before them). */
 function pluginItems(a: Album): MenuItem[] {
   const buttons = usePlugins.getState().buttons.filter((b) => b.location === "album.card");
@@ -79,6 +74,10 @@ function pluginItems(a: Album): MenuItem[] {
 /** How sure the tagger must be that a PDF's pages are a comic for it to be offered as one first. */
 const COMIC_SURE = 0.5;
 
+/**
+ * An album's language, in its right-click menu; with a translated version, that one's too (it has no
+ * card of its own to set it on): read live, so a pick shows at once.
+ */
 export function LanguageRows({ album, translation, onPick }: { album: string; translation?: string; onPick: (key: string, code: string | null) => void }) {
   const langs = useStore((x) => x.library?.albumLanguages);
   const albums = useStore((x) => x.albums);
@@ -104,9 +103,10 @@ export function LanguageRows({ album, translation, onPick }: { album: string; tr
   );
 }
 
+/** Album folders: rated, categorised and opened as a whole. */
 export function Albums() {
   const s = useStore(useShallow((x) => ({ addAlbumRoot: x.addAlbumRoot, albumFilters: x.albumFilters, albumRenamePlan: x.albumRenamePlan, albums: x.albums, albumsLoaded: x.albumsLoaded, allItems: x.allItems, applyAlbumRenames: x.applyAlbumRenames, backupOpen: x.backupOpen, busy: x.busy, driveOpen: x.driveOpen, library: x.library, loadAlbums: x.loadAlbums, loadAll: x.loadAll, openAlbum: x.openAlbum, openAlbums_Slideshow: x.openAlbums_Slideshow, openBrowse: x.openBrowse, openDupes: x.openDupes, openFiles: x.openFiles, openSortQueue: x.openSortQueue, openTags: x.openTags, pluginsOpen: x.pluginsOpen, removeAlbumRoot: x.removeAlbumRoot, root: x.root, saveLibrary: x.saveLibrary, set: x.set, setAlbumFilters: x.setAlbumFilters, setAutoDecodeAlbumNames: x.setAutoDecodeAlbumNames, setTranslation: x.setTranslation, settingsOpen: x.settingsOpen, sideCollapsed: x.sideCollapsed, toast: x.toast, toggleChrome: x.toggleChrome, trashOpen: x.trashOpen, vaultOpen: x.vaultOpen })));
-  const mainRef = useScrollRef<HTMLElement>(null);
+  const mainRef = useRef<HTMLElement>(null);
   useScrollMemory("albums", mainRef, true);
   const roots = s.library?.albumRoots ?? [];
   const albumRatings = s.library?.albumRatings ?? {};
@@ -192,8 +192,8 @@ export function Albums() {
       if (!moved) return void s.toast(`Stopped: ${a.name} stays where it was`, "warn");
       // The album's rating, tags, language, cover and translation link go with it into the trash, and
       // where it came from is noted, so Restore brings the album back whole.
-      const trashKey = storedPath(s.root, moved);
-      followMoves([[a.key, trashKey]]);
+      const trashKey = keyAt(s.root, moved);
+      followMoves([[a.key, trashKey]], false, true);
       const lib = useStore.getState().library!;
       useStore.setState({ library: { ...lib, trashFrom: { ...(lib.trashFrom ?? {}), [trashKey]: a.key } } });
       void useStore.getState().saveLibrary();
@@ -443,6 +443,8 @@ export function Albums() {
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (isTypingTarget(e.target) || dialogOpen() || s.settingsOpen || s.trashOpen || s.driveOpen || s.backupOpen || s.vaultOpen || s.pluginsOpen) return;
+      // ⌘, Ctrl and Alt with a key are the system's (⌘A, ⌘S…), not Albums' own keys.
+      if (e.metaKey || e.ctrlKey || e.altKey) return;
       const key = e.key.toLowerCase();
       if (key === "escape" || key === "a") s.openSortQueue();
       if (key === "b") s.openBrowse();
@@ -455,7 +457,8 @@ export function Albums() {
       if (key === "w") useStore.getState().openArtists();
       if (key === "h") s.toggleChrome();
       if (key === "s") toggleRandom();
-      if (key === "enter" && albums.length) void s.openAlbums_Slideshow(albums);
+      // Enter on a focused button is that button's; held down, it starts nothing more.
+      if (key === "enter" && albums.length && !e.repeat && !isControlTarget(e.target)) void s.openAlbums_Slideshow(albums);
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
@@ -473,16 +476,24 @@ export function Albums() {
   // Albums whose pages were all tried: one still not looked at there can't be read.
   const [tried, setTried] = useState<ReadonlySet<string>>(new Set());
   const [sources, translations, languages, notVersions] = [s.library?.sources, s.library?.albumTranslations, s.library?.albumLanguages, s.library?.albumNotVersions];
-  const maybe = useMemo(() => {
-    const none = { pairs: [], unseen: [], pages: new Map<string, MediaItem[]>() };
-    if (!sources) return none;
+  // Each album's pictures and where it came from: once for the items, not again at every look step.
+  const albumPagesBy = useMemo(() => {
     const sourceOf = new Map<string, ItemSource>();
     const pages = new Map<string, MediaItem[]>();
+    if (!sources) return { sourceOf, pages };
     for (const it of s.allItems) {
       if (!it.albumKey) continue;
       if (sources[it.key] && !sourceOf.has(it.albumKey)) sourceOf.set(it.albumKey, sources[it.key]);
-      if (it.kind !== "video") pages.set(it.albumKey, [...(pages.get(it.albumKey) ?? []), it]);
+      if (it.kind === "video") continue;
+      const list = pages.get(it.albumKey);
+      if (list) list.push(it);
+      else pages.set(it.albumKey, [it]);
     }
+    return { sourceOf, pages };
+  }, [s.allItems, sources]);
+  const maybe = useMemo(() => {
+    const { sourceOf, pages } = albumPagesBy;
+    const none = { pairs: [], unseen: [], pages };
     if (!sourceOf.size) return none;
     const looks = (album: string): PageLooks[] =>
       (pages.get(album) ?? []).map((it) => {
@@ -493,15 +504,17 @@ export function Albums() {
     return { ...versionPairs(s.albums, (k) => sourceOf.get(k), (k) => languages?.[k], linked, new Set(notVersions ?? []), looks), pages };
     // `looked`: the cache is filled in place as pages are looked at.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [s.albums, s.allItems, sources, translations, languages, notVersions, sigs, looked, tried]);
+  }, [s.albums, albumPagesBy, translations, languages, notVersions, sigs, looked, tried]);
   const versions = maybe.pairs;
-  // Pages not looked at yet are, in Activity; the pairs among them are offered after.
+  // Pages not looked at yet are, in Activity; the pairs among them are offered after. Stopped there,
+  // it doesn't start again until Albums is opened again.
+  const lookStopped = useRef(false);
   useEffect(() => {
-    if (!maybe.unseen.length || scanning) return;
+    if (!maybe.unseen.length || scanning || lookStopped.current) return;
     const albumsToSee = maybe.unseen;
     void lookAt(
       albumsToSee.flatMap((k) => maybe.pages.get(k) ?? []),
-      { title: `Looking at ${albumsToSee.length} albums that may be one work in two languages`, source: "Albums" },
+      { title: `Looking at ${albumsToSee.length} albums that may be one work in two languages`, source: "Albums", onStop: () => (lookStopped.current = true) },
     ).then((all) => all && setTried((t) => new Set([...t, ...albumsToSee])));
   }, [maybe, scanning]);
   const [reviewing, setReviewing] = useState(false);
@@ -510,6 +523,10 @@ export function Albums() {
   }, [versions.length]);
   const chip = (active: boolean) => `btn sm ${active ? "active" : ""}`;
   const totalBytes = albums.reduce((a, b) => a + b.bytes, 0);
+  // Counted as the cards are: a translated version is one album with its original (eachOnce reads
+  // the library's albumTranslations).
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  const allAlbums = useMemo(() => eachOnce(s.albums).length, [s.albums, s.library?.albumTranslations]);
 
   // The filters, as every screen shows them: a section each in the panel, chips for what is on.
   const filtersOff: Partial<AlbumFilters> = { rootSel: "all", kind: "all", minRating: 0, unratedOnly: false, tags: [], tagsMode: "or", tagsOut: [], tagsOutMode: "or", artists: [], people: [] };
@@ -599,7 +616,7 @@ export function Albums() {
       <main className="browse-main" ref={mainRef}>
         <div className="browse-head">
           <span className="mono dim">
-            {albums.length} of {s.albums.length} albums · {formatBytes(totalBytes)}
+            {albums.length} of {allAlbums} albums · {formatBytes(totalBytes)}
           </span>
         </div>
         {versions.length > 0 && (

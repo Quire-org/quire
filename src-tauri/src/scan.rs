@@ -4,7 +4,8 @@
 use crate::jobs::{control, in_batches};
 use crate::library::{self, resolve, LibraryPlaces};
 use crate::media::{self, MediaItem};
-use crate::{blocking, listing, ops, pdf, versions, with_ctx, with_ctx_read, VS, VaultLock};
+use crate::vaultcmds::VaultProgress;
+use crate::{blocking, files, listing, ops, pdf, versions, with_ctx, with_ctx_read, VS, VaultLock};
 use serde::Serialize;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -47,13 +48,14 @@ pub(crate) async fn scan_all(vs: VS<'_>, root: String, library: LibraryPlaces, i
         }
         let targets: Vec<(String, PathBuf)> = library.targets.iter().map(|t| (t.id.clone(), resolve(&root, &t.path))).collect();
         let album_roots = library.album_root_paths(&root);
+        // The sort targets kept outside the library's folder, and its album folders there when albums
+        // are asked for: each walked once (one inside another is walked with it).
+        let outside = outside_places(&root, targets.iter().map(|(_, d)| d).chain(album_roots.iter().filter(|_| include_albums)));
         let (mut items, mut unread) = listing::noting(|| {
             with_ctx_read(&vs, &root, |ctx| {
                 let mut items = ctx.scan(&root, &exclude);
-                for (_, dir) in &targets {
-                    if !dir.starts_with(&root) && dir.is_dir() {
-                        items.extend(ctx.scan(dir, &exclude));
-                    }
+                for dir in &outside {
+                    items.extend(ctx.scan(dir, &exclude));
                 }
                 items
             })
@@ -76,6 +78,19 @@ pub(crate) async fn scan_all(vs: VS<'_>, root: String, library: LibraryPlaces, i
         Ok(items)
     })
     .await
+}
+
+/// Folders outside the library's own that are there to walk, each once: one inside another (or named
+/// twice) is left to the walk of the outer one.
+fn outside_places<'a>(root: &Path, dirs: impl Iterator<Item = &'a PathBuf>) -> Vec<PathBuf> {
+    let dirs: Vec<PathBuf> = dirs.filter(|d| !d.starts_with(root) && d.is_dir()).map(|d| library::lexical(d)).collect();
+    let mut out: Vec<PathBuf> = Vec::new();
+    for d in &dirs {
+        if !dirs.iter().any(|o| o != d && d.starts_with(o)) && !out.contains(d) {
+            out.push(d.clone());
+        }
+    }
+    out
 }
 
 /// The folders the last full scan of each library (`scan_all`) couldn't read or reach: root → their
@@ -184,10 +199,11 @@ pub(crate) async fn trash_info(vs: VS<'_>, root: String, library: LibraryPlaces)
     .await
 }
 
-/// The trash emptied for good, as an Activity job (`job`: Pause and Stop reach it between files). Gives
-/// back how many files went: when stopped, those deleted so far (the rest stay in the trash).
+/// The trash emptied for good, as an Activity job (`job`: Pause and Stop reach it between files;
+/// `on_progress`: how many have gone). Gives back how many files went: when stopped, those deleted
+/// so far (the rest stay in the trash).
 #[tauri::command]
-pub(crate) async fn empty_trash(vs: VS<'_>, root: String, library: LibraryPlaces, job: Option<String>) -> Result<usize, String> {
+pub(crate) async fn empty_trash(vs: VS<'_>, root: String, library: LibraryPlaces, job: Option<String>, on_progress: tauri::ipc::Channel<VaultProgress>) -> Result<usize, String> {
     let vs = vs.share();
     blocking(move || {
         let (_job, ctl) = control(job.as_deref(), "Emptying the trash", "Trash");
@@ -198,6 +214,8 @@ pub(crate) async fn empty_trash(vs: VS<'_>, root: String, library: LibraryPlaces
         let (files, links) = with_ctx_read(&vs, &root, |ctx| Ok::<_, String>((ctx.list_files(&trash, &[]), versions::load(ctx)?)))?;
         // Versions among them take the originals kept for them along.
         let mut gone: Vec<String> = Vec::new();
+        let mut say = files::told(on_progress, &root);
+        say(0, files.len(), &trash);
         let done = in_batches(&vs, &root, &ctl, &files, |ctx, f| {
             if versions::could_be_version(&links, f.size)
                 && let Ok(fp) = ctx.fingerprint(&f.path)
@@ -205,7 +223,7 @@ pub(crate) async fn empty_trash(vs: VS<'_>, root: String, library: LibraryPlaces
                 gone.push(fp);
             }
             ctx.remove(&f.path)
-        }, |_| {});
+        }, |n| say(n, files.len(), &files[n - 1].path));
         with_ctx(&vs, &root, |ctx| {
             if done == Ok(files.len()) {
                 // The folders deleted with them, kept in a vault by a hidden file each.
@@ -221,4 +239,24 @@ pub(crate) async fn empty_trash(vs: VS<'_>, root: String, library: LibraryPlaces
         done
     })
     .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn places_kept_outside_are_walked_each_once() {
+        let base = std::env::temp_dir().join(format!("ms-outside-places-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let root = base.join("lib");
+        for d in ["lib/Inside", "Targets/Keep", "Albums", "Comics"] {
+            std::fs::create_dir_all(base.join(d)).unwrap();
+        }
+        let dirs = [root.join("Inside"), base.join("Targets/Keep"), base.join("Targets"), base.join("Albums"), base.join("Albums"), base.join("Comics/../Comics"), base.join("Gone")];
+        // Inside the library: its own walk. A target inside another: with it. Named twice, or a drive
+        // not there: once, or not at all.
+        assert_eq!(outside_places(&root, dirs.iter()), vec![base.join("Targets"), base.join("Albums"), base.join("Comics")]);
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }

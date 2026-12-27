@@ -405,10 +405,25 @@ fn exchange(app: &AppHandle, state: &EngineState, ctl: &crate::jobctl::Control, 
             "run" => PAGE,
             _ => QUICK,
         };
-        rx.recv_timeout(patience).map_err(|_| {
-            stop(state);
-            format!("{UNREACHABLE}did not answer in {} minutes, so it was restarted", patience.as_secs() / 60)
-        })?
+        let asked = Instant::now();
+        loop {
+            match rx.recv_timeout(Duration::from_millis(100)) {
+                Ok(answer) => break answer,
+                Err(mpsc::RecvTimeoutError::Disconnected) => break Err(format!("{UNREACHABLE}stopped")),
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+            }
+            // A plugin's pipeline stopped (its job's Stop): the request in the engine is this one, as
+            // this holds the turn, so the engine is ended in the middle of it and nobody else's work
+            // with it. The app's own requests finish what they started.
+            if kind == "run" && ctl.stopped() {
+                cancel(state);
+                break Err("stopped".into());
+            }
+            if asked.elapsed() >= patience {
+                stop(state);
+                break Err(format!("{UNREACHABLE}did not answer in {} minutes, so it was restarted", patience.as_secs() / 60));
+            }
+        }
     })();
     let done = answer?;
     *state.last_used.lock().unwrap_or_else(|p| p.into_inner()) = Some(Instant::now());
@@ -607,9 +622,9 @@ pub fn stop(state: &EngineState) {
     }
 }
 
-/// The serving engine ended now, in the middle of whatever it runs (a plugin's pipeline, say): who
-/// waits on it hears "stopped", and the next request starts it afresh.
-pub fn cancel(state: &EngineState) {
+/// The serving engine ended now, in the middle of whatever it runs: who waits on it hears "stopped",
+/// and the next request starts it afresh.
+fn cancel(state: &EngineState) {
     if let Some(mut run) = state.running.lock().unwrap_or_else(|p| p.into_inner()).take() {
         crate::jobctl::end_child(&mut run.child);
     }

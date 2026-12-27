@@ -581,6 +581,9 @@ fn http_get(url: &str, accept: Option<&str>, token: Option<&str>) -> Result<Vec<
     }
     let resp = req.send().map_err(|e| format!("could not reach GitHub: {e}"))?;
     let status = resp.status().as_u16();
+    if status == 401 && token.is_some() {
+        return Err(crate::github::SIGN_IN_AGAIN.into());
+    }
     if status == 404 {
         return Err("not found on GitHub. Check the link; for a private repository, sign in to GitHub first (Settings → Plugins).".into());
     }
@@ -597,10 +600,7 @@ fn http_get(url: &str, accept: Option<&str>, token: Option<&str>) -> Result<Vec<
 /// as the user signed in, for a private repository.
 fn gh_get(url: &str, accept: Option<&str>) -> Result<Vec<u8>, String> {
     match http_get(url, accept, None) {
-        Err(e) if e.starts_with("not found") => match crate::github::token() {
-            Some(token) => http_get(url, accept, Some(&token)),
-            None => Err(e),
-        },
+        Err(e) if e.starts_with("not found") => crate::github::signed_in(|token| http_get(url, accept, Some(token))).unwrap_or(Err(e)),
         other => other,
     }
 }
@@ -637,9 +637,12 @@ impl Registry {
         let url = format!("{}/{}/{}/{}/{}plugin.json", self.gh.raw, r.owner, r.repo, commit, sub);
         // raw.githubusercontent.com is for public files: a private repository's comes from the API.
         let bytes = http_get(&url, None, None)
-            .or_else(|e| match (e.starts_with("not found"), crate::github::token()) {
-                (true, Some(token)) => http_get(&format!("{}/repos/{}/{}/contents/{}plugin.json?ref={}", self.gh.api, r.owner, r.repo, sub, commit), Some("application/vnd.github.raw+json"), Some(&token)),
-                _ => Err(e),
+            .or_else(|e| {
+                if !e.starts_with("not found") {
+                    return Err(e);
+                }
+                let url = format!("{}/repos/{}/{}/contents/{}plugin.json?ref={}", self.gh.api, r.owner, r.repo, sub, commit);
+                crate::github::signed_in(|token| http_get(&url, Some("application/vnd.github.raw+json"), Some(token))).unwrap_or(Err(e))
             })
             .map_err(|e| if e.starts_with("not found") { format!("no plugin.json in {}", r.url()) } else { e })?;
         let m: Manifest = serde_json::from_slice(&bytes).map_err(|e| format!("plugin.json: {e}"))?;
@@ -1194,6 +1197,43 @@ pub const SDK_JS: &str = include_str!("../../src/plugins/sdk.js");
 pub fn frame_csp(id: &str) -> String {
     let own = format!("msplugin://localhost/{id}/ http://msplugin.localhost/{id}/");
     format!("default-src 'none'; script-src {own}; style-src 'unsafe-inline' {own}; img-src data: blob: {own}; font-src data: {own}; worker-src blob:; connect-src 'none'; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'")
+}
+
+/// WebRTC's peer connections turned off in one of the app's own pages, where the plugins' frames run:
+/// they reach the network around the frames' policy (`frame_csp`), and the SDK's taking them away
+/// doesn't hold for a blank frame a plugin makes inside its own. Off for the whole page, frames in
+/// it included, from the next frame made: in WebKit (macOS, iOS) through its preferences' switch for
+/// it, which isn't public, so a system without it is passed by (and says so). WebKitGTK (Linux) has
+/// them off unless turned on, which wry doesn't do. WebView2 (Windows) has no such switch: there the
+/// SDK's removal is all there is (docs/plugins.md).
+pub fn no_peer_connections<R: tauri::Runtime>(webview: &tauri::Webview<R>) {
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    let _ = webview.with_webview(|w| {
+        use objc2::runtime::{AnyObject, Bool};
+        use objc2::{msg_send, sel};
+        objc2::rc::autoreleasepool(|_| {
+            // SAFETY: `inner` is the page's WKWebView, alive while this runs on the main thread (where
+            // `with_webview` runs it). `configuration` and `preferences` are WKWebView's and
+            // WKWebViewConfiguration's own getters, each giving an object or nil (checked); the copy
+            // `configuration` gives shares the page's preferences. The switch's setter is sent only when
+            // the object answers to it, with the one BOOL it takes.
+            unsafe {
+                let Some(view) = (w.inner() as *mut AnyObject).as_ref() else { return };
+                let config: *mut AnyObject = msg_send![view, configuration];
+                let Some(config) = config.as_ref() else { return };
+                let prefs: *mut AnyObject = msg_send![config, preferences];
+                let Some(prefs) = prefs.as_ref() else { return };
+                let can: Bool = msg_send![prefs, respondsToSelector: sel!(_setPeerConnectionEnabled:)];
+                if can.as_bool() {
+                    let _: () = msg_send![prefs, _setPeerConnectionEnabled: Bool::NO];
+                } else {
+                    eprintln!("[plugins] this system's web view has no switch for WebRTC: only the SDK takes it from plugins");
+                }
+            }
+        });
+    });
+    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+    let _ = webview;
 }
 
 pub fn mime_for(path: &str) -> &'static str {

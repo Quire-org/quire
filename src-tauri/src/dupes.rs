@@ -24,6 +24,9 @@ pub struct ImageHash {
     #[serde(default)]
     pub quads: Vec<String>,
     pub dhash: String,
+    /// How much of the picture is in each colour (see `colours`): two frames of a burst share them
+    /// even when the subject moved or each was cropped its own way, which the pHash doesn't forgive.
+    pub colour: String,
     pub width: u32,
     pub height: u32,
 }
@@ -132,7 +135,40 @@ fn hash_image(img: &DynamicImage) -> ImageHash {
     let img = if width.max(height) > 256 { img.resize(256, 256, FilterType::Triangle) } else { img.clone() };
     let (w, h) = (img.width(), img.height());
     let quads = [(0, 0), (w / 2, 0), (0, h / 2), (w / 2, h / 2)].iter().map(|&(x, y)| format!("{:016x}", phash(&img.crop_imm(x, y, w - w / 2, h - h / 2)))).collect();
-    ImageHash { phash: format!("{:016x}", phash(&img)), quads, dhash: format!("{:016x}", dhash(&img)), width, height }
+    ImageHash { phash: format!("{:016x}", phash(&img)), quads, dhash: format!("{:016x}", dhash(&img)), colour: colours(&img), width, height }
+}
+
+/// Bins of the colour signature: hues, then saturations, then brightnesses.
+const HUES: usize = 8;
+const SATS: usize = 3;
+const VALS: usize = 3;
+
+/// The colour signature: the share of the picture in each of 8 hues × 3 saturations × 3 brightnesses,
+/// one hex digit a bin (the square root of its share, 0 to 15, so small shares still count). The
+/// webview's fallback (`colourOf` in lib/dupes.ts) makes the same.
+fn colours(img: &DynamicImage) -> String {
+    let rgb = img.to_rgb8();
+    let mut bins = [0u64; HUES * SATS * VALS];
+    for p in rgb.pixels() {
+        let [r, g, b] = p.0;
+        let (max, min) = (r.max(g).max(b) as i32, r.min(g).min(b) as i32);
+        let span = max - min;
+        let hue = if span == 0 {
+            0.0
+        } else if max == r as i32 {
+            ((g as i32 - b as i32) as f64 / span as f64).rem_euclid(6.0)
+        } else if max == g as i32 {
+            (b as i32 - r as i32) as f64 / span as f64 + 2.0
+        } else {
+            (r as i32 - g as i32) as f64 / span as f64 + 4.0
+        } / 6.0;
+        let sat = if max == 0 { 0.0 } else { span as f64 / max as f64 };
+        let val = max as f64 / 256.0;
+        let at = |x: f64, n: usize| ((x * n as f64) as usize).min(n - 1);
+        bins[at(hue, HUES) * SATS * VALS + at(sat, SATS) * VALS + at(val, VALS)] += 1;
+    }
+    let total = bins.iter().sum::<u64>().max(1) as f64;
+    bins.iter().map(|&n| format!("{:x}", ((n as f64 / total).sqrt() * 15.0).round() as u8)).collect()
 }
 
 /// pHash: 32x32 grayscale -> DCT -> top-left 8x8 (minus DC) compared to median.
@@ -228,6 +264,21 @@ mod tests {
         let d_diff = (phash(&a) ^ phash(&b)).count_ones();
         assert!(d_same <= 6, "resized copy distance {d_same}");
         assert!(d_diff > 12, "different image distance {d_diff}");
+    }
+
+    #[test]
+    fn the_colour_signature_tells_colours_apart_and_keeps_to_72_bins() {
+        let red = DynamicImage::ImageRgb8(ImageBuffer::from_pixel(40, 30, image::Rgb([200, 20, 20])));
+        let blue = DynamicImage::ImageRgb8(ImageBuffer::from_pixel(40, 30, image::Rgb([20, 20, 200])));
+        let (r, b) = (colours(&red), colours(&blue));
+        assert_eq!(r.len(), 72);
+        // All of it in one bin: that bin full, the rest empty; and not the same bin for blue.
+        assert_eq!(r.chars().filter(|&c| c == 'f').count(), 1);
+        assert_eq!(r.chars().filter(|&c| c == '0').count(), 71);
+        assert_ne!(r, b);
+        // Half red, half blue: two bins, each the square root of a half.
+        let half = DynamicImage::ImageRgb8(ImageBuffer::from_fn(40, 30, |x, _| image::Rgb(if x < 20 { [200, 20, 20] } else { [20, 20, 200] })));
+        assert_eq!(colours(&half).chars().filter(|&c| c == 'b').count(), 2);
     }
 
     #[test]

@@ -4,7 +4,8 @@ import { ActivityButton } from "../components/Activity";
 import { useShallow } from "zustand/react/shallow";
 import { useFind } from "../findStore";
 import { PlatformIcon } from "../components/PlatformIcon";
-import { useStore, originalOf, selectCurrent, selectRating, SLIDESHOW_SECONDS } from "../store";
+import { useStore, albumRun, originalOf, selectCurrent, selectRating, SLIDESHOW_SECONDS } from "../store";
+import { AlbumEnd } from "../components/AlbumEnd";
 import { VersionSwitch } from "../components/VersionSwitch";
 import { PageTurn } from "../components/PageTurn";
 import { MediaStage, SPEEDS } from "../components/MediaStage";
@@ -17,6 +18,8 @@ import { ContextMenu } from "../components/ContextMenu";
 import { PluginButtons } from "../components/PluginButtons";
 import { SeriesBadge } from "../components/SeriesBadge";
 import { SeriesStrip } from "../components/SeriesStrip";
+import { BurstStrip } from "../components/BurstStrip";
+import { burstOfNow, openBurst } from "../burstsStore";
 import { FacesButton, FacesPanel } from "../components/FacesInPicture";
 import { toggleFaceMode } from "../peopleStore";
 import type { Target } from "../lib/types";
@@ -49,7 +52,7 @@ export function Viewer() {
   const platforms = Object.values(finders);
   const findOn = useFind((f) => f.pluginId);
   const finderName = (findOn ? finders[findOn] : platforms[0])?.name;
-  const s = useStore(useShallow((x) => ({ addTarget: x.addTarget, albums: x.albums, closeViewer: x.closeViewer, viewerBack: x.viewerBack, albumsLoaded: x.albumsLoaded, backupOpen: x.backupOpen, busy: x.busy, driveOpen: x.driveOpen, editItems: x.editItems, editMode: x.editMode, fitMode: x.fitMode, helpOpen: x.helpOpen, hudHidden: x.hudHidden, immersive: x.immersive, index: x.index, infoOpen: x.infoOpen, lastTargetParent: x.lastTargetParent, library: x.library, loadAlbums: x.loadAlbums, moveCurrent: x.moveCurrent, next: x.next, openAlbums: x.openAlbums, openBrowse: x.openBrowse, openDupes: x.openDupes, openEdit: x.openEdit, openFiles: x.openFiles, openTags: x.openTags, pluginsOpen: x.pluginsOpen, showInFiles: x.showInFiles, prev: x.prev, queue: x.queue, rescan: x.rescan, root: x.root, set: x.set, setAlbumRatingByKey: x.setAlbumRatingByKey, setRating: x.setRating, setSlideshowHideUi: x.setSlideshowHideUi, setSlideshowInterval: x.setSlideshowInterval, settingsOpen: x.settingsOpen, shuffle: x.shuffle, slideshow: x.slideshow, source: x.source, surprise: x.surprise, switchTranslation: x.switchTranslation, toggleShuffle: x.toggleShuffle, toggleSlideshow: x.toggleSlideshow, trashCurrent: x.trashCurrent, trashOpen: x.trashOpen, undo: x.undo, undoStack: x.undoStack, vaultOpen: x.vaultOpen })));
+  const s = useStore(useShallow((x) => ({ addTarget: x.addTarget, albums: x.albums, closeViewer: x.closeViewer, viewerBack: x.viewerBack, albumsLoaded: x.albumsLoaded, backupOpen: x.backupOpen, busy: x.busy, driveOpen: x.driveOpen, editItems: x.editItems, editMode: x.editMode, fitMode: x.fitMode, helpOpen: x.helpOpen, hudHidden: x.hudHidden, immersive: x.immersive, index: x.index, lastTargetParent: x.lastTargetParent, library: x.library, loadAlbums: x.loadAlbums, moveCurrent: x.moveCurrent, next: x.next, openAlbums: x.openAlbums, openBrowse: x.openBrowse, openDupes: x.openDupes, openEdit: x.openEdit, openFiles: x.openFiles, openTags: x.openTags, pluginsOpen: x.pluginsOpen, showInFiles: x.showInFiles, prev: x.prev, queue: x.queue, rescan: x.rescan, root: x.root, set: x.set, setAlbumRatingByKey: x.setAlbumRatingByKey, setRating: x.setRating, setSlideshowHideUi: x.setSlideshowHideUi, setSlideshowInterval: x.setSlideshowInterval, settingsOpen: x.settingsOpen, shuffle: x.shuffle, slideshow: x.slideshow, source: x.source, surprise: x.surprise, toggleShuffle: x.toggleShuffle, toggleSlideshow: x.toggleSlideshow, trashCurrent: x.trashCurrent, trashOpen: x.trashOpen, undo: x.undo, undoStack: x.undoStack, vaultOpen: x.vaultOpen })));
   const current = useStore(selectCurrent);
   const rating = useStore(selectRating);
   const videoRef = useRef<HTMLVideoElement | null>(null);
@@ -121,15 +124,18 @@ export function Viewer() {
 
   // Slideshow: images advance after the interval, videos when they end.
   const show = s.slideshow;
+  // At an album's end the slideshow's next step says "End" first, then goes on: timed again from there.
+  const albumEnd = useStore((x) => x.albumEnd);
   const modalOpen = s.settingsOpen || s.trashOpen || s.helpOpen || s.driveOpen || s.backupOpen || s.vaultOpen || s.pluginsOpen || s.editMode;
   useEffect(() => {
     if (!show.playing || !current || modalOpen) return;
-    if (current.kind === "video") return; // handled by onEnded
+    // A video goes on when it ends (onEnded); one ending an album, once its "End" has shown.
+    if (current.kind === "video" && albumEnd !== current.key) return;
     const t = setTimeout(() => useStore.getState().next(), show.interval * 1000);
     return () => clearTimeout(t);
     // Timed from when the item came: the same one changing (rated, tagged) doesn't start its time over.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [show.playing, show.interval, current?.key, modalOpen, s.index]);
+  }, [show.playing, show.interval, current?.key, modalOpen, s.index, albumEnd]);
 
   const rate = (r: number | null) => {
     if (!current) return;
@@ -187,8 +193,8 @@ export function Viewer() {
       if (key === "escape") {
         if (st.editMode) {
           st.leaveEdit();
-        } else if (st.settingsOpen || st.trashOpen || st.helpOpen || st.infoOpen || st.driveOpen || st.backupOpen || st.vaultOpen || st.pluginsOpen) {
-          st.set({ settingsOpen: false, trashOpen: false, helpOpen: false, infoOpen: false, driveOpen: false, backupOpen: false, vaultOpen: false, pluginsOpen: false });
+        } else if (st.settingsOpen || st.trashOpen || st.helpOpen || st.driveOpen || st.backupOpen || st.vaultOpen || st.pluginsOpen) {
+          st.set({ settingsOpen: false, trashOpen: false, helpOpen: false, driveOpen: false, backupOpen: false, vaultOpen: false, pluginsOpen: false });
         } else if (usePlugins.getState().panelOpen) {
           // A plugin's panel (a tool of Edit) closes first.
           usePlugins.getState().setPanelOpen(null);
@@ -230,6 +236,14 @@ export function Viewer() {
           if (rtlNow) st.next();
           else st.prev();
           return;
+        case "home":
+        case "end": {
+          // The album's first or last page (anything else: the queue's).
+          e.preventDefault();
+          const [first, last] = albumRun(st.queue, st.index);
+          st.setIndex(key === "home" ? first : last);
+          return;
+        }
         case "o":
           usePlugins.getState().toggleOverlays();
           return;
@@ -266,7 +280,11 @@ export function Viewer() {
           st.toggleShuffle();
           return;
         case "b":
-          st.openBrowse();
+          // ⇧B: choose from the burst the picture on show is in (Sort); B: Browse.
+          if (e.shiftKey) {
+            const burst = st.source.kind === "unsorted" && cur ? burstOfNow(cur.key) : null;
+            if (burst) openBurst(burst, "sort");
+          } else st.openBrowse();
           return;
         case "d":
           st.openDupes();
@@ -344,7 +362,7 @@ export function Viewer() {
         if (cur) (cur.albumKey ? st.setAlbumRatingByKey(cur.albumKey, r) : st.setRating(cur, r));
         return;
       }
-      // An album's page is in its album folder already: no folder to sort it into (an album moves whole, in Albums).
+      // An album's page is in its album folder already: no folder to sort it into (an album moves whole, as its folder in Files).
       const target = cur?.albumKey ? undefined : st.library?.targets.find((t) => t.hotkey.toLowerCase() === key);
       if (target) {
         e.preventDefault();
@@ -396,6 +414,7 @@ export function Viewer() {
           <>
             <MediaStage item={current} videoRef={videoRef} fit={s.fitMode} loop={!show.playing} onEnded={() => show.playing && s.next()} />
             <PageTurn item={current} index={s.index} fit={s.fitMode} />
+            <AlbumEnd forward={rtl ? "←" : "→"} />
           </>
         ) : (
           <div className="fitbox">
@@ -623,6 +642,7 @@ export function Viewer() {
       </div>
 
       <SeriesStrip />
+      <BurstStrip />
       {s.editMode && current ? (
         <EditBar item={current} items={s.editItems.length ? s.editItems : [current]} videoDuration={videoDuration} />
       ) : (

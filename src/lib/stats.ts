@@ -139,6 +139,8 @@ interface Open {
   first: boolean;
   /** The summary has what its saved copy hasn't. */
   dirty: boolean;
+  /** The saved summary is a later version's: it is never saved over (the log still takes what happens). */
+  newer: boolean;
   /** This sitting's comparing: when each began (ms) → its number in the log. */
   sessions: Map<number, number>;
   /** Counts up as the comparisons change: what is worked out from them is worked out again. */
@@ -346,11 +348,12 @@ const serial = <T>(fn: () => Promise<T>): Promise<T> => {
 const useRev = create<{ rev: number }>(() => ({ rev: 0 }));
 const changed = () => useRev.setState((s) => ({ rev: s.rev + 1 }));
 
-/** A saved summary, if it is one. */
-function parsed(text: string | null | undefined): StatsDoc | null {
+/** A saved summary, if it is one this version reads; `newer`: a later version's, to leave as it is. */
+function parsed(text: string | null | undefined): StatsDoc | "newer" | null {
   if (!text) return null;
   try {
     const d = JSON.parse(text) as StatsDoc;
+    if (d && typeof d.version === "number" && d.version > 2) return "newer";
     return d && d.version === 2 && d.items && d.albums && d.days && d.through && Number.isFinite(d.next) ? d : null;
   } catch {
     return null;
@@ -365,10 +368,12 @@ function ensure(root: string): Promise<Open> {
   const id = {};
   const promise = (async () => {
     const start = (await api.statsStart(root)) ?? { text: null, open: false, months: [] };
-    const saved = parsed(start.text);
+    const read = parsed(start.text);
+    const saved = read === "newer" ? null : read;
     const doc = saved ?? fresh();
-    const o: Open = { root, doc, items: new Map(Object.entries(doc.items).map(([k, r]) => [r[0], k])), albums: new Map(Object.entries(doc.albums).map(([k, r]) => [r[0], k])), out: [], first: !start.open, dirty: false, sessions: new Map(), duelRev: 0, met: null };
-    // The last sitting ended without saving it, or there is none: each month's batches past those it has.
+    const o: Open = { root, doc, items: new Map(Object.entries(doc.items).map(([k, r]) => [r[0], k])), albums: new Map(Object.entries(doc.albums).map(([k, r]) => [r[0], k])), out: [], first: !start.open, dirty: false, newer: read === "newer", sessions: new Map(), duelRev: 0, met: null };
+    // The last sitting ended without saving it, or there is no summary this version reads (none, one that
+    // doesn't parse, a later version's): each month's batches past those it has, all of them for a fresh one.
     if (start.open || !saved)
       for (const month of [...start.months].sort()) {
         const from = doc.through[month] ?? 0;
@@ -438,7 +443,7 @@ async function checkpoint(o: Open) {
   // Until nothing waits: what happens while a batch is written is in the summary already, and has to be in the log it counts.
   do await append(o);
   while (o.out.length);
-  if (!o.dirty) return;
+  if (!o.dirty || o.newer) return;
   const text = JSON.stringify(o.doc);
   o.dirty = false;
   try {
@@ -518,7 +523,7 @@ export async function clearStats() {
     await api.statsClear(root);
     inbox = [];
     opening = null;
-    const o: Open = (open = { root, doc: fresh(), items: new Map(), albums: new Map(), out: [], first: true, dirty: false, sessions: new Map(was?.sessions), duelRev: (was?.duelRev ?? 0) + 1, met: null });
+    const o: Open = (open = { root, doc: fresh(), items: new Map(), albums: new Map(), out: [], first: true, dirty: false, newer: false, sessions: new Map(was?.sessions), duelRev: (was?.duelRev ?? 0) + 1, met: null });
     if (!duels?.pairs.length || !was) return;
     const write = (t: number, e: Logged) => (apply(o, t, e), o.out.push([t, ...e]));
     const t0 = duels.pairs[0][0];

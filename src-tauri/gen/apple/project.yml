@@ -1,6 +1,6 @@
 name: quire
 options:
-  bundleIdPrefix: app.quire
+  bundleIdPrefix: io.github.quire-org
   deploymentTarget:
     iOS: 17.0
 fileGroups: [../../src]
@@ -11,7 +11,7 @@ settingGroups:
   app:
     base:
       PRODUCT_NAME: Quire
-      PRODUCT_BUNDLE_IDENTIFIER: app.quire
+      PRODUCT_BUNDLE_IDENTIFIER: io.github.quire-org.quire
       DEVELOPMENT_TEAM: 0000000000
 targetTemplates:
   app:
@@ -57,8 +57,8 @@ targets:
           - UIInterfaceOrientationPortraitUpsideDown
           - UIInterfaceOrientationLandscapeLeft
           - UIInterfaceOrientationLandscapeRight
-        CFBundleShortVersionString: 0.1.4
-        CFBundleVersion: "0.1.4"
+        CFBundleShortVersionString: 1.2.0
+        CFBundleVersion: "1.2.0"
     entitlements:
       path: quire_iOS/quire_iOS.entitlements
     scheme:

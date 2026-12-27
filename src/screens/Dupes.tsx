@@ -3,7 +3,7 @@ import { useShallow } from "zustand/react/shallow";
 import { invoke } from "@tauri-apps/api/core";
 import { api } from "../lib/api";
 import { backendJob, childPause, wasStopped } from "../lib/jobs";
-import { SENSITIVITY, alignVideos, alikeDirectly, planExact, videoStrip, type MatchOptions } from "../lib/dupes";
+import { SENSITIVITY, alignVideos, alikeDirectly, oncePerKey, planExact, videoStrip, type MatchOptions } from "../lib/dupes";
 import { useTags, tagKeysFor } from "../tagsStore";
 import { mediaUrl } from "../lib/api";
 import { Modal } from "../components/Modal";
@@ -22,7 +22,9 @@ import { basename, formatBytes, formatDate, uid } from "../lib/format";
 import { fmtTime, versionOf, type DupeGroup, type DupeMember, type VersionHint } from "../lib/dupes";
 import type { MediaItem } from "../lib/types";
 import { Stat } from "../components/Stat";
-import { Stack } from "@phosphor-icons/react";
+import { Lightning, Stack } from "@phosphor-icons/react";
+import { Mini } from "../components/Thumb";
+import { openBurst, useBursts } from "../burstsStore";
 import { steppedJob } from "../lib/jobs";
 import { ask } from "../components/Confirm";
 
@@ -234,9 +236,11 @@ export function Dupes() {
         // A group is done whole (checked, what they carry moved, then its copies trashed): paused or stopped between groups.
         if (!(await gate.pass())) break;
         // "Exact" was said by a fingerprint of parts of each file: each is read whole against the kept one first.
-        const same = new Set(await sameBytes(p.keep.item, p.drop.map((m) => m.item)));
-        const drop = p.drop.filter((m) => same.has(m.item));
-        differ += p.drop.length - drop.length;
+        // Never the kept one itself, listed again under its own key or path: it would read the same as itself.
+        const others = oncePerKey(p.drop).filter((m) => m.item.key !== p.keep.item.key && m.item.primary !== p.keep.item.primary);
+        const same = new Set(await sameBytes(p.keep.item, others.map((m) => m.item)));
+        const drop = others.filter((m) => same.has(m.item));
+        differ += others.length - drop.length;
         done += p.drop.length - drop.length;
         // What they carry first: if a trash fails, the worst left behind is a tag on both copies.
         if ((await carryOnto(p.keep.item, drop.map((m) => m.item))).length) carried++;
@@ -255,7 +259,10 @@ export function Dupes() {
     s.toast(said.join("; "), gone === total ? "ok" : "warn");
   };
   const chip = (active: boolean) => `btn sm ${active ? "active" : ""}`;
-  const shown = useMemo(() => (d.show === "all" ? d.groups : d.groups.filter((g) => g.kind === d.show)), [d.groups, d.show]);
+  const shown = useMemo(() => (d.show === "all" ? d.groups : d.show === "bursts" ? [] : d.groups.filter((g) => g.kind === d.show)), [d.groups, d.show]);
+  // Bursts to choose from among what was scanned: the scan reads when each picture was taken.
+  const candidates = useDupes((x) => x.candidates);
+  const bursts = useBursts(candidates.length ? candidates : s.allItems);
   const wasted = useMemo(() => shown.reduce((a, g) => a + g.members.slice(1).reduce((b, m) => b + m.item.size, 0), 0), [shown]);
   const kindCount = useMemo(() => {
     const c: Record<string, number> = {};
@@ -364,11 +371,11 @@ export function Dupes() {
         })}
 
         <div className="label">Show</div>
-        <div className="chips" title="Exact: byte-for-byte copies. Similar: images that look alike. Video: same footage or clips inside longer videos.">
-          {(["all", "exact", "image", "video"] as const).map((k) => (
+        <div className="chips" title="Exact: byte-for-byte copies. Similar: images that look alike. Video: same footage or clips inside longer videos. Bursts: shots a moment apart from one camera, to choose from.">
+          {(["all", "exact", "image", "video", "bursts"] as const).map((k) => (
             <button key={k} className={chip(d.show === k)} onClick={() => d.set({ show: k })}>
-              {k === "all" ? "All" : k === "exact" ? "Exact only" : k === "image" ? "Similar" : "Video"}
-              {k !== "all" && d.groups.length > 0 && <span className="count">{kindCount[k] ?? 0}</span>}
+              {k === "all" ? "All" : k === "exact" ? "Exact only" : k === "image" ? "Similar" : k === "video" ? "Video" : "Bursts"}
+              {k === "bursts" ? bursts.length > 0 && <span className="count">{bursts.length}</span> : k !== "all" && d.groups.length > 0 && <span className="count">{kindCount[k] ?? 0}</span>}
             </button>
           ))}
         </div>
@@ -460,6 +467,9 @@ export function Dupes() {
         </button>
       </aside>
 
+      {d.show === "bursts" ? (
+        <BurstList bursts={bursts} />
+      ) : (
       <main className="browse-main">
         <div className="browse-head">
           <span className="mono dim">
@@ -494,6 +504,7 @@ export function Dupes() {
           )}
         </div>
       </main>
+      )}
       {timelineOf && (
         <Modal title="Where these videos overlap" onClose={() => setTimelineOf(null)} wide>
           <VideoTimeline g={d.groups.find((x) => x.id === timelineOf.id) ?? timelineOf} big />
@@ -501,6 +512,62 @@ export function Dupes() {
       )}
     </div>
     </div>
+  );
+}
+
+/** At most this many shots of a burst in its row; Choose shows them all. */
+const BURST_ROW = 10;
+
+/** The bursts among what was scanned, each a row of its shots with Choose (the same picker as Sort's). */
+function BurstList({ bursts }: { bursts: string[][] }) {
+  const allItems = useStore((s) => s.allItems);
+  const byKey = useMemo(() => new Map(allItems.map((i) => [i.key, i])), [allItems]);
+  const [limit, setLimit] = useState(PAGE);
+  return (
+    <main className="browse-main">
+      <div className="browse-head">
+        <span className="mono dim">
+          {bursts.length
+            ? `${bursts.length} burst${bursts.length === 1 ? "" : "s"} to choose from`
+            : "No bursts among what was scanned. A scan reads when each picture was taken; pictures whose files don't say are never one. Bursts are set in Settings → Look and reading."}
+        </span>
+      </div>
+      <div className="dupe-list">
+        {bursts.slice(0, limit).map((b) => {
+          const shots = b.map((k) => byKey.get(k)).filter((i): i is MediaItem => !!i);
+          if (shots.length < 2) return null;
+          return (
+            <section key={b[0]} className="dupe-group panel burst-row">
+              <div className="dupe-head">
+                <span className="badge accent2">
+                  <Lightning weight="fill" /> Burst
+                </span>
+                <span className="small">
+                  {shots.length} shots · <span className="dim">{basename(shots[0].dir) || "the library"}</span>
+                </span>
+                <span className="grow" />
+                <button className="btn sm primary" onClick={() => openBurst(b, "dupes")} title="Choose which shots to keep; the rest go to the trash">
+                  <Lightning /> Choose
+                </button>
+              </div>
+              <div className="burst-row-shots">
+                {shots.slice(0, BURST_ROW).map((it) => (
+                  <span key={it.key} className="series-mini" title={it.name}>
+                    <Mini item={it} size={96} />
+                  </span>
+                ))}
+                {shots.length > BURST_ROW && <span className="dim small">+{shots.length - BURST_ROW}</span>}
+              </div>
+            </section>
+          );
+        })}
+        {bursts.length > limit && (
+          <button className="btn sm ghost dupe-more" onClick={() => setLimit((n) => n + PAGE)}>
+            Show more ({bursts.length - limit} left)
+          </button>
+        )}
+      </div>
+    </main>
   );
 }
 

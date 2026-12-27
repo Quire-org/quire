@@ -11,6 +11,7 @@ const fake = vi.hoisted(() => ({
 vi.mock("../lib/api", () => ({
   api: {
     versionsLoad: vi.fn(async () => null),
+    captureInfo: vi.fn(async () => null),
     loadCache: vi.fn(async () => fake.cache),
     saveCache: vi.fn(async (_root: string, c: unknown) => {
       fake.cache = c;

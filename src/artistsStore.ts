@@ -10,7 +10,7 @@ import { create } from "zustand";
 import { api } from "./lib/api";
 import { onLibrary } from "./lib/libraryEvents";
 import { base64 } from "./lib/base64";
-import { rekeyRecord } from "./lib/moves";
+import { rekeyRecord, type Mover } from "./lib/moves";
 import { cacheValid, type ImageSig } from "./lib/dupes";
 import { likeness, LIKE_MATCH, sigOf } from "./lib/findCheck";
 import { steppedJob } from "./lib/jobs";
@@ -270,7 +270,7 @@ interface ArtistsState {
   /** Every one of these turned down at once. */
   dismissAll(list: ArtistSuggestion[]): void;
   /** Pictures moved: their artists go with them. */
-  follow(move: (key: string) => string | null): void;
+  follow(move: Mover): void;
   /** Pictures gone for good (the trash emptied). */
   /** What is known of pictures and albums gone for good: `gone` says, of an item's or album's key, whether it is one. */
   forget(gone: (key: string) => boolean): void;
@@ -373,7 +373,7 @@ export const useArtists = create<ArtistsState>((set, get) => {
       // A document that could not be read stays unread (an empty one in its place would be saved over
       // it: a newer Quire's, say), and is said once per library, though several screens ask.
       if (unread) {
-        if (toldFor !== root) useStore.getState().toast(`Find's data couldn't be read: ${String(unread).replace(/^Error: /, "")}`, "error");
+        if (toldFor !== root) useStore.getState().toast(`Artists couldn't be read: ${String(unread).replace(/^Error: /, "")}`, "error");
         toldFor = root;
         return null;
       }
@@ -596,11 +596,14 @@ export const useArtists = create<ArtistsState>((set, get) => {
       const d = get().doc;
       if (!d) return;
       // An album's entry moves with its folder.
-      const moveKey = (k: string) => {
-        if (!isAlbumArtistKey(k)) return move(k);
-        const to = move(k.slice("album:".length));
-        return to == null ? null : `album:${to}`;
-      };
+      const moveKey: Mover = Object.assign(
+        (k: string) => {
+          if (!isAlbumArtistKey(k)) return move(k);
+          const to = move(k.slice("album:".length));
+          return to == null ? null : `album:${to}`;
+        },
+        { made: move.made },
+      );
       const items = rekeyRecord(d.items, moveKey, (here, moved) => [...new Set([...moved, ...here])]);
       const foundMoved = (d.found ?? []).some((f) => moveKey(f.key) != null || move(f.item) != null);
       // "Not theirs" ("<artist>|<picture>") goes with the picture, so a match turned down isn't offered again.

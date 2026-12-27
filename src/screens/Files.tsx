@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState, type DragEvent } from "react";
 import { useShallow } from "zustand/react/shallow";
-import { forgetGone, useStore } from "../store";
-import { api, pickFolder, canThumb, storedPath, thumbUrl } from "../lib/api";
+import { forgetGone, noteFilesMoved, useStore, type FilesMove } from "../store";
+import { api, pickFolder, canThumb, thumbUrl } from "../lib/api";
 import { TopNav } from "../components/TopNav";
 import { ContextMenu, type MenuItem } from "../components/ContextMenu";
 import { pickLibraryFolder } from "../components/FolderBrowser";
@@ -16,8 +16,9 @@ import { ArrowUp, CaretRight, FolderOpen, DownloadSimple, Tray, File as FileIcon
 import { canShowSimilar, showSimilar } from "../similarStore";
 import { mediaUrl, rawPreviewUrl } from "../lib/api";
 import { videoPoster } from "../lib/poster";
-import { classifyName } from "../lib/kinds";
+import { classifyName, pairedWith, pictureStem, primaryOf, renamedAlong, stemChanged, withPairs } from "../lib/kinds";
 import { dateNamedInBucket, fromRoot, within } from "../lib/filing";
+import { keyAt, slashed, splitPath, wentOf } from "../lib/moves";
 
 /**
  * A folder made or renamed in a bucket with a name like a year or a day: the app reads it as one of
@@ -26,11 +27,16 @@ import { dateNamedInBucket, fromRoot, within } from "../lib/filing";
  */
 function sayIfDateNamed(root: string, abs: string, isDir = true) {
   const s = useStore.getState();
-  const name = isDir && s.library ? dateNamedInBucket(storedPath(root, abs), s.library.targets) : null;
+  const name = isDir && s.library ? dateNamedInBucket(keyAt(root, abs), s.library.targets) : null;
   if (name) s.toast(`“${name}” reads as one of the year or day folders filing makes, so Import and Sort won't offer it as a folder of yours`, "warn");
 }
 import { ask } from "../components/Confirm";
 import { steppedJob, stoppedLine, wasStopped } from "../lib/jobs";
+import { IS_MAC } from "../lib/platform";
+
+/** The key that, held, makes Delete delete for good instead of putting into the trash. */
+const FOR_GOOD = IS_MAC ? "⌥" : "Alt";
+const items = (n: number) => `${n} item${n === 1 ? "" : "s"}`;
 
 /** The most a dropped file may be: the page reads it whole (see importDropped). Bigger ones come in with Import. */
 const DROP_MAX = 64 * 1024 * 1024;
@@ -41,7 +47,7 @@ const DROP_MAX = 64 * 1024 * 1024;
  * export. Works for plain folders and vaults alike; encrypted files show a lock.
  */
 export function Files() {
-  const s = useStore(useShallow((x) => ({ allItems: x.allItems, backupOpen: x.backupOpen, driveOpen: x.driveOpen, loadAll: x.loadAll, navCollapsed: x.navCollapsed, openAlbums: x.openAlbums, openBrowse: x.openBrowse, openDupes: x.openDupes, openSortQueue: x.openSortQueue, openViewer: x.openViewer, pluginsOpen: x.pluginsOpen, relocatePaths: x.relocatePaths, root: x.root, set: x.set, settingsOpen: x.settingsOpen, toast: x.toast, toggleChrome: x.toggleChrome, trashOpen: x.trashOpen, vault: x.vault, vaultOpen: x.vaultOpen })));
+  const s = useStore(useShallow((x) => ({ allItems: x.allItems, backupOpen: x.backupOpen, driveOpen: x.driveOpen, library: x.library, loadAll: x.loadAll, navCollapsed: x.navCollapsed, openAlbums: x.openAlbums, openBrowse: x.openBrowse, openDupes: x.openDupes, openSortQueue: x.openSortQueue, openViewer: x.openViewer, pluginsOpen: x.pluginsOpen, relocatePaths: x.relocatePaths, root: x.root, set: x.set, settingsOpen: x.settingsOpen, toast: x.toast, toggleChrome: x.toggleChrome, trashOpen: x.trashOpen, undo: x.undo, vault: x.vault, vaultOpen: x.vaultOpen })));
   const root = s.root ?? "";
   const [dir, setDir] = useState<string>(root);
   const [entries, setEntries] = useState<DirEntryInfo[]>([]);
@@ -62,9 +68,12 @@ export function Files() {
   /** Every item of the library inside a folder (by absolute path), subfolders included. */
   const itemsUnder = (absDir: string) => {
     if (!root) return [];
-    const rel = absDir.startsWith(root) ? absDir.slice(root.length).replace(/^\/+/, "") : absDir;
+    const rel = keyAt(root, absDir);
     return s.allItems.filter((i) => (i.kind === "image" || i.kind === "video") && (rel === "" || i.dir === rel || i.dir.startsWith(`${rel}/`)));
   };
+  /** The listing's folder (as the backend gave it) is the library's own. */
+  const atTop = !root || keyAt(root, dir) === "";
+  const up = () => !atTop && setDir(splitPath(dir).dir);
   useEffect(() => {
     void s.loadAll();
     void useTags.getState().load();
@@ -91,7 +100,8 @@ export function Files() {
         ...(x.isDir && !many ? [{ label: <><TagIcon /> Tag everything in this folder…</>, onClick: () => setTagging(x.path) }] : []),
         { label: <><FolderPlus /> New folder here</>, onClick: () => setNewFolder("") },
         { separator: true },
-        { label: <><Trash /> Delete{many ? ` ${paths.length}` : ""}…</>, danger: true, onClick: () => void del(paths) },
+        { label: <><Trash /> Move to the trash</>, onClick: () => void toTrash(paths) },
+        { label: <><Trash /> Delete{many ? ` ${paths.length}` : ""} for good…</>, danger: true, onClick: () => void del(paths) },
       ],
     });
   };
@@ -139,14 +149,14 @@ export function Files() {
 
   // A file shown here from elsewhere (Show in Files): its folder opened, the file selected and scrolled to.
   const show = useStore((x) => x.filesShow);
-  const showIn = show && root ? show.slice(0, show.lastIndexOf("/")) || root : null;
+  const showIn = show && root ? splitPath(show).dir || root : null;
   useEffect(() => {
     if (showIn) setDir(showIn);
   }, [showIn]);
   useEffect(() => {
     if (!show || listed !== showIn) return;
     useStore.setState({ filesShow: null });
-    if (!entries.some((x) => x.path === show)) return s.toast(`${show.split("/").pop()} isn't in its folder any more`, "error");
+    if (!entries.some((x) => x.path === show)) return s.toast(`${splitPath(show).name} isn't in its folder any more`, "error");
     setSelected(new Set([show]));
     anchor.current = { path: show, base: new Set() };
     requestAnimationFrame(() => Array.from(document.querySelectorAll<HTMLElement>("[data-path]")).find((n) => n.dataset.path === show)?.scrollIntoView?.({ block: "center" }));
@@ -193,43 +203,67 @@ export function Files() {
     }
   };
 
+  /** Moves done here, as the undo list keeps them (a folder or not, from this listing). */
+  const asMoves = (pairs: [string, string][]): FilesMove[] => pairs.map(([from, to]) => ({ from, to, dir: !!entries.find((e) => e.path === from)?.isDir }));
+
   const rename = async (x: DirEntryInfo) => {
     if (!root) return;
     const name = renameTo.trim();
     if (name === x.name) return setRenaming(null);
     // A name with a dot first is hidden by the system: the file would vanish from the list.
     if (name.startsWith(".")) return s.toast("A name can't start with a dot: the file would be hidden", "warn");
+    const done: [string, string][] = [];
     try {
       // A change of letter case alone (photo.JPG to photo.jpg) is a rename like any other.
-      const renamed = await api.fsRename(root, x.path, name);
-      s.relocatePaths([[x.path, renamed]]);
-      sayIfDateNamed(root, renamed, x.isDir);
-      setRenaming(null);
-      s.set({ allStale: true, albumsLoaded: false });
-      await load();
+      done.push([x.path, await api.fsRename(root, x.path, name)]);
+      // A picture's other files (its RAW, a live photo's clip, a sidecar) take the new name too, each
+      // keeping its own ending: else they would no longer be one picture.
+      if (!x.isDir && stemChanged(x.name, name)) for (const o of pairedWith(entries, x.path)) done.push([o.path, await api.fsRename(root, o.path, renamedAlong(o.name, name))]);
     } catch (err) {
       s.toast(String(err), "error");
+    } finally {
+      if (done.length) {
+        setRenaming(null);
+        s.relocatePaths(done);
+        noteFilesMoved(`Rename ${x.name}`, asMoves(done));
+        sayIfDateNamed(root, done[0][1], x.isDir);
+        s.set({ allStale: true, albumsLoaded: false });
+        await load();
+      }
     }
+  };
+
+  /**
+   * Files and folders moved into `dest`, each picture's files together; followed by everything kept
+   * of them, and one step on the undo list. Gives back what moved where.
+   */
+  const moveAll = async (picked: string[], dest: string, label: string): Promise<{ pairs: [string, string][]; asked: number; failed: string | null }> => {
+    const paths = withPairs(entries, picked);
+    let failed: string | null = null;
+    const moved = await api.fsMove(root, paths, dest).catch((e) => {
+      // Some moved before one failed: those are followed all the same (the backend names them).
+      const m = /^MovedSome:(\[.*\]):([\s\S]*)$/.exec(String(e).replace(/^Error: /, ""));
+      if (!m) throw e;
+      if (!wasStopped(m[2])) failed = m[2];
+      return JSON.parse(m[1]) as string[];
+    });
+    // The app's lists and the viewer keep pointing at the files, under their new paths.
+    const pairs = paths.map((from, i) => [from, moved[i]] as [string, string]).filter(([, to]) => !!to);
+    s.relocatePaths(pairs);
+    noteFilesMoved(label, asMoves(pairs));
+    return { pairs, asked: paths.length, failed };
   };
 
   const moveTo = async (paths: string[], dest: string) => {
     if (!root || paths.length === 0 || paths.includes(dest)) return;
     setBusy(true);
     try {
-      const moved = await api.fsMove(root, paths, dest).catch((e) => {
-        // Some moved before one failed: those are followed all the same (the backend names them).
-        const m = /^MovedSome:(\[.*\]):([\s\S]*)$/.exec(String(e).replace(/^Error: /, ""));
-        if (!m) throw e;
-        const done = JSON.parse(m[1]) as string[];
-        if (!wasStopped(m[2])) s.toast(m[2], "error");
-        return done;
-      });
-      // The app's lists and the viewer keep pointing at the files, under their new paths.
-      s.relocatePaths(paths.map((from, i) => [from, moved[i]] as [string, string]).filter(([, to]) => !!to));
+      const { pairs, asked, failed } = await moveAll(paths, dest, `Move ${items(paths.length)} to ${splitPath(dest).name || "the top folder"}`);
+      if (failed) s.toast(failed, "error");
       s.set({ allStale: true, albumsLoaded: false });
       await load();
-      const n = moved.filter(Boolean).length;
-      s.toast(n === paths.length ? `Moved ${n} item${n === 1 ? "" : "s"}` : stoppedLine(n, paths.length, "moved"), n === paths.length ? "ok" : "warn");
+      const n = pairs.length;
+      s.toast(n === asked ? `Moved ${items(n)} (⌘Z puts ${n === 1 ? "it" : "them"} back)` : stoppedLine(n, asked, "moved"), n === asked ? "ok" : "warn");
     } catch (e) {
       if (wasStopped(e)) s.toast("Stopped: nothing was moved", "warn");
       else s.toast(String(e), "error");
@@ -243,7 +277,7 @@ export function Files() {
   const chooseAndMove = async (paths: string[]) => {
     if (!root) return;
     const dest = await pickLibraryFolder({
-      title: `Move ${paths.length} item${paths.length === 1 ? "" : "s"} into…`,
+      title: `Move ${items(paths.length)} into…`,
       start: dir,
       allowTop: true,
       confirm: "Move here",
@@ -252,30 +286,86 @@ export function Files() {
     if (dest) await moveTo(paths, dest);
   };
 
-  const del = async (paths: string[]) => {
-    if (!root || !paths.length) return;
+  /**
+   * Into the library's trash, as Sort's trash does: Restore in the trash puts each back where it
+   * was, ⌘Z does at once, and only Empty trash deletes for good.
+   */
+  const toTrash = async (paths: string[]) => {
+    if (!root || !s.library || !paths.length) return;
+    const trashKey = s.library.trashDir.replace(/\/+$/, "");
+    if (paths.some((p) => within(keyAt(root, p), trashKey))) return s.toast("That is in the trash already: Empty trash deletes it for good", "warn");
+    setBusy(true);
+    try {
+      const { pairs, asked, failed } = await moveAll(paths, `${root}/${trashKey}`, `Move ${items(paths.length)} to the trash`);
+      if (failed) s.toast(failed, "error");
+      // Where each came from, for Restore: a folder's, and a picture's by the file it is known by.
+      const notes: Record<string, string> = {};
+      const pictures = new Map<string, [string, string][]>();
+      for (const pair of pairs) {
+        const e = entries.find((x) => x.path === pair[0]);
+        const stem = e && !e.isDir ? pictureStem(e.name) : null;
+        if (stem == null) notes[keyAt(root, pair[1])] = keyAt(root, pair[0]);
+        else pictures.set(stem, [...(pictures.get(stem) ?? []), pair]);
+      }
+      for (const group of pictures.values()) {
+        const at = primaryOf(group.map(([from]) => splitPath(from).name));
+        if (at >= 0) notes[keyAt(root, group[at][1])] = keyAt(root, group[at][0]);
+      }
+      const lib = useStore.getState().library;
+      if (lib && Object.keys(notes).length) {
+        useStore.setState({ library: { ...lib, trashFrom: { ...(lib.trashFrom ?? {}), ...notes } } });
+        void useStore.getState().saveLibrary();
+      }
+      s.set({ allStale: true, albumsLoaded: false });
+      await load();
+      const n = pairs.length;
+      s.toast(n === asked ? `Moved ${items(n)} to the trash (⌘Z puts ${n === 1 ? "it" : "them"} back)` : stoppedLine(n, asked, "moved to the trash"), "warn");
+    } catch (e) {
+      if (wasStopped(e)) s.toast("Stopped: nothing went to the trash", "warn");
+      else s.toast(String(e), "error");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  /** Deleted for good, past the trash (⌥ with Delete): asked first, with how many files that is. */
+  const del = async (picked: string[]) => {
+    if (!root || !picked.length) return;
+    const paths = withPairs(entries, picked);
+    const of = (p: string) => entries.find((e) => e.path === p);
+    const files = paths.reduce((a, p) => a + (of(p)?.isDir ? of(p)!.count : 1), 0);
+    const folders = paths.filter((p) => of(p)?.isDir).length;
     const sure = await ask({
       title: "Delete for good?",
-      message: `${paths.length} item${paths.length === 1 ? "" : "s"} will be deleted permanently. This skips the trash and can't be undone.`,
+      message: `${items(paths.length)}${folders ? ` (${files.toLocaleString("en-GB")} file${files === 1 ? "" : "s"}, counting what is in the folder${folders === 1 ? "" : "s"})` : ""} will be deleted permanently. This skips the trash and can't be undone.`,
       confirm: "Delete for good",
       danger: true,
       safeDefault: true,
     });
     if (!sure) return;
     setBusy(true);
+    // What is kept of them is let go of as they go (else a file later moved onto one of their names
+    // would take it over): of each file, and of each folder's files the library knows.
+    const keys = paths.map((p) => keyAt(root, p));
+    const dirKeys = keys.filter((_, i) => of(paths[i])?.isDir);
+    const before = [...keys, ...s.allItems.filter((i) => dirKeys.some((k) => within(i.key, k))).map((i) => i.key)];
     try {
-      await api.fsDelete(root, paths);
-      // Gone for good: what is known of them (and of everything in a folder deleted) is forgotten,
-      // rather than waiting for a later file of the same name to inherit it. Stopped halfway, what is
-      // still there keeps what is known of it.
-      const still = new Set((await api.listDir(root, dir)).map((e) => e.path));
-      const gone = paths.filter((p) => !still.has(p));
-      forgetGone({ keys: [], folders: gone.map((p) => storedPath(root, p)) });
-      if (gone.length < paths.length) s.toast(stoppedLine(gone.length, paths.length, "deleted"), "warn");
+      const n = await api.fsDelete(root, paths);
+      s.toast(`Deleted ${n.toLocaleString("en-GB")} file${n === 1 ? "" : "s"} for good`, "warn");
+    } catch (e) {
+      if (!wasStopped(e)) s.toast(String(e), "error");
+    }
+    try {
+      // Stopped or failed half way, what is still there keeps what is known of it.
+      const listed = new Set(((await api.listDir(root, dir).catch(() => null)) ?? entries).map((e) => keyAt(root, e.path)));
+      const halfGone = paths.filter((p, i) => of(p)?.isDir && listed.has(keys[i]));
+      const left = (await Promise.all(halfGone.map(async (d) => (await api.scanDir(root, d).catch(() => null)) ?? []))).flat().map((i) => i.key);
+      const went = wentOf(before, [...keys.filter((k) => listed.has(k)), ...left]).keys;
+      forgetGone({ keys: went, folders: paths.filter((p, i) => of(p)?.isDir && !listed.has(keys[i])).map((p) => keyAt(root, p)) });
+      const gone = keys.filter((k) => !listed.has(k)).length;
+      if (gone < paths.length) s.toast(stoppedLine(gone, paths.length, "deleted"), "warn");
       s.set({ allStale: true, albumsLoaded: false });
       await load();
-    } catch (e) {
-      s.toast(String(e), "error");
     } finally {
       setBusy(false);
     }
@@ -326,8 +416,8 @@ export function Files() {
   };
 
   const crumbs = useMemo(() => {
-    const rel = dir.startsWith(root) ? dir.slice(root.length).split("/").filter(Boolean) : [];
-    return rel.map((name, i) => ({ name, path: `${root}/${rel.slice(0, i + 1).join("/")}` }));
+    const rel = root ? keyAt(root, dir).split("/").filter(Boolean) : [];
+    return rel.map((name, i) => ({ name, path: `${slashed(root).replace(/\/+$/, "")}/${rel.slice(0, i + 1).join("/")}` }));
   }, [dir, root]);
 
   useEffect(() => {
@@ -339,12 +429,24 @@ export function Files() {
         setSelected(new Set(entries.map((x) => x.path)));
         return;
       }
+      // Undo: a rename or a move made here (or anything else on the list) put back, the folder read again.
+      if ((e.metaKey || e.ctrlKey) && key === "z" && !e.shiftKey) {
+        e.preventDefault();
+        if (!busy) void s.undo().then(load);
+        return;
+      }
+      // ⌥ (or ⇧) with Delete: for good, past the trash (asked first).
+      if ((e.altKey || e.shiftKey) && !e.metaKey && !e.ctrlKey && (key === "backspace" || key === "delete")) {
+        e.preventDefault();
+        if (selected.size && !busy) void del([...selected]);
+        return;
+      }
       if (e.metaKey || e.ctrlKey || e.altKey) return;
       if (key === "escape") {
         if (selected.size) setSelected(new Set());
         else s.openSortQueue();
       }
-      if (key === "backspace" || key === "delete") void del([...selected]);
+      if ((key === "backspace" || key === "delete") && selected.size && !busy) void toTrash([...selected]);
       if (key === "b") s.openBrowse();
       if (key === "a") s.openAlbums();
       if (key === "d") s.openDupes();
@@ -353,13 +455,13 @@ export function Files() {
       if (key === "w") useStore.getState().openArtists();
       if (key === "g") s.set({ settingsOpen: true });
       if (key === "h") s.toggleChrome();
-      if (key === "arrowup" && dir !== root) setDir(dir.slice(0, dir.lastIndexOf("/")));
+      if (key === "arrowup") up();
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-    // del reads only what is listed here (and load, made from root and dir).
+    // del, toTrash and up read only what is listed here (and load, made from root and dir).
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [entries, selected, dir, root, s]);
+  }, [entries, selected, dir, root, s, busy]);
 
   const onDragStart = (e: DragEvent, path: string) => {
     const paths = selected.has(path) ? [...selected] : [path];
@@ -529,7 +631,7 @@ export function Files() {
               </span>
             )}
           </span>
-          <button className="btn sm ghost" disabled={dir === root} onClick={() => setDir(dir.slice(0, dir.lastIndexOf("/")))} title="Up (↑)">
+          <button className="btn sm ghost" disabled={atTop} onClick={up} title="Up (↑)">
             <ArrowUp />
           </button>
           <span className="chips">
@@ -553,7 +655,7 @@ export function Files() {
               <button className="btn sm" disabled={busy} onClick={() => void exportSel([...selected].filter((p) => !entries.find((x) => x.path === p)?.isDir))} title="Write readable copies elsewhere">
                 <DownloadSimple /> Export
               </button>
-              <button className="btn sm danger" disabled={busy} onClick={() => void del([...selected])}>
+              <button className="btn sm danger" disabled={busy} onClick={(e) => void (e.altKey || e.shiftKey ? del([...selected]) : toTrash([...selected]))} title={`Into the trash (⌫). ${FOR_GOOD}-click or ${FOR_GOOD}⌫: delete for good`}>
                 <Trash /> Delete
               </button>
             </>
@@ -702,10 +804,10 @@ export function Files() {
                 </button>
                 <button
                   className="btn sm ghost"
-                  title="Delete for good"
+                  title={`Into the trash. ${FOR_GOOD}-click: delete for good`}
                   onClick={(e) => {
                     e.stopPropagation();
-                    void del([x.path]);
+                    void (e.altKey || e.shiftKey ? del([x.path]) : toTrash([x.path]));
                   }}
                 >
                   <Trash />

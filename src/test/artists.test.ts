@@ -274,7 +274,7 @@ describe("a document that can't be read", () => {
     expect(await useArtists.getState().load()).toBeNull();
     expect(await useArtists.getState().load()).toBeNull();
     expect(useArtists.getState().doc).toBeNull();
-    expect(useStore.getState().toasts.filter((t) => t.text.startsWith("Find's data")).length).toBe(1);
+    expect(useStore.getState().toasts.filter((t) => t.text.startsWith("Artists couldn't be read")).length).toBe(1);
     useArtists.getState().create("Kaze");
     await new Promise((r) => setTimeout(r, 400));
     expect(saved.docs).toEqual([]);

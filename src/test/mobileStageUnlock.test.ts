@@ -25,6 +25,7 @@ const { api } = await import("../lib/api");
 const { useStore } = await import("../store");
 const { MediaStage } = await import("../components/MediaStage");
 const { useLock } = await import("../mobile/lifecycle");
+const { stretched } = await import("../components/FitImage");
 
 const item = (kind: string) => ({ key: "a", primary: "/vol/a.jpg", files: ["/vol/a.jpg"], name: "a.jpg", kind, dir: "", size: 1, modified: 0, hasRaw: false, hasVideo: false }) as never;
 const mount = async (el: ReturnType<typeof createElement>) => {
@@ -51,6 +52,33 @@ describe("the viewer's picture and video", () => {
     expect(host.textContent).not.toContain("Cannot display");
     expect(img().getAttribute("src")).toBe("thumb:/vol/a.jpg");
     root.unmount();
+  });
+
+  it("keeps to the screen-sized copy as the reader rests on it, and reads the original once zoomed", async () => {
+    vi.useFakeTimers();
+    const decode = vi.fn(async () => {});
+    Object.assign(HTMLImageElement.prototype, { decode });
+    useStore.setState({ root: "/vol", zoom: { ...useStore.getState().zoom, level: 0 } } as never);
+    const { root, host } = await mount(createElement(MediaStage, { item: item("image"), videoRef: createRef<HTMLVideoElement | null>() }));
+    const img = () => host.querySelector("img.stage-media") as HTMLImageElement;
+    await act(async () => void (await vi.advanceTimersByTimeAsync(5000)));
+    expect(decode).not.toHaveBeenCalled();
+    expect(img().getAttribute("src")).toBe("thumb:/vol/a.jpg");
+    await act(async () => useStore.setState({ zoom: { ...useStore.getState().zoom, level: 2 } }));
+    expect(decode).toHaveBeenCalledTimes(1);
+    expect(img().getAttribute("src")).toBe("media:/vol/a.jpg");
+    await act(async () => useStore.setState({ zoom: { ...useStore.getState().zoom, level: 0 } }));
+    root.unmount();
+    vi.useRealTimers();
+  });
+
+  it("counts a copy as stretched only when the screen shows it noticeably bigger than it is", () => {
+    // 2048 across shown 932 points wide on a 3x screen: 2796 pixels, soft.
+    expect(stretched({ width: 932 }, { w: 2048, h: 1365 }, 3)).toBe(true);
+    // The same copy upright, 2097 pixels across: close enough.
+    expect(stretched({ width: 699 }, { w: 2048, h: 2730 }, 3)).toBe(false);
+    expect(stretched(null, { w: 2048, h: 1365 }, 3)).toBe(false);
+    expect(stretched({ width: 932 }, null, 3)).toBe(false);
   });
 
   it("a video that failed plays again once it is open", async () => {
