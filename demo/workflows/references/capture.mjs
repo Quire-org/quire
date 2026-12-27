@@ -49,7 +49,7 @@ await capture({
     }
     await side("Basket").click();
     await settle(2000);
-    await page.locator('.find-pickbar button[title^="Choose all"]').click();
+    await page.locator('button[title^="Choose all"]').click();
     await settle(600);
     const pull = button(/^Import/);
     await shot("basket", { click: await middleOf(pull) });
