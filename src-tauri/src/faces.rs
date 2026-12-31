@@ -5,7 +5,7 @@ use crate::jobs::control;
 use crate::plugincmds::vault_open_for;
 use crate::tagging::{tag_index_lock, TAGS_VIEW};
 use crate::video::{probe_duration, video_frames_timed, video_input};
-use crate::{blocking, engine, jobctl, library, preview, with_ctx, with_ctx_read, VS, VaultLock};
+use crate::{blocking, engine, fsx, jobctl, library, preview, vault, with_ctx, with_ctx_read, VS, VaultLock};
 use quire_tags::{faceindex, tagindex};
 use serde::Serialize;
 use std::path::{Path, PathBuf};
@@ -32,16 +32,35 @@ fn faces_lock() -> std::sync::MutexGuard<'static, Option<Faces>> {
 fn with_faces<T>(vs: &VaultLock, root: &Path, change: bool, f: impl FnOnce(&mut faceindex::FaceIndex) -> T) -> Result<T, String> {
     let mut g = faces_lock();
     if !g.as_ref().is_some_and(|x| x.root == root) {
-        let bytes = with_ctx(vs, root, |ctx| {
+        let (ix, damaged) = with_ctx(vs, root, |ctx| {
             vault_open_for(ctx, root)?;
-            ctx.load_meta_bytes("faces")
+            read_faces(ctx)
         })?;
-        let ix = bytes.map(|b| faceindex::FaceIndex::from_bytes(&b)).transpose()?.unwrap_or_default();
-        *g = Some(Faces { root: root.to_path_buf(), ix, dirty: false, saved: std::time::Instant::now() });
+        *g = Some(Faces { root: root.to_path_buf(), ix, dirty: damaged, saved: std::time::Instant::now() });
     }
     let x = g.as_mut().expect("loaded above");
     x.dirty |= change;
     Ok(f(&mut x.ix))
+}
+
+/// The face index as it is kept. One that is damaged (cut short, not decrypting) is set aside, and what
+/// can still be read of it stands in, `true` with it: its pictures are looked at again. One that can't
+/// be set aside is not written over.
+fn read_faces(ctx: &mut fsx::Ctx) -> Result<(faceindex::FaceIndex, bool), String> {
+    let bytes = match ctx.load_meta_bytes("faces") {
+        Ok(None) => return Ok(Default::default()),
+        Ok(Some(b)) => b,
+        Err(e) if vault::wont_open(&e) => Vec::new(),
+        Err(e) => return Err(e),
+    };
+    if let Ok(ix) = faceindex::FaceIndex::from_bytes(&bytes) {
+        return Ok((ix, false));
+    }
+    ctx.set_aside_meta("faces");
+    if !matches!(ctx.load_meta_bytes("faces"), Ok(None)) {
+        return Err("the face index is damaged and couldn't be set aside".into());
+    }
+    Ok((faceindex::FaceIndex::salvage(&bytes), true))
 }
 
 /// The face index to the library, if it changed: now (`force`), or once half a minute has passed.
@@ -178,12 +197,27 @@ fn scan_faces(app: &tauri::AppHandle, vs: &VaultLock, rootp: PathBuf, items: Vec
                     break;
                 }
                 // A video that can't be read counts as looked at, with no faces: not tried again until it changes.
-                Err(_) => with_faces(vs, &rootp, true, |ix| ix.put(&it.key, stamp, Vec::new()))?,
+                Err(_) => match still_there(vs, &rootp, Path::new(&it.path)) {
+                    Ok(true) => with_faces(vs, &rootp, true, |ix| ix.put(&it.key, stamp, Vec::new()))?,
+                    Ok(false) => {}
+                    Err(e) => {
+                        result = Err(e);
+                        break;
+                    }
+                },
             }
             continue;
         }
         let path = PathBuf::from(&it.path);
-        let bytes = with_ctx_read(vs, &rootp, |ctx| ctx.read_all(&path)).and_then(|b| if it.raw { preview::embedded_jpeg_bytes(&b) } else { Ok(b) });
+        let Ok(bytes) = with_ctx_read(vs, &rootp, |ctx| ctx.read_all(&path)) else {
+            // Not read at all: it wasn't looked at, and keeps the faces it has.
+            if let Err(e) = still_there(vs, &rootp, &path) {
+                result = Err(e);
+                break;
+            }
+            continue;
+        };
+        let bytes = if it.raw { preview::embedded_jpeg_bytes(&bytes) } else { Ok(bytes) };
         // The parts the reader marked faces in: looked in again with the picture.
         let marks = with_faces(vs, &rootp, false, |ix| ix.marked_in(&it.key))?;
         let found = match bytes {
@@ -240,6 +274,19 @@ fn scan_faces(app: &tauri::AppHandle, vs: &VaultLock, rootp: PathBuf, items: Vec
     result.map(|_| found_all)
 }
 
+/// Whether a file that couldn't be looked at can be read: if so there is nothing to see in it, if not
+/// it is gone or the drive won't give it. An error when it is the library itself that can't be read
+/// (its drive unplugged, its vault locked), and so none of the rest either.
+fn still_there(vs: &VaultLock, root: &Path, p: &Path) -> Result<bool, String> {
+    if !root.is_dir() {
+        return Err("the library's drive is gone: looking for faces stopped, and goes on from here next time".into());
+    }
+    with_ctx_read(vs, root, |ctx| {
+        ctx.not_beside_a_locked_vault()?;
+        Ok(ctx.reader(p).and_then(|(size, mut read)| read(0, &mut [0u8; 512][..size.min(512) as usize])).is_ok())
+    })
+}
+
 /// A face the engine found, as the face index keeps it (`marked`: in the part the reader marked;
 /// `at`: the second of the video frame it was seen in).
 fn kept_face(f: engine::FoundFace, marked: Option<[f32; 4]>, at: Option<f32>) -> Option<faceindex::Found> {
@@ -263,21 +310,23 @@ fn video_faces(app: &tauri::AppHandle, vs: &VaultLock, rootp: &Path, it: &FaceIt
     let count = ((duration / 8.0).ceil() as usize).clamp(3, 24);
     let frames = video_frames_timed(&input.arg, count)?;
     let engine = app.state::<engine::EngineState>();
-    let mut kept: Vec<faceindex::Found> = Vec::new();
+    let mut seen: Vec<faceindex::Found> = Vec::new();
     let mut characters = true;
     for (at, png) in frames {
         let found = engine::faces(app, &engine, ctl, png, it.kind.as_deref(), None, false)?;
         characters &= found.characters;
-        for f in found.faces {
-            let Some(f) = kept_face(f, None, Some(at as f32)) else { continue };
-            match kept.iter_mut().find(|k| k.kind == f.kind && cosine(&k.embedding, &f.embedding) >= f.kind.same()) {
-                Some(same) => {
-                    if f.score > same.score {
-                        *same = f;
-                    }
+        seen.extend(found.faces.into_iter().filter_map(|f| kept_face(f, None, Some(at as f32))));
+    }
+    faceindex::one_kind(&mut seen);
+    let mut kept: Vec<faceindex::Found> = Vec::new();
+    for f in seen {
+        match kept.iter_mut().find(|k| k.kind == f.kind && cosine(&k.embedding, &f.embedding) >= f.kind.same()) {
+            Some(same) => {
+                if f.score > same.score {
+                    *same = f;
                 }
-                None => kept.push(f),
             }
+            None => kept.push(f),
         }
     }
     Ok((kept, characters))
@@ -380,9 +429,50 @@ pub(crate) async fn faces_forget(vs: VS<'_>, root: String, prefix: String) -> Re
     .await
 }
 
+/// Faces that are the same face as another in their picture: they go, the other stays.
+#[tauri::command]
+pub(crate) async fn faces_drop(vs: VS<'_>, root: String, faces: Vec<u64>) -> Result<(), String> {
+    let vs = vs.share();
+    blocking(move || {
+        let rootp = PathBuf::from(&root);
+        if with_faces(&vs, &rootp, false, |ix| ix.drop_faces(&faces))? {
+            with_faces(&vs, &rootp, true, |_| ())?;
+            save_faces(&vs, true)?;
+        }
+        Ok(())
+    })
+    .await
+}
+
 /// Whether a key is the picture `gone` names, or in the folder it names: never one whose key merely
 /// starts with the same letters (`Trips` is not `Trips2/a.jpg`, nor `a.jpg` `a.jpg.xmp`).
 pub(crate) fn key_under(key: &str, gone: &str) -> bool {
     let at = gone.trim_end_matches('/');
     !at.is_empty() && key.strip_prefix(at).is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_damaged_face_index_is_set_aside_and_one_read_of_it_goes_on() {
+        let root = std::env::temp_dir().join(format!("quire-faces-damaged-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let vs: VaultLock = std::sync::RwLock::new(None);
+        with_ctx(&vs, &root, |ctx| {
+            assert!(!read_faces(ctx).unwrap().1, "none yet");
+            ctx.save_meta_bytes("faces", b"MSF1 cut").unwrap();
+            assert!(read_faces(ctx).unwrap().1);
+            assert!(ctx.load_meta_bytes("faces").unwrap().is_none());
+        });
+        assert_eq!(std::fs::read(root.join(".quire.faces.broken")).unwrap(), b"MSF1 cut");
+        // A picture that is there has nothing to see in it; one that isn't, or no library, wasn't looked at.
+        std::fs::write(root.join("a.jpg"), b"x").unwrap();
+        assert_eq!(still_there(&vs, &root, &root.join("a.jpg")), Ok(true));
+        assert_eq!(still_there(&vs, &root, &root.join("b.jpg")), Ok(false));
+        std::fs::remove_dir_all(&root).unwrap();
+        assert!(still_there(&vs, &root, &root.join("a.jpg")).is_err());
+    }
 }

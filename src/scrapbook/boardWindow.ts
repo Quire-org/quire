@@ -1,8 +1,18 @@
+import type { WebviewWindow } from "@tauri-apps/api/webviewWindow";
 import { useStore } from "../store";
 import { pageOf, type ScrapDoc } from "./model";
 
 /** The preview in a plain browser (`?mock`, or the web demo), which has no windows of its own to open. */
 const inPreview = () => (import.meta.env.DEV && new URLSearchParams(location.search).has("mock")) || !!import.meta.env.VITE_DEMO;
+
+/** The boards' windows open now, by label. */
+const windows = new Set<string>();
+export const boardOpen = () => windows.size > 0;
+function watch(win: WebviewWindow) {
+  if (windows.has(win.label)) return;
+  windows.add(win.label);
+  void win.once("tauri://destroyed", () => windows.delete(win.label));
+}
 
 /**
  * A board in a window of its own (BoardWindow), above other apps at first: a reference beside the
@@ -15,7 +25,10 @@ export async function openBoardWindow(doc: ScrapDoc): Promise<void> {
   const { WebviewWindow } = await import("@tauri-apps/api/webviewWindow");
   const label = `board-${doc.id}`;
   const open = await WebviewWindow.getByLabel(label);
-  if (open) return void (await open.setFocus());
+  if (open) {
+    watch(open);
+    return void (await open.setFocus());
+  }
   // As large as the board in its shape, within most of the screen.
   const { w, h } = pageOf(doc);
   const k = Math.min(1, (screen.availWidth * 0.6) / w, (screen.availHeight * 0.7) / h);
@@ -27,7 +40,10 @@ export async function openBoardWindow(doc: ScrapDoc): Promise<void> {
     height: Math.max(240, Math.round(h * k) + 36),
     alwaysOnTop: true,
   });
-  win.once("tauri://error", (e) => useStore.getState().toast(`Could not open the board's window: ${String(e.payload)}`, "error"));
+  watch(win);
+  void win.once("tauri://error", (e) => {
+    windows.delete(label); useStore.getState().toast(`Could not open the board's window: ${String(e.payload)}`, "error");
+  });
 }
 
 /** Every board's window closed: when the library closes or its vault locks, and with the main window. */

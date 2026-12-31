@@ -338,16 +338,58 @@ pub struct Benchmark {
     pub files: usize,
 }
 
-/// Sequentially read up to `max_bytes` from the largest files under `root`,
-/// bypassing the page cache where the OS allows it.
-pub fn read_benchmark(root: &Path, max_bytes: u64) -> Result<Benchmark, String> {
-    let mut files: Vec<(u64, PathBuf)> = walkdir::WalkDir::new(root)
+/// Every file under `root`, with its size: hidden ones only where they are Quire's own (the vault, the
+/// originals kept, the library's documents), not the system's.
+fn files_to_read(root: &Path) -> Vec<(u64, PathBuf)> {
+    let ours = |name: &str| name == crate::vault::VAULT_DIR || name.starts_with(".quire");
+    walkdir::WalkDir::new(root)
         .into_iter()
-        .filter_entry(|e| !e.file_name().to_string_lossy().starts_with('.'))
+        .filter_entry(|e| {
+            let name = e.file_name().to_string_lossy();
+            e.depth() == 0 || !name.starts_with('.') || ours(&name)
+        })
         .filter_map(Result::ok)
         .filter(|e| e.file_type().is_file())
         .filter_map(|e| e.metadata().ok().map(|m| (m.len(), e.into_path())))
-        .collect();
+        .collect()
+}
+
+/// A file just written brought to its drive, and what memory keeps of it dropped: read next, it comes
+/// from the drive. (Windows has no such call for a file: there it is brought to the drive only.)
+pub fn forget_cached(p: &Path) -> Result<(), String> {
+    let f = std::fs::File::options().read(true).write(true).open(p).or_else(|_| std::fs::File::open(p)).map_err(|e| e.to_string())?;
+    f.sync_all().map_err(|e| e.to_string())?;
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::io::AsRawFd;
+        let len = f.metadata().map_err(|e| e.to_string())?.len() as usize;
+        if len > 0 {
+            // SAFETY: a read-only mapping of all of a file open for the call, never read through, and
+            // unmapped at once; msync(2) with MS_INVALIDATE only drops its cached pages.
+            unsafe {
+                let at = libc::mmap(std::ptr::null_mut(), len, libc::PROT_READ, libc::MAP_SHARED, f.as_raw_fd(), 0);
+                if at != libc::MAP_FAILED {
+                    libc::msync(at, len, libc::MS_INVALIDATE);
+                    libc::munmap(at, len);
+                }
+            }
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::io::AsRawFd;
+        // SAFETY: posix_fadvise(2) on a descriptor `f` owns and keeps open for the call; it only advises the cache.
+        unsafe {
+            libc::posix_fadvise(f.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED);
+        }
+    }
+    Ok(())
+}
+
+/// Sequentially read up to `max_bytes` from the largest files under `root`,
+/// bypassing the page cache where the OS allows it.
+pub fn read_benchmark(root: &Path, max_bytes: u64) -> Result<Benchmark, String> {
+    let mut files = files_to_read(root);
     files.sort_by_key(|f| std::cmp::Reverse(f.0));
     let mut read = 0u64;
     let mut n = 0usize;
@@ -424,13 +466,7 @@ pub struct VerifyResult {
 /// earliest visible symptom of a failing card. `go_on` between files and between
 /// pieces of a large one: false stops it (Activity's Stop; it waits there while paused).
 pub fn verify_readability(root: &Path, go_on: impl Fn() -> bool, mut progress: impl FnMut(VerifyProgress)) -> VerifyResult {
-    let files: Vec<(u64, PathBuf)> = walkdir::WalkDir::new(root)
-        .into_iter()
-        .filter_entry(|e| !e.file_name().to_string_lossy().starts_with('.'))
-        .filter_map(Result::ok)
-        .filter(|e| e.file_type().is_file())
-        .filter_map(|e| e.metadata().ok().map(|m| (m.len(), e.into_path())))
-        .collect();
+    let files = files_to_read(root);
     let total_bytes: u64 = files.iter().map(|f| f.0).sum();
     let total_files = files.len();
     let mut buf = vec![0u8; 4 * 1024 * 1024];
@@ -542,6 +578,21 @@ mod tests {
         assert_eq!(found.usb_version.as_deref(), Some("3.2"));
         assert_eq!(found.link_gbps, Some(10.0));
         assert_eq!(usb_of(IOREG, "disk9"), None);
+    }
+
+    #[test]
+    fn every_file_is_the_vaults_too_but_not_the_systems() {
+        let root = std::env::temp_dir().join(format!("ms-verify-all-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        for f in ["a.jpg", ".vault/objects/ab/abcd", ".quire.json", ".quire.originals/x/b.jpg", ".Trashes/c.jpg", "Trip/.hidden"] {
+            std::fs::create_dir_all(root.join(f).parent().unwrap()).unwrap();
+            std::fs::write(root.join(f), b"12345").unwrap();
+        }
+        let out = verify_readability(&root, || true, |_| {});
+        assert_eq!((out.files, out.bytes, out.errors.len()), (4, 20, 0));
+        forget_cached(&root.join("a.jpg")).unwrap();
+        assert_eq!(std::fs::read(root.join("a.jpg")).unwrap(), b"12345");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

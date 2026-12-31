@@ -67,6 +67,25 @@ describe("Do I have this?", () => {
     expect(credited.sort()).toEqual(["imported.jpg", "sure.jpg"]);
   });
 
+  it("gives a copy to no artist it was said not to be of, nor makes a removed one again", async () => {
+    const { useArtists, linkedArtist } = await import("../artistsStore");
+    useStore.setState({ addSources: vi.fn() } as never);
+    await useArtists.getState().load();
+    const by = (id: string): FindItem => ({ ...work("w1"), author: { id, name: "Kaze", account: "kaze" } });
+    found.matches = [{ item: pic("sure.jpg"), why: "picture", score: 0.95 }];
+    const kaze = useArtists.getState().create("Kaze", { platform: "alpha", id: "7", account: "kaze", url: null })!;
+    useArtists.getState().unassign(["sure.jpg"], kaze);
+    await useFind.getState().check(by("7"));
+    expect(useFind.getState().checks.w1.state).toBe("done");
+    expect(useArtists.getState().doc!.items).toEqual({});
+    useArtists.getState().remove(kaze);
+    await useFind.getState().check(by("7"));
+    expect(linkedArtist(useArtists.getState().doc, "alpha", "7")).toBeNull();
+    // Another account's is given as ever.
+    await useFind.getState().check(by("8"));
+    expect(useArtists.getState().doc!.items).toEqual({ "sure.jpg": [linkedArtist(useArtists.getState().doc, "alpha", "8")!.id] });
+  });
+
   it("is dropped when another platform is chosen, so its answer never shows on another's work", async () => {
     useFind.setState({ checks: { w1: { state: "failed", error: "x" } } });
     useFind.getState().choose("b");

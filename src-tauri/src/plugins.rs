@@ -30,6 +30,8 @@ const MAX_STORAGE: usize = 5 * 1024 * 1024;
 const MAX_FETCH_BODY: usize = 20 * 1024 * 1024;
 
 const MAX_FIND_IMAGE: usize = 20 * 1024 * 1024;
+/// The most an animation's frames (their zip) may weigh to be played in Find.
+const MAX_FIND_FRAMES: usize = 100 * 1024 * 1024;
 
 /// Permissions a plugin can ask for, besides `network:<host>` and `login:<host>`.
 pub const KNOWN_PERMISSIONS: &[&str] = &["media:read", "media:write", "overlay", "viewer", "storage", "engine", "find", "library:storage", "sites"];
@@ -721,12 +723,37 @@ fn with_headers(mut b: reqwest::blocking::RequestBuilder, headers: &BTreeMap<Str
 
 /// An image for Find's grid or preview, with the headers its plugin says the host wants (a Referer).
 pub fn find_image(granted: &[String], url: &str, headers: &BTreeMap<String, String>) -> Result<Vec<u8>, String> {
-    let u = url_allowed(granted, url)?;
-    let resp = with_headers(find_client(granted, 60)?.get(u), headers).send().map_err(|e| format!("could not load the image: {e}"))?;
-    if !resp.status().is_success() {
-        return Err(format!("the image was refused (status {})", resp.status().as_u16()));
+    read_capped(find_response(granted, url, headers, 60)?, MAX_FIND_IMAGE, "the image is larger than 20 MB")
+}
+
+/// An animation's frames, in their zip, to play in Find. `more(bytes so far)` is asked after each
+/// piece, as in `download_to`.
+pub fn find_frames(granted: &[String], url: &str, headers: &BTreeMap<String, String>, mut more: impl FnMut(u64) -> bool) -> Result<Vec<u8>, String> {
+    use std::io::Read;
+    let mut resp = find_response(granted, url, headers, 300)?;
+    let (mut out, mut buf) = (Vec::new(), vec![0u8; 256 * 1024]);
+    loop {
+        let n = resp.read(&mut buf).map_err(|e| format!("the download broke off: {e}"))?;
+        if n == 0 {
+            return Ok(out);
+        }
+        out.extend_from_slice(&buf[..n]);
+        if out.len() > MAX_FIND_FRAMES {
+            return Err("the animation is larger than 100 MB: import it to see it".into());
+        }
+        if !more(out.len() as u64) {
+            return Err("stopped".into());
+        }
     }
-    read_capped(resp, MAX_FIND_IMAGE, "the image is larger than 20 MB")
+}
+
+fn find_response(granted: &[String], url: &str, headers: &BTreeMap<String, String>, secs: u64) -> Result<reqwest::blocking::Response, String> {
+    let u = url_allowed(granted, url)?;
+    let resp = with_headers(find_client(granted, secs)?.get(u), headers).send().map_err(|e| format!("could not load it: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("it was refused (status {})", resp.status().as_u16()));
+    }
+    Ok(resp)
 }
 
 /// Download `url` to `dest` in pieces (a temporary file, renamed when whole). `more(bytes so far)`

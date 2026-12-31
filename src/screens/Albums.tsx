@@ -151,7 +151,7 @@ export function Albums() {
     const { job, gate } = steppedJob({ title: "Reading album languages", source: "Albums", total: todo.length });
     try {
       for (const [n, a] of todo.entries()) {
-        if (!(await gate.pass())) break;
+        if (!(await gate.pass()) || useStore.getState().root !== s.root) break;
         job.update({ done: n, detail: a.name, items: a.cover ? [{ key: a.cover.key, name: a.name }] : [] });
         const code = await guessLanguage(a.key, a.name);
         if (code) patch[a.key] = code;
@@ -160,8 +160,9 @@ export function Albums() {
     } finally {
       job.finish();
     }
-    setLanguages(patch);
     setLangBusy(false);
+    if (useStore.getState().root !== s.root) return;
+    setLanguages(patch);
     s.toast(`${Object.keys(patch).length} album${Object.keys(patch).length === 1 ? "" : "s"} given a language${unsure ? `, ${unsure} unsure (right-click one to set it)` : ""}`, "ok");
   };
 

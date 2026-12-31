@@ -102,6 +102,23 @@ describe("updates", () => {
     expect(toasts()[0]).toBe("Updated A");
   });
 
+  it("wait for a duplicate scan too, and don't restart over what couldn't be saved", async () => {
+    const { useDupes } = await import("../dupesStore");
+    const { registerPending } = await import("../lib/pending");
+    useDupes.setState({ running: true });
+    await useUpdates.getState().install();
+    expect(toasts()).toEqual(["Waiting for 1 job in Activity to finish first."]);
+    useDupes.setState({ running: false });
+    let saves = false;
+    registerPending("tags", { flush: async () => saves, cancel: () => {} });
+    await useUpdates.getState().install();
+    expect(be.calls).toEqual([]);
+    expect(toasts()[1]).toMatch(/^Not restarted, as this couldn't be saved: /);
+    saves = true;
+    await useUpdates.getState().install();
+    expect(be.calls).toEqual(["install"]);
+  });
+
   it("show in Settings, with a plugin asking for more sent to Plugins to review", async () => {
     useUpdates.setState({ build: { version: "0.1.0", cannot: null }, app: { version: "0.2.0", notes: "Better", date: null, downloaded: false }, checked: Date.now() });
     usePlugins.setState({ updates: { a: pluginUpdate("a"), c: pluginUpdate("c", ["network"]) } as never });

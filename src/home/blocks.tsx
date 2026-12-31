@@ -10,7 +10,7 @@ import { useDupes } from "../dupesStore";
 import { usePlugins } from "../plugins/store";
 import { FitButtons, type FitItem } from "./fit";
 import { useFinders } from "../plugins/find";
-import { suggestionsFor, useArtists } from "../artistsStore";
+import { listOf, useArtists } from "../artistsStore";
 import { nameOf, useTags } from "../tagsStore";
 import { lookAlikes, pairKey, seriesIndex } from "../lib/series";
 import { useCoverUrl } from "../scrapbook/pictures";
@@ -25,6 +25,7 @@ import { SCREENS } from "../components/TopNav";
 import { IS_MOBILE } from "../lib/platform";
 import { filterPictures, useFilterData } from "../components/PictureFilters";
 import { FaceCrop } from "../components/faces";
+import { ArtistIcon } from "../components/ArtistIcon";
 import { BREAKDOWNS, DEFAULT_SHORTCUTS, KINDS, RANDOM_BOARD, SHORTCUT_SCREENS, boardStrip, canMosaic, justify, nearestDay, onThisDay, mayShowOnHome, pickStable, shownOnHome, today, type Block } from "./board";
 import { themes } from "../themes";
 import { ModePicker, ThemeSwatch } from "../components/ThemeSwatch";
@@ -445,25 +446,26 @@ function SeriesBlock() {
 function ArtistsBlock() {
   const root = useStore((s) => s.root);
   const doc = useArtists((a) => a.doc);
-  const sources = useStore((s) => s.library?.sources);
-  const all = useStore((s) => s.allItems);
-  const folders = useHome((h) => h.doc?.folders);
+  const may = useMayShow();
   useEffect(() => void useArtists.getState().load(), [root]);
-  const suggestions = useMemo(() => {
-    if (!doc) return [];
-    // Of the pictures the Home may show (some folders can be kept off it).
-    const present = all.length || folders ? new Set(all.filter((i) => !folders || shownOnHome(i.key, folders)).map((i) => i.key)) : null;
-    const albums = new Map(all.filter((i) => i.albumKey).map((i) => [i.key, i.albumKey!]));
-    return suggestionsFor(doc, sources ?? {}, present, (k) => albums.get(k));
-  }, [doc, sources, all, folders]);
-  if (!suggestions.length) return <Quiet action={<Go label="Artists" to={() => useStore.getState().openArtists()} />}>No artists waiting for a yes.</Quiet>;
+  const newest = useMemo(() => {
+    // By what the Home may show of theirs (some folders can be kept off it).
+    const works: Record<string, number> = {};
+    for (const [k, ids] of Object.entries(doc?.items ?? {})) if (may(k.replace(/^album:/, ""))) for (const id of ids) works[id] = (works[id] ?? 0) + 1;
+    return Object.values(doc?.artists ?? {})
+      .filter((a) => listOf(a) === "imported" && works[a.id])
+      .sort((a, b) => b.added - a.added)
+      .slice(0, 8)
+      .map((artist) => ({ artist, n: works[artist.id] }));
+  }, [doc, may]);
+  if (!newest.length) return <Quiet action={<Go label="Artists" to={() => useStore.getState().openArtists()} />}>No new artists from imports.</Quiet>;
   return (
     <div className="home-list">
-      {suggestions.slice(0, 8).map((s) => (
-        <button key={s.key} className="home-row" onClick={() => useStore.getState().openArtists()}>
-          <PlatformIcon pluginId={s.platform} url={null} />
-          <span className="ellipsis grow">{s.name}</span>
-          <span className="mono dim">{s.items.length}</span>
+      {newest.map(({ artist, n }) => (
+        <button key={artist.id} className="home-row" onClick={() => useStore.getState().openArtists(artist.id)}>
+          <ArtistIcon artist={artist} size={22} />
+          <span className="ellipsis grow">{artist.name}</span>
+          <span className="mono dim">{n}</span>
         </button>
       ))}
     </div>

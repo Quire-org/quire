@@ -150,6 +150,11 @@ export function useActivity(): Job[] {
   );
 }
 
+/** How much is running now, whoever runs it: for what has to wait for all of it. */
+export function runningNow(): number {
+  return buildJobs(useDupes.getState(), useTags.getState(), usePlugins.getState().tasks, (id) => id, useJobs.getState().jobs).length;
+}
+
 /**
  * How far along everything is, 0..1: each job counts by its own share done (bytes, files and
  * percent can't be added together), a job of unknown size as running (no share yet, 0). Null when

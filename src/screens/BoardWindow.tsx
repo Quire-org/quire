@@ -1,8 +1,9 @@
 import { useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
 import { ArrowsIn, PushPin, PushPinSlash } from "@phosphor-icons/react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { listen } from "@tauri-apps/api/event";
+import { emitTo, listen } from "@tauri-apps/api/event";
 import { api, thumbUrl } from "../lib/api";
+import { onPresence } from "../lib/presence";
 import { AssetCache, drawPage, fontsReady } from "../scrapbook/render";
 import { migrated, pageOf, type ScrapDoc, type ScrapLibrary } from "../scrapbook/model";
 
@@ -57,6 +58,15 @@ export function BoardWindow({ id, root }: { id: string; root: string }) {
       window.removeEventListener("resize", onResize);
     };
   }, [id, root]);
+  // Looking at a board is being there (the vault may go idle with nobody there): the app is told, now and then.
+  useEffect(() => {
+    let said = 0;
+    return onPresence(() => {
+      if (Date.now() - said < 5000) return;
+      said = Date.now();
+      void emitTo("main", "someone-here").catch(() => {});
+    });
+  }, []);
   useEffect(() => assets.onLoad(() => setTick((t) => t + 1)), [assets]);
   useEffect(() => {
     if (doc) void fontsReady(doc).then(() => setTick((t) => t + 1));

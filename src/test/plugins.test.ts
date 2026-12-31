@@ -123,6 +123,15 @@ describe("plugin calls", () => {
     expect(directionFor("Albums/Other")).toBe("ltr");
   });
 
+  it("clears its overlays, and nothing else it has there", async () => {
+    const p = plugin(["overlay", "viewer"]);
+    usePlugins.setState({ panels: { demo: { title: "Demo", controls: [] } } } as never);
+    await dispatch(p, "overlay.set", { itemKey: metaFor(p, item).key, boxes: [{ x: 0, y: 0, w: 1, h: 0.1, text: "Hi" }] });
+    await dispatch(p, "overlay.clear", {});
+    expect(usePlugins.getState().overlays).toEqual({});
+    expect(Object.keys(usePlugins.getState().panels)).toEqual(["demo"]);
+  });
+
   it("shows images in overlay boxes and lets them go when replaced", async () => {
     const p = plugin(["overlay"]);
     const png = new Uint8Array([137, 80, 78, 71]);

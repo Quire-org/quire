@@ -5,6 +5,7 @@ import { Modal } from "./Modal";
 import { useStore } from "../store";
 import { api, canThumb, pickFolder, thumbUrl } from "../lib/api";
 import { fromRoot, within } from "../lib/filing";
+import { slashed, splitPath } from "../lib/moves";
 import { naturalCompare } from "../lib/format";
 import type { DirEntryInfo, Library, MediaItem } from "../lib/types";
 import { isEnter } from "../lib/hotkeys";
@@ -72,7 +73,7 @@ export function FolderBrowserHost() {
  * folder can be made in place. ⌫ (with nothing typed) goes up, ⏎ chooses.
  */
 function FolderBrowser({ pick, root, onAnswer }: { pick: Pick; root: string; onAnswer: (abs: string | null) => void }) {
-  const top = root.replace(/\/+$/, "");
+  const top = slashed(root).replace(/\/+$/, "");
   const library = useStore((x) => x.library);
   const all = useStore((x) => x.allItems);
   const startAt = (() => {
@@ -94,7 +95,7 @@ function FolderBrowser({ pick, root, onAnswer }: { pick: Pick; root: string; onA
     setEntries(null);
     api
       .listDir(root, dir)
-      .then((es) => live && setEntries(es.filter((e) => e.isDir && !e.name.startsWith(".") && fromRoot(top, e.path) !== library?.trashDir).sort((a, b) => naturalCompare(a.name, b.name))))
+      .then((es) => live && setEntries(es.map((e) => ({ ...e, path: slashed(e.path) })).filter((e) => e.isDir && !e.name.startsWith(".") && fromRoot(top, e.path) !== library?.trashDir).sort((a, b) => naturalCompare(a.name, b.name))))
       .catch(() => live && setEntries([]));
     return () => {
       live = false;
@@ -120,7 +121,7 @@ function FolderBrowser({ pick, root, onAnswer }: { pick: Pick; root: string; onA
   const crumbs = rel ? rel.split("/").map((name, i, parts) => ({ name, path: `${top}/${parts.slice(0, i + 1).join("/")}` })) : [];
   const shown = (entries ?? []).filter((e) => !q.trim() || e.name.toLowerCase().includes(q.trim().toLowerCase()));
   const reason = !rel && !pick.allowTop ? "The library itself" : rel && pick.why ? pick.why(rel) : null;
-  const name = crumbs.length ? crumbs[crumbs.length - 1].name : (top.split("/").pop() ?? top);
+  const name = crumbs.length ? crumbs[crumbs.length - 1].name : splitPath(top).name || top;
   const go = (to: string) => {
     setDir(to);
     setQ("");

@@ -205,3 +205,41 @@ describe("duplicate scan", () => {
     expect(matchVideos(long, other, SENSITIVITY.normal)).toBeNull();
   });
 });
+
+describe("a library closed while its look-alikes are looked at", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    fake.hashes.clear();
+    useDupes.setState({ groups: [], entries: [], running: false, cacheRoot: null, cache: {}, ignored: [], matched: null, scope: "all", folders: null });
+  });
+
+  it("keeps what was said not to be duplicates, and what it knows", async () => {
+    const items = [item("a.jpg", "image"), item("b.jpg", "image")];
+    const all = { root: "/root", allItems: items, allLoaded: true, allStale: false } as never;
+    useStore.setState(all);
+    const { lookAt } = await import("../dupesStore");
+    fake.cache = { version: 1, sigs: { "old.jpg": { size: 1, modified: 1, fp: "x" } }, ignored: [{ keys: ["a.jpg", "b.jpg"], fps: [] }] };
+    const { api } = await import("../lib/api");
+    vi.mocked(api.fileFingerprint).mockImplementationOnce(async () => {
+      useStore.setState({ root: null } as never);
+      return "fp";
+    });
+    await lookAt(items, { title: "Looking", source: "Test" });
+    expect(vi.mocked(api.fileFingerprint)).toHaveBeenCalled();
+    expect(vi.mocked(api.saveCache)).not.toHaveBeenCalled();
+
+    useStore.setState(all);
+    const { matchGroups } = await import("../lib/dupes");
+    await useDupes.getState().loadCache();
+    const cache = Object.fromEntries(items.map((i) => [i.key, { size: i.size, modified: i.modified, fp: "same" }]));
+    useDupes.setState({ cache: cache as never, candidates: items });
+    vi.mocked(matchGroups).mockImplementationOnce(async () => {
+      useStore.setState({ root: null } as never);
+      return [];
+    });
+    await useDupes.getState().matchCached();
+    expect(vi.mocked(matchGroups)).toHaveBeenCalled();
+    expect(vi.mocked(api.saveCache)).not.toHaveBeenCalled();
+    expect(useDupes.getState().matched).toBeNull();
+  });
+});

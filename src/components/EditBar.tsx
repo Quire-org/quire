@@ -59,7 +59,9 @@ export function EditBar({ item, items, videoDuration }: { item: MediaItem; items
     try {
       const out = await s.applyEdit(items, p, replace, (done, total, frac) => setProg({ done, total, frac }));
       if (out.length) s.toast(`${out.length} file${out.length === 1 ? "" : "s"} ${replace ? "overwritten" : "saved as copies"}`, "ok");
-      if (out.length === items.length) s.leaveEdit();
+      // Other pictures may be the ones being edited by now: theirs isn't thrown away.
+      const now = useStore.getState().editItems;
+      if (out.length === items.length && (now === items || !now.length)) s.leaveEdit();
     } finally {
       setBusy(false);
       setProg(null);

@@ -41,6 +41,7 @@ export function Trash() {
       // Back where it came from; to the root folder when that isn't known or is gone.
       const dest = from[item.key] ? dirOf(from[item.key]) : "";
       const res = await api.moveItem(s.root, item, dest).catch(() => (dest ? api.moveItem(s.root!, item, "") : Promise.reject(new Error(`could not restore ${item.name}`))));
+      if (useStore.getState().root !== s.root) return;
       // Through the store, as a move in the app: its rating, identity, series place and, by its
       // key, its tags, faces and artist go with it (moving the file alone left them in the trash).
       applyMove(res.moved, item, res.item, `Restored ${item.name}`);
@@ -60,6 +61,7 @@ export function Trash() {
     try {
       const parent = dirOf(f.orig);
       const moved = await api.moveDir(s.root, `${s.root}/${f.key}`, parent ? `${s.root}/${parent}` : s.root, "Trash").catch((e) => (wasStopped(e) ? Promise.reject(e) : parent ? api.moveDir(s.root!, `${s.root}/${f.key}`, s.root!, "Trash") : Promise.reject(new Error(`could not restore ${f.name}`))));
+      if (useStore.getState().root !== s.root) return;
       const to = keyAt(s.root, moved);
       // The album's rating, tags, language, cover and translation link, and its pages' everything, go back with it.
       followMoves([[f.key, to]], false, true);

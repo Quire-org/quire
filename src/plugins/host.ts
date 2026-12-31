@@ -15,6 +15,8 @@ import { can, canFetch, canLogin } from "./permissions";
 import { answer as findAnswer, libraryRoot, openLogin, provide as findProvide } from "./find";
 import { revokeImages, revokeShared, usePlugins } from "./store";
 import { useVersions } from "../versionsStore";
+import { whenShown } from "../lib/covered";
+import { splitPath } from "../lib/moves";
 import { mayGoOnline, NOT_CONNECTED } from "../lib/online";
 import { BUTTON_LOCATIONS, type ButtonLocation, type OverlayBox, type PanelControl, type PluginButton, type PluginInfo } from "./types";
 import { paintMasks } from "./brush";
@@ -577,6 +579,8 @@ export async function dispatch(p: PluginInfo, method: string, args: Record<strin
       return null;
 
     case "login.open": {
+      // A window of its own would stand over the lock of an idle vault: it waits until that opens.
+      await new Promise<void>((shown) => whenShown(shown));
       if (!mayGoOnline(p.id)) throw new Error(NOT_CONNECTED);
       const url = str(a.url, 4096, "url");
       if (!canLogin(p, url)) throw new Error(`not allowed to open a sign-in page on ${(() => { try { return new URL(url).hostname; } catch { return url; } })()}`);
@@ -590,6 +594,7 @@ export async function dispatch(p: PluginInfo, method: string, args: Record<strin
     }
 
     case "login.check": {
+      await new Promise<void>((shown) => whenShown(shown));
       if (!mayGoOnline(p.id)) throw new Error(NOT_CONNECTED);
       const url = str(a.url, 4096, "url");
       if (!canLogin(p, url)) throw new Error(`not allowed to open ${hostOf(url)}`);
@@ -750,12 +755,14 @@ let keepWaiting: { item: MediaItem; name: string; base64: string; by: MadeBy; re
 async function saveNextTo(it: MediaItem, name: string, base64: string, made: MadeBy) {
   const st = useStore.getState();
   if (!st.root) throw new Error("no folder is open");
-  const dir = it.primary.slice(0, it.primary.lastIndexOf("/"));
-  const path = await api.writeMediaFile(st.root, dir, name, base64, { from: it.primary, ...made });
-  st.set({ allStale: true, albumsLoaded: false });
-  void st.rescan(true);
-  void useVersions.getState().load(true);
-  return { name: path.split("/").pop(), key: `${it.key.slice(0, it.key.lastIndexOf("/") + 1)}${path.split("/").pop()}`, replaced: false };
+  const path = await api.writeMediaFile(st.root, splitPath(it.primary).dir, name, base64, { from: it.primary, ...made });
+  if (useStore.getState().root === st.root) {
+    st.set({ allStale: true, albumsLoaded: false });
+    void st.rescan(true);
+    void useVersions.getState().load(true);
+  }
+  const saved = splitPath(path).name;
+  return { name: saved, key: `${it.key.slice(0, it.key.lastIndexOf("/") + 1)}${saved}`, replaced: false };
 }
 
 /**
@@ -765,10 +772,12 @@ async function saveNextTo(it: MediaItem, name: string, base64: string, made: Mad
 async function replaceWith(it: MediaItem, name: string, base64: string, made: MadeBy) {
   const st = useStore.getState();
   if (!st.root || !st.library) throw new Error("no folder is open");
-  const own = (it.primary.split("/").pop() ?? name).replace(/\.[^.]+$/, "") + (/\.[^.]+$/.exec(name)?.[0] ?? "");
+  const own = splitPath(it.primary).name.replace(/\.[^.]+$/, "") + (/\.[^.]+$/.exec(name)?.[0] ?? "");
   const r = await api.replaceMediaFile(st.root, st.library, it, own, base64, made.by, made.note);
-  st.absorbEdit(it, r.item, true);
-  void useVersions.getState().load(true);
+  if (useStore.getState().root === st.root) {
+    st.absorbEdit(it, r.item, true);
+    void useVersions.getState().load(true);
+  }
   return { name: r.item.name, key: r.item.key, replaced: true };
 }
 
@@ -1018,6 +1027,8 @@ useStore.subscribe((s, prev) => {
   for (const parts of Object.values(ps.shared)) for (const part of Object.values(parts)) revokeShared(part);
   tokenOf.clear();
   keyOfToken.clear();
+  albumItems.clear();
+  bitmaps.clear();
   usePlugins.setState({ overlays: {}, directions: [], shared: {}, keeping: null, colourPick: null, panelOpen: null, brush: { ...ps.brush, itemKey: null, strokes: [] } });
   if (prev.root) for (const p of ps.list) if (p.state.enabled && p.manifest) ps.reload(p.id);
 });

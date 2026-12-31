@@ -1,5 +1,7 @@
 // First: the saved settings get Quire's names before any module reads them.
 import "./lib/formerly";
+// Then the first listeners on the window, which hold its keys while the vault is idle.
+import "./lib/covered";
 import React from "react";
 import ReactDOM from "react-dom/client";
 import "./look";

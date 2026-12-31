@@ -75,7 +75,7 @@ const GROUPS: { label: string; pages: { id: Page; label: string; icon: ReactNode
     pages: [
       { id: "backup", label: "Backup", icon: <CloudArrowUp />, words: "copy drive" },
       { id: "drive", label: "Drive health", icon: <HardDrive />, words: "disk smart check" },
-      { id: "vault", label: "Vault", icon: <LockKey />, words: "encrypt passphrase lock" },
+      { id: "vault", label: "Vault", icon: <LockKey />, words: "encrypt passphrase lock idle away minutes boards" },
     ],
   },
   { label: "App", pages: [{ id: "updates", label: "Updates", icon: <ArrowCircleUp />, words: "update version new release download restart check plugins extensions github" }] },

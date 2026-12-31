@@ -284,7 +284,7 @@ function cleanFiles(p: PluginInfo, v: Record<string, unknown>): FindFiles {
     },
     folder: text(v?.folder, 160),
     files,
-    animation: zip && frames.length ? { zip, name: text(a!.name, 160) || "animation.mp4", frames } : null,
+    animation: zip && frames.length ? { zip, name: text(a!.name, 160) || "animation.gif", frames } : null,
   };
 }
 

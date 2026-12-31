@@ -621,6 +621,10 @@ async function invoke(cmd: string, args: Record<string, unknown> = {}): Promise<
     case "vault_forget":
       mockVault.remembered = false;
       return null;
+    case "vault_idle":
+      // The page covers itself; the rest is the backend's to refuse.
+      if (!mockVault.unlocked) throw new Error("vault is locked");
+      return null;
     case "vault_lock":
       mockVault.unlocked = false;
       mockRecovered = 0;
@@ -1084,6 +1088,14 @@ async function invoke(cmd: string, args: Record<string, unknown> = {}): Promise<
       if (!site) throw "mock: no network";
       return site.image(String(args.url));
     }
+    case "find_frames": {
+      // Each frame a picture of the made-up site's, one after another.
+      const site = await fakeSite;
+      if (!site) throw "mock: no network";
+      const frames = await Promise.all((args.files as string[]).map(async (f) => new Uint8Array(await site.image(`${args.url}/${f}`))));
+      const head = new Uint32Array([frames.length, ...frames.map((f) => f.length)]);
+      return new Blob([head, ...frames]).arrayBuffer();
+    }
     case "find_clear":
       return null;
     case "faces_load": {
@@ -1146,6 +1158,7 @@ async function invoke(cmd: string, args: Record<string, unknown> = {}): Promise<
     }
     case "faces_rename":
     case "faces_forget":
+    case "faces_drop":
       return null;
     case "home_load":
       return args.device ? (mockDeviceHomes[String(args.device)] ?? null) : mockHome;
@@ -1225,7 +1238,7 @@ async function invoke(cmd: string, args: Record<string, unknown> = {}): Promise<
       return works.map((w, n) => ({
         key: w.key,
         files: w.animation
-          ? [`/mock/cache/find/${n}/${w.animation.name}`]
+          ? [`/mock/cache/find/${n}/${w.animation.name.replace(/\.\w+$/, "")}.gif`]
           : w.files.map((f) => {
               const at = `/mock/cache/find/${n}/${f.name}`;
               if (f.url) downloaded.set(at, f.url);

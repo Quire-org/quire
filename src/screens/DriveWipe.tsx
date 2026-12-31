@@ -4,7 +4,7 @@ import { api } from "../lib/api";
 import { Modal } from "../components/Modal";
 import { formatBytes } from "../lib/format";
 import { IS_MOBILE } from "../lib/platform";
-import { useJobs } from "../lib/jobs";
+import { runningNow } from "../lib/activity";
 import type { WipePlan } from "../lib/types";
 
 /** The name a whole wipe gives the drive unless another is typed: nothing of whose it was. */
@@ -88,7 +88,7 @@ function WipeConfirm({ kind, plan, root, onClose }: { kind: Kind; plan: WipePlan
   const go = async () => {
     // Nothing else at work on the library (an index, a backup, an import): it would lose its footing
     // as the library closes, or write to the drive as it is wiped.
-    if (useJobs.getState().jobs.length) return void useStore.getState().toast("Something is still running in Activity: let it finish, or stop it, before wiping the drive.", "warn");
+    if (runningNow()) return void useStore.getState().toast("Something is still running in Activity: let it finish, or stop it, before wiping the drive.", "warn");
     onClose();
     const s = useStore.getState();
     // Closed and locked first: nothing of the library is written while its drive is wiped. Not

@@ -10,7 +10,7 @@ use crate::jobs::{control, in_batches};
 use crate::tagging::{flush_tag_index, tag_index_lock};
 use crate::vault::{self, Vault};
 use crate::unlocks::{self, By, What};
-use crate::{blocking, drive, formerly, jobctl, libdocs, library, media, ops, pdf, quick, thumbs, with_ctx, with_ctx_read, VS, VaultLock};
+use crate::{blocking, drive, formerly, idle, jobctl, libdocs, library, media, ops, pdf, quick, thumbs, with_ctx, with_ctx_read, VS, VaultLock};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -23,6 +23,8 @@ use std::time::{Duration, Instant};
 pub(crate) struct VaultStatus {
     exists: bool,
     unlocked: bool,
+    /// Open for what runs, and waiting for the passphrase (see `idle`).
+    idle: bool,
     has_recovery: bool,
     /// Plain files outside the vault that could still be encrypted.
     plaintext_files: usize,
@@ -51,7 +53,8 @@ pub(crate) async fn vault_status(vs: VS<'_>, root: String) -> Result<VaultStatus
             // Only read, and let go before the walk below: a large library's walk would otherwise
             // hold every other command that wants the vault.
             let guard = vs.read().unwrap_or_else(|p| p.into_inner());
-            let open = guard.as_ref().filter(|v| v.root == root);
+            // Idle, it is locked to a page loaded since: nothing of it is said.
+            let open = guard.as_ref().filter(|v| v.root == root && !idle::hidden(&root));
             // Not what only keeps an empty folder there.
             (open.is_some(), open.map(|v| v.entries().iter().filter(|e| e.rel.rsplit('/').next() != Some(fsx::KEEP)).count()).unwrap_or(0), open.map(Vault::unmarked).unwrap_or(0))
         };
@@ -60,6 +63,7 @@ pub(crate) async fn vault_status(vs: VS<'_>, root: String) -> Result<VaultStatus
         Ok(VaultStatus {
             exists,
             unlocked,
+            idle: idle::is(&root),
             has_recovery: exists && Vault::has_recovery(&root),
             plaintext_files: plain.len(),
             plaintext_bytes: plain.iter().map(|f| f.size).sum(),
@@ -237,6 +241,23 @@ fn after_proof<T>(vs: &VaultLock, proof: Proof, what: What, doing: &str, f: impl
     Ok(out)
 }
 
+/// An idle vault opened to the person again: `theirs` checks what they gave against the vault that is
+/// open, which its running jobs go on using (opening it a second time would cut across them). False
+/// when it isn't idle: it is unlocked as any other.
+pub(crate) fn back_from_idle(vs: &VaultLock, root: &Path, theirs: impl FnOnce(&Vault) -> Result<(), String>) -> Result<bool, String> {
+    if !idle::is(root) {
+        // Another vault opened in its place would end what runs in the idle one.
+        return if idle::any() { Err(idle::IS_IDLE.into()) } else { Ok(false) };
+    }
+    let guard = vs.read().unwrap_or_else(|p| p.into_inner());
+    let open = guard.as_ref().filter(|v| v.root == root);
+    if let Some(v) = open {
+        theirs(v).map_err(|e| unlock_failed(root, e))?;
+    }
+    idle::end(root);
+    Ok(open.is_some())
+}
+
 /// Create a vault and return its recovery code (shown once).
 #[tauri::command]
 pub(crate) async fn vault_create(vs: VS<'_>, root: String, passphrase: String) -> Result<String, String> {
@@ -262,6 +283,9 @@ pub(crate) async fn vault_unlock(vs: VS<'_>, root: String, passphrase: String) -
     let vs = vs.share();
     blocking(move || {
         let root = PathBuf::from(root);
+        if back_from_idle(&vs, &root, |v| v.check_passphrase(&passphrase, vault::WRONG_PASSPHRASE))? {
+            return Ok(unlocked(&vs, &root, By::Passphrase));
+        }
         not_while_a_vault_job_runs(&root, "unlock it")?;
         let v = Vault::unlock(&root, &passphrase).map_err(|e| unlock_failed(&root, e))?;
         *vs.write().unwrap_or_else(|p| p.into_inner()) = Some(v);
@@ -277,6 +301,9 @@ pub(crate) async fn vault_unlock_recovery(vs: VS<'_>, root: String, code: String
     let vs = vs.share();
     blocking(move || {
         let root = PathBuf::from(root);
+        if back_from_idle(&vs, &root, |v| v.check_recovery_code(&code, vault::WRONG_CODE))? {
+            return Ok(unlocked(&vs, &root, By::Recovery));
+        }
         not_while_a_vault_job_runs(&root, "unlock it")?;
         let v = Vault::unlock_with_recovery(&root, &code).map_err(|e| unlock_failed(&root, e))?;
         *vs.write().unwrap_or_else(|p| p.into_inner()) = Some(v);
@@ -315,8 +342,15 @@ pub(crate) async fn vault_unlock_quick(vs: VS<'_>, root: String) -> Result<u32, 
     let vs = vs.share();
     blocking(move || {
         let root = PathBuf::from(&root);
-        not_while_a_vault_job_runs(&root, "unlock it")?;
+        if !idle::is(&root) {
+            not_while_a_vault_job_runs(&root, "unlock it")?;
+        }
+        // Nothing of the vault held while the prompt is up: what runs in an idle one goes on.
         let key = zeroize::Zeroizing::new(quick::unlock(&root, "unlock the media vault")?);
+        if back_from_idle(&vs, &root, |v| if v.is_key(&key) { Ok(()) } else { Err("the key kept on this device doesn't open this vault".into()) })? {
+            return Ok(unlocked(&vs, &root, By::Device));
+        }
+        not_while_a_vault_job_runs(&root, "unlock it")?;
         let v = Vault::unlock_with_key(&root, *key)?;
         *vs.write().unwrap_or_else(|p| p.into_inner()) = Some(v);
         vault_opened(&vs, &root);
@@ -335,6 +369,34 @@ pub(crate) async fn vault_lock(vs: VS<'_>) -> Result<(), String> {
     .await
 }
 
+/// The open vault goes idle (see `idle`): what runs goes on, and nothing else gets at the library
+/// until it is unlocked again. A board's window and a site's sign-in close, shown or not (they are
+/// out of sight, not gone, while the app itself is hidden), and a site's check that is on show. (One
+/// that is hidden stays, as a site's own session does: what runs may be loading through them.)
+#[tauri::command]
+pub(crate) async fn vault_idle(app: tauri::AppHandle, vs: VS<'_>) -> Result<(), String> {
+    let vs = vs.share();
+    let gone = blocking(move || open_goes_idle(&vs)).await;
+    #[cfg(desktop)]
+    for (label, window) in tauri::Manager::webview_windows(&app) {
+        if label.starts_with("board-") || label.starts_with("login-") || (label.starts_with("check-") && window.is_visible().unwrap_or(true)) {
+            let _ = window.destroy();
+        }
+    }
+    #[cfg(not(desktop))]
+    let _ = app;
+    gone
+}
+
+pub(crate) fn open_goes_idle(vs: &VaultLock) -> Result<(), String> {
+    let guard = vs.read().unwrap_or_else(|p| p.into_inner());
+    let root = &guard.as_ref().ok_or("vault is locked")?.root;
+    // A recovery unlock no longer stands in for a proof: whoever comes back shows it's them.
+    forget_recovered(root);
+    idle::begin(root);
+    Ok(())
+}
+
 /// Lock the vault, if one is open.
 pub(crate) fn lock_vault_now(vs: &VaultLock) {
     // The tag index's and the faces' latest go into the vault while it is still open; then what was
@@ -346,6 +408,7 @@ pub(crate) fn lock_vault_now(vs: &VaultLock) {
     // Dropping the vault writes its index if anything is unsaved.
     *vs.write().unwrap_or_else(|p| p.into_inner()) = None;
     if let Some(root) = root {
+        idle::end(&root);
         forget_recovered(&root);
         let_go_of(Some(&root));
         thumbs::forget_under(&root.to_string_lossy());
@@ -601,6 +664,13 @@ pub(crate) struct Encrypted {
     pub(crate) rel: String,
     pub(crate) path: PathBuf,
     pub(crate) size: u64,
+    /// The original as it was before it was read (`stamp_of`): one changed since isn't what was encrypted.
+    pub(crate) stamp: Option<(u64, std::time::SystemTime)>,
+}
+
+pub(crate) fn stamp_of(p: &Path) -> Option<(u64, std::time::SystemTime)> {
+    let m = std::fs::metadata(p).ok()?;
+    Some((m.len(), m.modified().ok()?))
 }
 
 fn encrypt_all(vs: &VaultLock, root: PathBuf, job: Option<String>, on_progress: tauri::ipc::Channel<VaultProgress>) -> Result<usize, String> {
@@ -641,6 +711,8 @@ fn encrypt_all(vs: &VaultLock, root: PathBuf, job: Option<String>, on_progress: 
     let mut since = std::time::Instant::now();
     let mut bytes = 0u64;
     let mut n = 0usize;
+    // Files changed, moved or trashed as they were being encrypted: passed over, and said at the end.
+    let mut left: Vec<String> = Vec::new();
     let run = (|| -> Result<(), String> {
         for (i, f) in files.iter().enumerate() {
             let rel = media::rel_key(&root, &f.path);
@@ -649,30 +721,32 @@ fn encrypt_all(vs: &VaultLock, root: PathBuf, job: Option<String>, on_progress: 
             // go: each file is wholly in the vault, or wholly not, whenever the job waits or ends.
             let full = batch.iter().map(|e| e.size).sum::<u64>() >= room;
             if !batch.is_empty() && (ctl.paused() || ctl.stopped() || full || since.elapsed() >= ENCRYPT_BATCH) {
-                n += settle(vs, &root, &mut batch)?;
+                n += settle(vs, &root, &mut batch, &mut left)?;
                 since = std::time::Instant::now();
             }
             if !ctl.go_on() {
                 return Ok(());
             }
-            // The slow part, encrypting, shares the vault: browsing it, scans and pictures go on meanwhile.
-            let sealed = {
-                let g = vs.read().unwrap_or_else(|p| p.into_inner());
-                let v = g.as_ref().filter(|v| v.root == root).ok_or("vault is locked")?;
-                let sealed = v.seal(&f.path)?;
-                if let Err(e) = v.note_pending(sealed.id()) {
-                    v.keys().discard(sealed);
-                    return Err(e);
+            // The slow part, encrypting, holds nothing of the vault: all else goes on meanwhile, locking it too.
+            let open = |g: &Option<Vault>| g.as_ref().filter(|v| v.root == root).map(Vault::keys).ok_or("vault is locked");
+            let keys = open(&vs.read().unwrap_or_else(|p| p.into_inner()))?;
+            let stamp = stamp_of(&f.path);
+            let sealed = match keys.seal(&f.path) {
+                Ok(s) => s,
+                // The file went, not the drive.
+                Err(_) if stamp_of(&f.path).is_none() && root.is_dir() => {
+                    left.push(rel);
+                    continue;
                 }
-                sealed
+                Err(e) => return Err(e),
             };
-            batch.push(Encrypted { sealed, rel, path: f.path.clone(), size: f.size });
+            batch.push(Encrypted { sealed, rel, path: f.path.clone(), size: f.size, stamp });
             bytes += f.size;
         }
         Ok(())
     })();
     // What is encrypted is named and its originals go, whether the run ended, stopped or failed.
-    let settled = settle(vs, &root, &mut batch);
+    let settled = settle(vs, &root, &mut batch, &mut left);
     if let Ok(k) = settled {
         n += k;
     }
@@ -680,13 +754,18 @@ fn encrypt_all(vs: &VaultLock, root: PathBuf, job: Option<String>, on_progress: 
     settled?;
     prune_empty_dirs(&root, &root);
     let _ = on_progress.send(VaultProgress { done: files.len(), total: files.len(), bytes, total_bytes, current: String::new() });
-    Ok(n)
+    match &left[..] {
+        [] => Ok(n),
+        [one] => Err(format!("{n} files encrypted. {one} changed or was moved meanwhile and stayed as it is: Encrypt again to take it in.")),
+        [first, rest @ ..] => Err(format!("{n} files encrypted. {first} and {} more changed or were moved meanwhile and stayed as they are: Encrypt again to take them in.", rest.len())),
+    }
 }
 
 /// A batch of encrypted files named in the index in one write, then their originals deleted.
 /// A write that fails (the drive full, the vault locked meanwhile) takes the batch back: its objects
-/// are deleted and the originals stay, as if it had never been encrypted.
-pub(crate) fn settle(vs: &VaultLock, root: &Path, batch: &mut Vec<Encrypted>) -> Result<usize, String> {
+/// are deleted and the originals stay, as if it had never been encrypted. So does one alone whose
+/// original changed since it was read, or went (`left`: their names).
+pub(crate) fn settle(vs: &VaultLock, root: &Path, batch: &mut Vec<Encrypted>, left: &mut Vec<String>) -> Result<usize, String> {
     if batch.is_empty() {
         return Ok(0);
     }
@@ -699,6 +778,11 @@ pub(crate) fn settle(vs: &VaultLock, root: &Path, batch: &mut Vec<Encrypted>) ->
         }
         return Err("vault is locked".into());
     };
+    let (items, changed): (Vec<_>, Vec<_>) = items.into_iter().partition(|e| e.stamp.is_some() && stamp_of(&e.path) == e.stamp);
+    for e in changed {
+        vault::remove_either(&objects, e.sealed.id());
+        left.push(e.rel);
+    }
     let mut ids = Vec::with_capacity(items.len());
     let mut done = Vec::with_capacity(items.len());
     let mut rest = items.into_iter();
@@ -718,7 +802,7 @@ pub(crate) fn settle(vs: &VaultLock, root: &Path, batch: &mut Vec<Encrypted>) ->
         match v.commit(e.sealed, &name) {
             Ok(_) => {
                 ids.push(id);
-                done.push(e.path);
+                done.push((e.path, e.stamp));
             }
             Err(err) => {
                 failed = Some(err);
@@ -756,7 +840,12 @@ pub(crate) fn settle(vs: &VaultLock, root: &Path, batch: &mut Vec<Encrypted>) ->
     drop(g);
     // Every original goes, even past one that won't: the first refusal is said after.
     let mut gone = 0;
-    for (_, path) in &named {
+    for (_, (path, stamp)) in &named {
+        // Changed in the moment the index was written: both stay, the change is only in this one.
+        if stamp_of(path).is_some_and(|now| Some(now) != *stamp) {
+            left.push(path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default());
+            continue;
+        }
         match std::fs::remove_file(path) {
             Ok(()) => gone += 1,
             Err(e) => {

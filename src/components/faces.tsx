@@ -3,7 +3,7 @@ import { Plus } from "@phosphor-icons/react";
 import { canThumb, faceUrl, mediaUrl } from "../lib/api";
 import { formatTime } from "../lib/format";
 import type { FaceView, MediaItem } from "../lib/types";
-import { nameMatches, useFaceMode, usePeople, type PeopleDoc, type Person, type PersonKind } from "../peopleStore";
+import { mayBe, nameMatches, useFaceMode, usePeople, type PeopleDoc, type Person, type PersonKind } from "../peopleStore";
 import { useStore } from "../store";
 import { fold, sameName } from "../lib/names";
 import { isEnter } from "../lib/hotkeys";
@@ -37,7 +37,8 @@ export function shared<A extends unknown[], R>(make: (...from: A) => R): (...fro
 export const put = <K, V>(m: Map<K, V[]>, k: K, v: V) => void (m.get(k)?.push(v) ?? m.set(k, [v]));
 
 /** A face cut from its picture, square, with some of what is around it (`around`: how much more than the face). */
-export const FaceCrop = memo(function FaceCrop({ face, size, around = 1.8, className = "" }: { face: FaceView; size: number; around?: number; className?: string }) {
+export const FaceCrop = memo(function FaceCrop({ face, size, around: asked = 1.8, className = "" }: { face: Portrait; size: number; around?: number; className?: string }) {
+  const around = face.framed ? 1 : asked;
   const items = useItems();
   const root = useStore((s) => s.root);
   const item = items.get(face.key);
@@ -78,14 +79,16 @@ export function atItsMoment(face: FaceView) {
   if (face.at != null) useFaceMode.setState({ on: true, marking: false, picked: [face.id], moment: { key: face.key, at: face.at, face: face.id } });
 }
 
-/** The face that stands for a person: theirs chosen, else their biggest. */
-export function portraitOf(person: Person, faces: FaceView[]): FaceView | null {
+/** The face that stands for a person: theirs chosen (as they framed it), else their biggest. */
+export function portraitOf(person: Person, faces: FaceView[]): Portrait | null {
   const chosen = person.portrait != null ? faces.find((f) => f.id === person.portrait) : null;
-  return chosen ?? bestFace(faces);
+  return chosen && person.crop ? { ...chosen, bbox: person.crop, framed: true } : (chosen ?? bestFace(faces));
 }
+/** A face as it stands for someone; `framed`: its box is the square to show, with nothing more around it. */
+type Portrait = FaceView & { framed?: boolean };
 
 /** The face that shows someone best: the largest, as surely a face as it is. */
-export const bestFace = (faces: FaceView[]) => faces.reduce<FaceView | null>((best, f) => (!best || f.size * f.score > best.size * best.score ? f : best), null);
+const bestFace = (faces: FaceView[]) => faces.reduce<FaceView | null>((best, f) => (!best || f.size * f.score > best.size * best.score ? f : best), null);
 
 /** Each person's faces. */
 export function useFacesOf(): Map<string, FaceView[]> {
@@ -126,7 +129,7 @@ export function NameField({ kind, onDone, placeholder, anyKind, focus = true, re
   const typed = text.trim();
   const options = useMemo((): NameOption[] => {
     // Of either kind where it may be either (someone in a picture with no face to show it).
-    const all = Object.values(people ?? {}).filter((x) => anyKind || x.kind === kind);
+    const all = Object.values(people ?? {}).filter((x) => anyKind || mayBe(x, kind, facesOf.get(x.id) ?? []));
     if (!typed) return lately.map((n) => all.find((x) => fold(x.name) === n)).filter((x): x is Person => !!x).map((person) => ({ person }));
     const found = nameMatches(all, typed, (id) => facesOf.get(id)?.length ?? 0).slice(0, 6);
     // No one by exactly that name: a new one, last.
@@ -190,7 +193,7 @@ export function NameField({ kind, onDone, placeholder, anyKind, focus = true, re
               <span className="ellipsis grow">
                 {m.name}
                 {m.kind === "character" && m.from && <span className="faint"> · {m.from}</span>}
-                {anyKind && m.kind !== kind && <span className="faint"> · {m.kind}</span>}
+                {m.kind !== kind && <span className="faint"> · {m.kind}</span>}
               </span>
               <span className="mono faint small">{n.toLocaleString("en-GB")}</span>
               {on && <kbd className="kbd">⏎</kbd>}

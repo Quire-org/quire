@@ -98,7 +98,7 @@ describe("the tag index", () => {
   it("is made with the picture and word matcher alone: the anime tagger is optional", async () => {
     await open();
     expect(useTags.getState().target).toEqual({ embedder: "siglip2", tagger: "" });
-    expect((await useTags.getState().pending("images")).length).toBe(8);
+    expect(await useTags.getState().pending("images")).toHaveLength(8);
     await useTags.getState().startIndex();
     // Pictures, crops on, the tagger not asked for.
     expect(be.runs.map((r) => [r.tag, r.models])).toEqual([[false, { embedder: "siglip2", tagger: "", parts: true, drawnOnly: true, paused: false }]]);
@@ -188,6 +188,42 @@ describe("the tag index", () => {
     await useTags.getState().flush();
     expect((be.saved as TagData).resumeIndex).toBeUndefined();
     await act(async () => useStore.setState({ root: "/vol" } as never));
+  });
+
+  it("carries on in a library closed and opened again in the same run of the app", async () => {
+    await open();
+    be.saved = { ...(be.saved as TagData), resumeIndex: { paused: false } };
+    for (let i = 1; i <= 2; i++) {
+      be.current.indexed = {};
+      be.runs = [];
+      await act(async () => useStore.setState({ root: null } as never));
+      useTags.setState({ loaded: false, data: null, indexing: null });
+      be.saved = { ...(be.saved as TagData), resumeIndex: { paused: false } };
+      await act(async () => useStore.setState({ root: "/vol" } as never));
+      await vi.waitFor(() => expect(be.runs.length).toBe(1));
+      await vi.waitFor(() => expect(useTags.getState().indexing).toBeNull());
+    }
+  });
+
+  it("reads the albums to index as a job, which can be stopped, and keeps nothing of a library left meanwhile", async () => {
+    await open();
+    const albums = ["A", "B"].map((key) => ({ key, name: key, path: `/vol/${key}`, count: 1 }));
+    useStore.setState({ albums, albumsLoaded: true } as never);
+    const { useJobs } = await import("../lib/jobs");
+    const reading = useTags.getState().pending("albums");
+    const job = await vi.waitFor(() => {
+      const j = useJobs.getState().jobs.find((x) => x.source === "Tags");
+      expect(j?.total).toBe(2);
+      return j!;
+    });
+    (job.stop as () => void)();
+    expect(await reading).toBeNull();
+    expect(useJobs.getState().jobs).toEqual([]);
+    const again = useTags.getState().pending("albums");
+    useStore.setState({ root: "/other" } as never);
+    expect(await again).toBeNull();
+    expect(useTags.getState().data?.albums ?? {}).toEqual({});
+    useStore.setState({ root: "/vol", albums: [] } as never);
   });
 
   it("can index without crops", async () => {

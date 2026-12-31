@@ -15,7 +15,7 @@ import type { FaceView, FacesSorted, MediaItem, TagName } from "./lib/types";
 import { useStore } from "./store";
 import type { TagSettings } from "./tagsStore";
 import { allSources } from "./lib/sources";
-import { carriedToTwins, faceTwins, mirrored } from "./lib/faceTwins";
+import { carriedToTwins, doubled, faceTwins, mirrored } from "./lib/faceTwins";
 import { keyUnder } from "./home/board";
 import { fold, sameName } from "./lib/names";
 
@@ -35,6 +35,11 @@ export interface Person {
   tag?: string | null;
   /** The face shown for them; their biggest when none is chosen. */
   portrait: number | null;
+  /**
+   * How their portrait is cut from its picture, when framed by hand: a square of the picture (left,
+   * top, right, bottom, in fractions of it). Goes with `portrait`: another face has its own.
+   */
+  crop?: [number, number, number, number];
   added: number;
   /** The stickers on their banner (Scrapbook's, by id). */
   banner?: string;
@@ -103,6 +108,13 @@ const labelsOf = (doc: PeopleDoc) => ({
   not: Object.entries(doc.not).flatMap(([id, ps]) => ps.map((p) => [Number(id), p] as [number, string])),
 });
 
+/** Someone shown by this face (null: their best), framed by hand (`crop`) or not; the framing of the last one goes with it. */
+function withPortrait(person: Person, portrait: number | null, crop?: Person["crop"]): Person {
+  const { crop: _was, ...rest } = person;
+  void _was;
+  return { ...rest, portrait, ...(crop ? { crop } : {}) };
+}
+
 /** `person` out of these pictures' "in it, no face to show it" (a picture left with no one drops out). */
 function withoutPresent(present: PeopleDoc["present"], keys: string[], person: string): PeopleDoc["present"] {
   if (!present || !keys.some((k) => present[k]?.includes(person))) return present;
@@ -155,6 +167,12 @@ async function pictureKind(key: string, faces: FaceView[]): Promise<"photo" | "d
 }
 const newId = () => `pe${Date.now().toString(36)}${Math.random().toString(36).slice(2, 7)}`;
 export const kindOfFace = (f: FaceView): PersonKind => (f.kind === "drawn" ? "character" : "person");
+
+/**
+ * Whether someone may be who a face of this kind is: one of that kind, or the other kind with a face
+ * of it already (what someone is can be said by hand, whatever their pictures are).
+ */
+export const mayBe = (person: Person, kind: PersonKind, faces: FaceView[]) => person.kind === kind || faces.some((f) => kindOfFace(f) === kind);
 
 interface PeopleState {
   doc: PeopleDoc | null;
@@ -214,14 +232,15 @@ interface PeopleState {
   bringBack(faces: number[]): void;
   /** Who each face put aside looks most like, if anyone. */
   likeAside(): Promise<FacesSorted["matches"]>;
-  setPortrait(person: string, face: number): void;
+  /** The face shown for them, and, framed by hand, the square of its picture (`Person.crop`). */
+  setPortrait(person: string, face: number, crop?: Person["crop"]): void;
   setBanner(person: string, banner: string | null): void;
   rename(person: string, name: string): void;
   /** A character's series; null for none. */
   setFrom(person: string, from: string | null): void;
   /** A character's tagger name: picked, none (null), or worked out again (undefined). */
   setTag(person: string, tag: string | null | undefined): void;
-  /** A person a character, or a character a person: only someone with no faces yet (a face is a photo's or a drawing's). */
+  /** A person a character, or a character a person, whatever their pictures are. */
   setKind(person: string, kind: PersonKind): void;
   /** `from` is the same as `into`: their faces go there. */
   merge(from: string, into: string): void;
@@ -295,6 +314,30 @@ export const usePeople = create<PeopleState>((set, get) => {
     peopleSave.schedule(get().docRoot!);
   };
   const resort = () => void get().sort();
+  /** Who is called this and may be who a face of this kind is (`mayBe`): one of that kind first. */
+  const called = (d: PeopleDoc, name: string, kind: PersonKind): Person | undefined => {
+    const all = Object.values(d.people).filter((p) => sameName(p.name, name));
+    return all.find((p) => p.kind === kind) ?? all.find((p) => mayBe(p, kind, facesGiven(d, p.id)));
+  };
+  /** The faces given someone. */
+  const facesGiven = (d: PeopleDoc, person: string) =>
+    Object.entries(d.faces).flatMap(([id, a]) => {
+      const f = a.p === person ? get().byId.get(Number(id)) : undefined;
+      return f ? [f] : [];
+    });
+  /** Said when the faces kept with the library don't go along with its files. */
+  const couldnt = (what: string) => (e: unknown) => useStore.getState().toast(`Faces couldn't ${what}: ${String(e).replace(/^Error: /, "")}`, "warn");
+  /** The faces as read, without those found twice, which go from the index too (all of them, if they can't). */
+  const eachOnce = async (root: string, faces: FaceView[], doc: PeopleDoc): Promise<FaceView[]> => {
+    const gone = new Set(doubled(faces, doc));
+    if (!gone.size) return faces;
+    try {
+      await api.facesDrop(root, [...gone]);
+    } catch {
+      return faces;
+    }
+    return faces.filter((f) => !gone.has(f.id));
+  };
   /**
    * The faces read again (after a scan, a move, faces forgotten), the document as it is in memory:
    * reading it too would drop what is not saved yet.
@@ -303,8 +346,11 @@ export const usePeople = create<PeopleState>((set, get) => {
     const root = get().docRoot;
     if (!root) return;
     const faces = await Promise.resolve().then(() => api.facesLoad(root)).catch(() => null);
-    if (!faces || useStore.getState().root !== root || get().docRoot !== root) return;
-    set({ faces: faces.faces, byId: new Map(faces.faces.map((f) => [f.id, f])), scanned: faces.scanned, noCharacters: new Set(faces.noCharacters ?? []) });
+    const doc = get().doc;
+    if (!faces || !doc || useStore.getState().root !== root || get().docRoot !== root) return;
+    const once = await eachOnce(root, faces.faces, doc);
+    if (useStore.getState().root !== root || get().docRoot !== root) return;
+    set({ faces: once, byId: new Map(once.map((f) => [f.id, f])), scanned: faces.scanned, noCharacters: new Set(faces.noCharacters ?? []) });
     await get().sort();
   };
   let held = false;
@@ -365,7 +411,9 @@ export const usePeople = create<PeopleState>((set, get) => {
       }
       // Its version stays as read: one made by a newer Quire isn't saved back as this one's.
       const doc: PeopleDoc = { ...empty(), ...((raw && typeof raw === "object" ? raw : {}) as Partial<PeopleDoc>) };
-      set({ doc, docRoot: root, faces: faces.faces, byId: new Map(faces.faces.map((f) => [f.id, f])), scanned: faces.scanned, noCharacters: new Set(faces.noCharacters ?? []), open: get().docRoot === root ? get().open : null, undo: get().docRoot === root ? get().undo : null });
+      const once = await eachOnce(root, faces.faces, doc);
+      if (useStore.getState().root !== root) return;
+      set({ doc, docRoot: root, faces: once, byId: new Map(once.map((f) => [f.id, f])), scanned: faces.scanned, noCharacters: new Set(faces.noCharacters ?? []), open: get().docRoot === root ? get().open : null, undo: get().docRoot === root ? get().undo : null });
       await get().sort();
     },
 
@@ -402,7 +450,7 @@ export const usePeople = create<PeopleState>((set, get) => {
       const clean = name.trim().slice(0, 120);
       if (!d || !first || !clean) return null;
       const kind = kindOfFace(first);
-      const same = Object.values(d.people).find((p) => p.kind === kind && sameName(p.name, clean));
+      const same = called(d, clean, kind);
       const id = same?.id ?? newId();
       change(
         (doc) => ({
@@ -441,7 +489,7 @@ export const usePeople = create<PeopleState>((set, get) => {
       const d = get().doc;
       const clean = name.trim().slice(0, 120);
       if (!d || !clean) return null;
-      const same = Object.values(d.people).find((p) => p.kind === kind && sameName(p.name, clean));
+      const same = called(d, clean, kind);
       const id = same?.id ?? newId();
       change(
         (doc) => ({
@@ -516,7 +564,7 @@ export const usePeople = create<PeopleState>((set, get) => {
           const not = { ...d.not };
           for (const f of faces) not[String(f)] = [...new Set([...(not[String(f)] ?? []), person])];
           const portrait = d.people[person]?.portrait;
-          return { ...d, not, faces: Object.fromEntries(Object.entries(d.faces).filter(([id, a]) => !(a.p === person && gone.has(Number(id))))), people: portrait != null && gone.has(portrait) ? { ...d.people, [person]: { ...d.people[person], portrait: null } } : d.people };
+          return { ...d, not, faces: Object.fromEntries(Object.entries(d.faces).filter(([id, a]) => !(a.p === person && gone.has(Number(id))))), people: portrait != null && gone.has(portrait) ? { ...d.people, [person]: withPortrait(d.people[person], null) } : d.people };
         },
         `${faces.length} face${faces.length === 1 ? "" : "s"} not ${who}`,
       );
@@ -541,8 +589,8 @@ export const usePeople = create<PeopleState>((set, get) => {
       return api.facesLike(docRoot, labelsOf(doc), doc.no);
     },
 
-    setPortrait(person, face) {
-      change((d) => (d.people[person] ? { ...d, people: { ...d.people, [person]: { ...d.people[person], portrait: face } } } : d), "Portrait changed");
+    setPortrait(person, face, crop) {
+      change((d) => (d.people[person] ? { ...d, people: { ...d.people, [person]: withPortrait(d.people[person], face, crop) } } : d), "Portrait changed");
     },
 
     setBanner(person, banner) {
@@ -577,8 +625,10 @@ export const usePeople = create<PeopleState>((set, get) => {
 
     setKind(person, kind) {
       const d = get().doc;
-      if (!d?.people[person] || Object.values(d.faces).some((a) => a.p === person)) return;
+      if (!d?.people[person] || d.people[person].kind === kind) return;
       change((doc) => ({ ...doc, people: { ...doc.people, [person]: { ...doc.people[person], kind } } }), kind === "character" ? "Made a character" : "Made a person");
+      // Only a character is known to the tagger by name.
+      resort();
     },
 
     merge(from, into) {
@@ -690,6 +740,7 @@ export const usePeople = create<PeopleState>((set, get) => {
       if (!root || get().scanning) return;
       await useStore.getState().loadAll();
       await get().load();
+      if (useStore.getState().root !== root) return;
       const { useTags } = await import("./tagsStore");
       const tags = useTags.getState().data;
       const recheck = get().toRecheck(tags);
@@ -764,12 +815,21 @@ export const usePeople = create<PeopleState>((set, get) => {
       const present: Record<string, string[]> = {};
       for (const tag of names) {
         const keys = Object.keys(tagged).filter((k) => tagged[k].includes(tag));
-        // A person or a character, as most of their pictures' faces are.
+        // A character when most of their pictures are drawn, as far as is known (a folder's say, the
+        // tag index, else the faces found in it); else a person.
+        const drawn = keys.map((k) => {
+          const said = faceKind(d, data, k);
+          if (said) return said === "drawn";
+          const here = facesIn.get(k);
+          return here ? here.filter((f) => f.kind === "drawn").length * 2 > here.length : null;
+        });
+        const known = drawn.filter((x) => x !== null);
+        const more = known.filter(Boolean).length * 2 - known.length;
+        // As many drawn as not: as most of the faces in them are.
         const all = keys.flatMap((k) => facesIn.get(k) ?? []);
-        // None found: as the pictures are, drawn ones being those the anime tagger looked at.
-        const kind: PersonKind = all.length ? (all.filter((f) => f.kind === "drawn").length > all.length / 2 ? "character" : "person") : keys.filter((k) => data.auto[k]).length > keys.length / 2 ? "character" : "person";
+        const kind: PersonKind = more > 0 || (more === 0 && all.filter((f) => f.kind === "drawn").length * 2 > all.length) ? "character" : "person";
         const name = tag.slice(prefix.length).replace(/[_-]+/g, " ").trim() || tag;
-        const there = Object.values(people).find((p) => p.kind === kind && sameName(p.name, name))?.id;
+        const there = (Object.values(people).find((p) => p.kind === kind && sameName(p.name, name)) ?? called(d, name, kind))?.id;
         const id = there ?? newId();
         if (!there) {
           people[id] = { id, name, kind, from: null, portrait: null, added: Date.now() };
@@ -849,7 +909,7 @@ export const usePeople = create<PeopleState>((set, get) => {
 
     follow(pairs) {
       const root = get().docRoot;
-      if (root && root === useStore.getState().root) void api.facesRename(root, pairs).then(reloadFaces, () => {});
+      if (root && root === useStore.getState().root) void api.facesRename(root, pairs).then(reloadFaces, couldnt("follow the pictures that moved"));
       const move = (k: string) => pairs.find(([from]) => keyUnder(k, from));
       const moved = (k: string) => {
         const m = move(k);
@@ -878,7 +938,7 @@ export const usePeople = create<PeopleState>((set, get) => {
 
     forget(prefix) {
       const root = get().docRoot;
-      if (root && root === useStore.getState().root) void api.facesForget(root, prefix).then(reloadFaces, () => {});
+      if (root && root === useStore.getState().root) void api.facesForget(root, prefix).then(reloadFaces, couldnt("be let go with the pictures that went"));
       // A picture's key exactly, or a folder (`prefix` ending in a slash, or a folder's name) on a slash: not any key that starts the same.
       const folder = prefix.endsWith("/") ? prefix : `${prefix}/`;
       const gone = (k: string) => k === prefix || k.startsWith(folder) || k.startsWith(`${prefix}#`);

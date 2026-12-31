@@ -4,7 +4,7 @@
 use crate::documents::blob_name;
 use crate::jobs::control;
 use crate::plugincmds::{registry, require};
-use crate::{blocking, dupes, edit, jobctl, media, plugins, staged, with_ctx, VS};
+use crate::{animation, blocking, dupes, jobctl, media, plugins, staged, with_ctx, VS};
 use serde::Serialize;
 use std::path::{Path, PathBuf};
 use tauri::ipc::Response;
@@ -53,6 +53,24 @@ pub(crate) async fn find_image(app: tauri::AppHandle, id: String, url: String, h
     Ok(Response::new(blocking(move || plugins::find_image(&granted, &url, &headers)).await?))
 }
 
+/// An animation's frames, for Find to play before it is imported: fetched as an image is, unpacked in
+/// memory only, and handed over in one piece (see `animation::Frames::packed`).
+#[tauri::command]
+pub(crate) async fn find_frames(app: tauri::AppHandle, id: String, url: String, files: Vec<String>, headers: std::collections::BTreeMap<String, String>, job: Option<String>, on_progress: tauri::ipc::Channel<u64>) -> Result<Response, String> {
+    let reg = registry(&app)?;
+    require(&reg, &id, "find")?;
+    let granted = reg.effective_permissions(&id);
+    let packed = blocking(move || {
+        let (_job, ctl) = control(job.as_deref(), "Loading an animation", "Find");
+        let zip = plugins::find_frames(&granted, &url, &headers, |got| {
+            let _ = on_progress.send(got);
+            ctl.go_on()
+        })?;
+        animation::Frames::open(zip, &files)?.packed()
+    });
+    Ok(Response::new(packed.await?))
+}
+
 #[derive(Debug, Clone, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct FindFile {
@@ -75,7 +93,7 @@ struct FindAnimation {
     frames: Vec<FindFrame>,
 }
 
-/// A pick to download: its files, or an animation's frames (made into an MP4).
+/// A pick to download: its files, or an animation's frames (made into a GIF).
 #[derive(Debug, Clone, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct FindWork {
@@ -177,64 +195,34 @@ pub(crate) async fn find_download(app: tauri::AppHandle, id: String, works: Vec<
     .await
 }
 
-/// The most one frame of an animation, and all of them, may unpack to.
-const MAX_FRAME: u64 = 64 * 1024 * 1024;
-
-const MAX_FRAMES: u64 = 4 * 1024 * 1024 * 1024;
-
-/// An animation: its frames' zip downloaded and unpacked, then played at their timings into an MP4.
-fn find_animation(granted: &[String], headers: &std::collections::BTreeMap<String, String>, anim: &FindAnimation, dir: &Path, ctl: &std::sync::Arc<jobctl::Control>) -> Result<(PathBuf, u64), String> {
-    let frames_dir = dir.join("frames");
-    let zip_path = dir.join("frames.zip");
-    // ffmpeg reads its frames from files and writes a file: those are in the clear for the moment it
-    // takes. However it ends (stopped, a frame missing, ffmpeg failing), they go before this returns;
-    // the video is kept encrypted as the rest.
-    let out = dir.join(safe_file_name(&anim.name));
-    let clear = dir.join(format!("clear-{}", safe_file_name(&anim.name)));
-    let made = animation_in_the_clear(granted, headers, anim, &frames_dir, &zip_path, &clear, ctl);
-    let _ = std::fs::remove_dir_all(&frames_dir);
-    let _ = std::fs::remove_file(&zip_path);
-    let got = match made {
-        Ok(got) => got,
+/// An animation: its frames' zip downloaded, then made into a GIF at their timings, sealed as it is written.
+fn find_animation(granted: &[String], headers: &std::collections::BTreeMap<String, String>, anim: &FindAnimation, dir: &Path, ctl: &jobctl::Control) -> Result<(PathBuf, u64), String> {
+    let zip = dir.join("frames.zip");
+    let got = plugins::download_to(granted, &anim.zip, headers, &zip, |_| ctl.go_on())?;
+    let frames = staged::read_all(&zip);
+    let _ = std::fs::remove_file(&zip);
+    let (files, delays): (Vec<String>, Vec<u32>) = anim.frames.iter().map(|f| (f.file.clone(), f.delay)).unzip();
+    let mut frames = animation::Frames::open(frames?, &files)?;
+    let out = dir.join(gif_name(&anim.name));
+    let mut sealed = staged::Writer::create(&out)?;
+    match frames.write_gif(&delays, &mut sealed, || ctl.go_on()) {
+        Ok(()) => sealed.finish().map(|_| (out, got)),
         Err(e) => {
-            let _ = std::fs::remove_file(&clear);
-            return Err(e);
+            sealed.discard();
+            Err(e)
         }
-    };
-    staged::seal_file(&clear, &out)?;
-    Ok((out, got))
+    }
 }
 
-/// The frames unpacked into `frames_dir` and played into `clear`; how much was downloaded.
-fn animation_in_the_clear(granted: &[String], headers: &std::collections::BTreeMap<String, String>, anim: &FindAnimation, frames_dir: &Path, zip_path: &Path, clear: &Path, ctl: &std::sync::Arc<jobctl::Control>) -> Result<u64, String> {
-    std::fs::create_dir_all(frames_dir).map_err(|e| e.to_string())?;
-    let got = plugins::download_to(granted, &anim.zip, headers, zip_path, |_| ctl.go_on())?;
-    let mut zip = zip::ZipArchive::new(std::io::Cursor::new(staged::read_all(zip_path)?)).map_err(|e| format!("the frames didn't unpack: {e}"))?;
-    // A frame not there by its name is taken by its place among the zip's pictures (a platform that
-    // keeps the frames but not their names gives them by number).
-    let mut pictures: Vec<String> = zip.file_names().filter_map(|n| n.ok()).filter(|n| !n.ends_with('/') && media::classify(Path::new(n.as_ref())) == Some(media::MediaKind::Image)).map(|n| n.into_owned()).collect();
-    pictures.sort();
-    let mut frames = Vec::with_capacity(anim.frames.len());
-    let mut unpacked = 0u64;
-    for (i, f) in anim.frames.iter().enumerate() {
-        let name = safe_file_name(&f.file);
-        let at = if zip.index_for_name(&f.file).is_some() { f.file.clone() } else { pictures.get(i).cloned().ok_or_else(|| format!("frame {} is missing from the zip", f.file))? };
-        if !ctl.go_on() {
-            return Err("stopped".into());
-        }
-        let mut entry = zip.by_name(&at).map_err(|_| format!("frame {} is missing from the zip", f.file))?;
-        // A frame no larger than a picture can be, and all of them no larger than an animation: a zip
-        // that unpacks to more is refused, not let fill the disk.
-        let mut file = std::fs::File::create(frames_dir.join(&name)).map_err(|e| e.to_string())?;
-        let copied = std::io::copy(&mut std::io::Read::take(&mut entry, MAX_FRAME + 1), &mut file).map_err(|e| e.to_string())?;
-        unpacked += copied;
-        if copied > MAX_FRAME || unpacked > MAX_FRAMES {
-            return Err("the animation's frames are larger than an animation's can be".into());
-        }
-        frames.push((name, f.delay));
-    }
-    edit::frames_to_mp4(frames_dir, &frames, clear, ctl)?;
-    Ok(got)
+/// An animation's file name as a GIF's, whatever kind of file the plugin named it as.
+fn gif_name(name: &str) -> String {
+    let name = safe_file_name(name);
+    let path = Path::new(&name);
+    let stem = match (path.file_stem(), path.extension()) {
+        (Some(stem), Some(ext)) if ext.eq_ignore_ascii_case("zip") || media::classify(path).is_some() => stem.to_string_lossy().into_owned(),
+        _ => name,
+    };
+    format!("{stem}.gif")
 }
 
 /// Find's downloads, once Import has them (or they aren't wanted): gone from this computer.
@@ -246,4 +234,16 @@ pub(crate) async fn find_clear(app: tauri::AppHandle) -> Result<(), String> {
         _ => Ok(()),
     })
     .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_animation_is_named_as_the_gif_it_is() {
+        for (given, kept) in [("12_loop.mp4", "12_loop.gif"), ("12.zip", "12.gif"), ("12.GIF", "12.gif"), ("ver. 2", "ver. 2.gif"), ("", "file.gif")] {
+            assert_eq!(gif_name(given), kept);
+        }
+    }
 }

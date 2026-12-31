@@ -176,8 +176,14 @@ fn unit(mut v: Vec<f32>) -> Option<Vec<f32>> {
 /// 1 a part, 2 the tagger's, dimensions u16, scale f32, that many signed bytes), little-endian.
 type Vectors = (HashMap<String, Emb>, HashMap<String, Vec<Emb>>, HashMap<String, Emb>);
 
-fn read_vectors(bytes: &[u8]) -> Result<Vectors, String> {
+/// Every record that reads, and whether that was all of it: a file cut short gives those before the cut.
+fn read_vectors(bytes: &[u8]) -> (Vectors, bool) {
     let mut out: Vectors = Default::default();
+    let whole = read_records(bytes, &mut out).is_ok();
+    (out, whole)
+}
+
+fn read_records(bytes: &[u8], out: &mut Vectors) -> Result<(), String> {
     if bytes.len() < 4 || &bytes[..4] != MAGIC {
         return Err("not a vectors file".into());
     }
@@ -206,7 +212,7 @@ fn read_vectors(bytes: &[u8]) -> Result<Vectors, String> {
             }
         }
     }
-    Ok(out)
+    Ok(())
 }
 
 fn write_record(out: &mut Vec<u8>, key: &str, kind: u8, e: &Emb) {
@@ -222,19 +228,24 @@ impl Index {
     /// An index from its files (`vectors`: the bytes file, which version 2 didn't have).
     pub fn from_files(root: &Path, f: IndexFile, vectors: Option<&[u8]>) -> Index {
         let b64 = base64::engine::general_purpose::STANDARD;
-        let (mut vecs, parts, anime) = vectors.and_then(|b| read_vectors(b).ok()).unwrap_or_default();
+        let ((mut vecs, parts, anime), whole) = vectors.map_or_else(|| (Vectors::default(), true), read_vectors);
         for (k, s) in f.embeddings {
             let Ok(bytes) = b64.decode(s) else { continue };
             let scale = f.scales.get(&k).copied().unwrap_or(1.0);
             vecs.entry(k).or_insert_with(|| Emb::new(bytes.into_iter().map(|b| b as i8).collect(), scale));
         }
-        let known = !vecs.is_empty() || !f.auto.is_empty() || !f.indexed.is_empty();
+        // A picture whose vector was lost with the damage isn't indexed: it is again, with the next run.
+        let mut indexed = f.indexed;
+        if !whole {
+            indexed.retain(|k, _| vecs.contains_key(k));
+        }
+        let known = !vecs.is_empty() || !f.auto.is_empty() || !indexed.is_empty();
         let (embedder, tagger) = match (f.embedder.is_empty(), known) {
             (false, _) => (f.embedder, f.tagger),
             (true, true) => (FIRST_EMBEDDER.into(), FIRST_TAGGER.into()),
             (true, false) => (String::new(), String::new()),
         };
-        Index { root: root.to_path_buf(), journal: f.journal, saved_journal: f.journal, embedder, tagger, vecs, parts, anime, auto: f.auto, indexed: f.indexed, dirty: false, saved: Instant::now() }
+        Index { root: root.to_path_buf(), journal: f.journal, saved_journal: f.journal, embedder, tagger, vecs, parts, anime, auto: f.auto, indexed, dirty: !whole, saved: Instant::now() }
     }
 
     pub fn from_file(root: &Path, f: IndexFile) -> Index {
@@ -583,6 +594,22 @@ mod tests {
     fn back(i: &Index) -> Index {
         let (f, bytes) = i.to_files();
         Index::from_files(Path::new("/r"), serde_json::from_str(&serde_json::to_string(&f).unwrap()).unwrap(), Some(&bytes))
+    }
+
+    #[test]
+    fn a_vectors_file_cut_short_leaves_what_it_lost_to_index_again() {
+        let mut i = ix();
+        for k in ["a", "b", "c"] {
+            put(&mut i, k, &[1.0, 0.0, 0.0]);
+        }
+        let (f, bytes) = i.to_files();
+        let whole = Index::from_files(Path::new("/r"), i.to_files().0, Some(&bytes));
+        assert!(whole.indexed.len() == 3 && !whole.dirty());
+        let cut = Index::from_files(Path::new("/r"), f, Some(&bytes[..bytes.len() - 2]));
+        assert_eq!((cut.len(), cut.indexed.len()), (2, 2));
+        assert!(cut.indexed.keys().all(|k| cut.vecs.contains_key(k)) && cut.dirty());
+        let junk = Index::from_files(Path::new("/r"), i.to_files().0, Some(b"junk"));
+        assert!(junk.is_empty() && junk.indexed.is_empty());
     }
 
     #[test]

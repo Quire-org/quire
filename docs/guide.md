@@ -23,7 +23,7 @@ How Quire works, screen by screen, and its keys. The [README](../README.md) has 
   a shorter window scrolls as before. Blocks: what waits to sort, Import, Who is this?, faces to check,
   duplicates, series to decide, what saved Find searches found (each platform under its logo),
   what is in Find's basket (a row per platform under its logo, or the first few of each with
-  their logo when small), what extensions share, artists suggested; the albums you were reading
+  their logo when small), what extensions share, artists new with your imports; the albums you were reading
   at their page, recently viewed, where you were, **Jump in** (saved searches you pick,
   from any platform: one click runs it in its platform's Find); this day in other years,
   **Pictures** (the newest first or a random handful, of the pictures its filters choose: your
@@ -183,6 +183,21 @@ How Quire works, screen by screen, and its keys. The [README](../README.md) has 
   On a phone or tablet the vault locks as Quire leaves the screen, and nothing of the library
   shows on coming back before the lock does. With Face ID on, it is asked for at once, as the
   app starts and as it comes back; the lock opens with the passphrase or the recovery code too.
+  **Idle** (`⌘L`, the moon in the top bar, or *Go idle* on the Vault page; on a computer) hides
+  the whole app behind a lock while what runs in Activity goes on and finishes: a long import or an
+  Encrypt can be left alone without leaving the library open. The lock says how much is running and
+  how far it is, never what. The passphrase, the recovery code or quick unlock brings everything
+  back as it was left; boards in windows of their own, and a site's sign-in, close. For a minute
+  after the last activity the vault stays open behind the lock, then it is locked for good (its key
+  leaves memory), which changes nothing about coming back. A paused activity counts as running.
+  **When you're away** (the Vault page) does it by itself: go idle, or lock and close (which ends
+  what runs), after as many minutes as you choose without a key, the pointer or a touch in Quire.
+  It says so half a minute before. A video playing counts as you being there until it has played
+  through once; a slideshow doesn't. With *Exclude boards*, no time counts while a board is open in
+  its own window, as a reference beside a drawing app. A computer that slept past the time finds the vault idle or
+  closed as it wakes. When something is unfinished (an edit, a cover, an open dialog, a new
+  recovery code not ticked as saved) or couldn't be saved, the vault goes idle in place of closing,
+  so nothing is lost. The choice is kept with the library.
   **A new passphrase or recovery code** (in the Vault page, on the computer or the phone) asks
   you to show it's you first, in whichever way you have: the current passphrase, the recovery
   code, or Touch ID / Face ID on a Mac or phone that remembers the vault. So a passphrase
@@ -202,7 +217,8 @@ How Quire works, screen by screen, and its keys. The [README](../README.md) has 
   unlocking there then says so ("2 wrong tries on this device since the last unlock"). A library without a vault
   keeps no such log, and removing the vault removes it.
   What a vault cannot do: stop someone who has your passphrase, or who sits at your unlocked
-  Mac, from reading the files. Blob sizes also remain visible.
+  Mac, from reading the files (idle keeps out whoever sits at the app, but while something runs
+  the key is in the computer's memory, as with the vault open). Blob sizes also remain visible.
   The vault spreads its files over 256 folders, so no folder grows huge (a vault from an
   earlier version moves into them by itself, as a job in Activity). A FAT32 drive stores no
   file of 4 GB or more and looks a file up one folder entry at a time: exFAT or APFS suit a
@@ -320,11 +336,14 @@ How Quire works, screen by screen, and its keys. The [README](../README.md) has 
   of their others (someone else in a tagged picture) doesn't count for them until checked: their
   card says how many are "to check". Each person has a page: their pictures
   with the face marked (pick some, or right-click: `X` remove from them, `S` someone else, `U` the portrait), the years
-  (click one to see it), who they're often with, rename and "Same as…" (someone with no face yet
-  can be made a character or a person), and for a character where they are from (the series in
+  (click one to see it), who they're often with, rename, "Same as…", and making a person a character
+  or a character a person at any time. A click on their portrait shows every face of theirs to choose
+  it from, and the one chosen is framed as you like (drag, scroll or the slider to zoom); `U` on a
+  picture they are in several times (a manga page) asks which face the same way. A
+  character's page also has where they are from (the series in
   their pictures, as the tagger or their platform says, suggested) and their character tag, the
   tagger's name for them that tells the matching who a drawn face is (worked out from their
-  pictures or their name, or picked, or none); under a banner from the
+  pictures or their name, or picked, or none). Each page is under a banner from the
   theme's sticker book that takes stickers anywhere (Stickers on it: one clicked or dragged from
   the shelf, then moved, resized, turned, right-clicked for more). A tag folder you used for people can become people ("From tags…"):
   each tag a person, a tagged picture's only face theirs; the tags go, undoably. A tagged picture
@@ -345,21 +364,26 @@ How Quire works, screen by screen, and its keys. The [README](../README.md) has 
   (`↑` `↓` another, `⇧⏎` a new one by exactly what is typed). In the viewer several faces can be
   picked at once and named together. On a phone or tablet People shows everyone named and their
   pictures, and a person's suggested faces one at a time: swiped right for yes, left for no, up
-  to skip one you aren't sure of (a tag's suggestions the same way, from its page). Kept with the
+  to skip one you aren't sure of (a tag's suggestions the same way, from its page); `…` on their
+  page renames them, chooses their portrait and makes a person a character or back. Kept with the
   library, in its vault when it has one, and following pictures through moves.
 - **Artists** (`W`, in Collections): who made the pictures, one artist a picture. Each artist has a
   page with their pictures, and when linked to their account on a platform Find has, their icon,
   what they say about themselves and their other pages (website, X: a site a line, the several
   addresses of one account together; a site Find has a plugin for shows its icon and links them
   there in one press), downloaded and kept with the library; they are found by name or by their account (in Latin letters, for a name in another
-  script), with their icon wherever one is picked. Pictures brought in through Find suggest their
-  artist at the top of the screen, to accept or turn down (all at once too; the list folds away to
-  a line), and a work Find's "Do I have this?"
+  script), with their icon wherever one is picked. What comes in through Find is given its artist by
+  itself, albums too, and the artist made when there is none yet. The screen has two lists: *Yours*,
+  the artists you follow on a platform, add or name yourself, and *From imports*, the others who
+  came with what you brought in; right-click one (or the button on their page) to move them to the
+  other list, and they stay there. *Merge with…* makes two artists one, such as someone of yours
+  and the account an import from another platform came from: pictures, albums, accounts and all. An
+  artist you remove isn't made again by an import. A work Find's "Do I have this?"
   surely finds in the library gives its copies the work's artist (undoably; copies with another
   artist are left as they are). Give pictures an artist by hand from a selection in Browse
   (Artist…), the picture on show in Sort (`⇧W`), or an album (right-click it in Albums; an album's
   pages go with it), and from Find's artist pages add them to your artists. Wherever an artist is
-  added from a platform (a suggestion, Find's artist page, "Do I have this?"), they can instead be
+  added from a platform (Find's artist page, "Do I have this?"), they can instead be
   linked to one of yours (Link to an existing artist…, names alike first): the account is theirs
   too, and fills in only what they lack. A linked artist's page
   has tabs: *Theirs*; *From* the platform, *in your library*, a look through their works on the platform
@@ -395,7 +419,12 @@ How Quire works, screen by screen, and its keys. The [README](../README.md) has 
   source looks such pictures up too. A picture's source in Info opens in Find, on its platform.
   Right-click has all of it. `I` imports what is chosen: the
   works download in Activity and come in through Import with the duplicate review, single
-  pictures into a bucket, a work of several pages as an album, an animation as an MP4 (needs ffmpeg). Each
+  pictures into a bucket, a work of several pages as an album, a series or single pictures (Import as,
+  looking closer or by right-click; "Make a series…" chooses the pages that belong
+  together, as many series as you like, and the others come in on their own), an animation as a GIF
+  that keeps each frame's time (256 colours, as GIFs have; no ffmpeg needed). Looked at closer, an
+  animation plays (a click or `P` pauses it). The side panel hides on its own by the tab on its edge,
+  what is on the right staying; the basket is then a button over the works. Each
   picture keeps where it came from (its id, link, title, artist and tags) through moves, and
   works already in the library are marked. A platform's tags can come typed (artist, series,
   character), shown so on a work, and a character's name tells People who is in it.
@@ -403,7 +432,7 @@ How Quire works, screen by screen, and its keys. The [README](../README.md) has 
   that can tell a picture by how it looks, in Activity; what is found waits for a yes (either
   picture clicked shows yours and the work large side by side, to tell whether they are the
   same), and a match said yes to becomes the picture's source as if it had come in through Find (its tags
-  linked to yours come in, its artist is suggested). An artist met on two platforms (a page in
+  linked to yours come in, and it is given its artist). An artist met on two platforms (a page in
   common) is offered to be joined into one on their page in Artists. **Saved searches**: ☆ by a
   search's title (or an artist's page filtered by a tag) keeps it in the side panel; when a
   platform opens they are asked what is new since you last opened them (in Activity, or Check),

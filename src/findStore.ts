@@ -16,6 +16,7 @@ import { useDupes } from "./dupesStore";
 import { finder, useFinders, type FindAccount, type FindArtist, type FindFiles, type FindItem } from "./plugins/find";
 import { freshIn, nameFor, newestOf, sameView, saveable, type SavedSearch } from "./lib/savedSearches";
 import { allSources, hasWork } from "./lib/sources";
+import { unpackFrames } from "./lib/frames";
 
 interface FindView {
   section: string;
@@ -61,7 +62,7 @@ export type BasketItem = FindItem & { only?: number[]; album?: boolean; as?: Imp
  * besides, to undo when its last page is taken out again (`into`: it put the work into the basket,
  * `chose`: it chose the work to import).
  */
-export type PagesPicked = { into: boolean; chose: boolean };
+type PagesPicked = { into: boolean; chose: boolean };
 
 /**
  * The pages a work brings in once page `i` is picked or taken out again (`only`: the pages picked so
@@ -934,7 +935,9 @@ async function credit(platform: string, item: FindItem, found: MediaItem[]): Pro
   const linked = linkedArtist(doc, on, item.author.id);
   const already = linked ? keys.filter((k) => doc.items[k]?.includes(linked.id)).length : 0;
   const others = keys.filter((k) => doc.items[k]?.length && !(linked && doc.items[k].includes(linked.id))).length;
-  const open = keys.filter((k) => !doc.items[k]?.length);
+  // Not what was said not to be theirs, nor for an account whose artist was removed.
+  const no = new Set(doc.notTheirs ?? []);
+  const open = !linked && doc.dismissed.includes(`${on}:${item.author.id}`) ? [] : keys.filter((k) => !doc.items[k]?.length && !(linked && no.has(`${linked.id}|${k}`)));
   if (!open.length) return linked ? { id: linked.id, name: linked.name, given: [], already, others } : undefined;
   const id = await useArtists.getState().accept({ key: `${on}:${item.author.id}`, platform: on, authorId: item.author.id, name: item.author.name, account: item.author.account, url: item.author.url ?? null, items: open, artist: linked });
   const artist = id ? useArtists.getState().doc?.artists[id] : null;
@@ -1138,6 +1141,34 @@ export function findImage(pluginId: string, url: string): Promise<string> {
   images.set(k, entry);
   evict();
   return entry.p;
+}
+
+/** The animations played last, kept to play again at once: a few, as each can hold many MB. */
+const animations = new Map<string, Promise<{ pictures: Blob[]; delays: number[] }>>();
+const ANIMATIONS_KEPT = 3;
+
+/** An animation's frames and how long each shows (ms), fetched through its plugin, in Activity (`title`); `gone` stops it. */
+export function findFrames(pluginId: string, id: string, title: string, gone?: AbortSignal): Promise<{ pictures: Blob[]; delays: number[] }> {
+  if (!mayGoOnline(pluginId)) return Promise.reject(new Error(NOT_CONNECTED));
+  // The site too: a plugin of several has its own works on each.
+  const k = JSON.stringify([pluginId, useFinders.getState().finders[pluginId]?.sites?.current ?? null, id]);
+  const got =
+    animations.get(k) ??
+    (async () => {
+      const { animation } = await finder.files(pluginId, id);
+      if (!animation) throw new Error("the platform gave no frames for it");
+      if (!mayGoOnline(pluginId)) throw new Error(NOT_CONNECTED);
+      if (gone?.aborted) throw new Error("stopped");
+      const headers = useFinders.getState().finders[pluginId]?.imageHeaders ?? {};
+      const packed = await api.findFrames(pluginId, animation.zip, animation.frames.map((f) => f.file), headers, title, gone);
+      return { pictures: unpackFrames(packed), delays: animation.frames.map((f) => f.delay) };
+    })();
+  // Used again: to the back of the line, the oldest let go.
+  animations.delete(k);
+  animations.set(k, got);
+  got.catch(() => animations.get(k) === got && animations.delete(k));
+  for (const old of [...animations.keys()].slice(0, -ANIMATIONS_KEPT)) animations.delete(old);
+  return got;
 }
 
 /** A platform's image once `show` (in view): its object URL, or null while it loads or if it can't. */

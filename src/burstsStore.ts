@@ -68,6 +68,11 @@ export function openBurst(keys: readonly string[], from: "sort" | "dupes") {
 
 export const closeBurst = () => useBurstPick.setState({ burst: null });
 
+// Its pictures are the library's: it closes with it.
+useStore.subscribe((s, prev) => {
+  if (s.root !== prev.root) closeBurst();
+});
+
 /**
  * Shots put back from the trash (⌘Z after choosing, or Restore in the trash): the burst they were
  * chosen out of is offered again whole, the ones kept then with them, as they would join it now.

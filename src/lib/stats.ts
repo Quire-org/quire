@@ -1,6 +1,7 @@
 import { useEffect, type RefObject } from "react";
 import { create } from "zustand";
 import { api } from "./api";
+import { isCovered } from "./covered";
 import { standings, type Pair, type Standing } from "./duels";
 import { registerPending } from "./pending";
 import type { MediaItem } from "./types";
@@ -663,6 +664,8 @@ function onTiles(entries: IntersectionObserverEntry[]) {
     } else if (!tile.timer) {
       tile.timer = setTimeout(() => {
         tile.timer = undefined;
+        // Behind the lock of an idle vault nobody sees it.
+        if (isCovered()) return;
         const id = `${tile.where}\n${tile.key}`;
         const now = Date.now();
         if (now - (seenAt.get(id) ?? 0) < SEEN_AGAIN_MS) return;

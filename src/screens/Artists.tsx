@@ -1,7 +1,7 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState, type MouseEvent } from "react";
 import { ConnectGate } from "../components/ConnectGate";
 import { openUrl } from "@tauri-apps/plugin-opener";
-import { ArrowClockwise, ArrowLeft, ArrowSquareOut, Basket, Camera, Check, GitMerge, Link as LinkIcon, MagnifyingGlass, PencilSimple, Plus, Trash, X } from "@phosphor-icons/react";
+import { ArrowClockwise, ArrowLeft, ArrowSquareOut, ArrowsLeftRight, Basket, Camera, Check, GitMerge, Link as LinkIcon, MagnifyingGlass, PencilSimple, Plus, Trash, X } from "@phosphor-icons/react";
 import { TopNav, SideToggle } from "../components/TopNav";
 import { Thumb, ALBUM_RATIO } from "../components/Thumb";
 import { ArtistIcon } from "../components/ArtistIcon";
@@ -14,9 +14,8 @@ import { StickerBanner } from "../components/StickerBanner";
 import { FollowButton } from "../components/FollowButton";
 import { ContextMenu, type MenuItem } from "../components/ContextMenu";
 import { ask } from "../components/Confirm";
-import { Popover } from "../components/Popover";
-import { eachOnce, loadPref, savePref, useStore } from "../store";
-import { albumArtistKey, countsOf, worksOf, foundOnce, linkedArtist, sameArtists, suggestionsFor, useArtists, type ArtistLink, type ArtistSuggestion, type FoundWork, type LocalArtist, type StyleLike } from "../artistsStore";
+import { eachOnce, useStore } from "../store";
+import { albumArtistKey, countsOf, worksOf, foundOnce, linkedArtist, sameArtists, listOf, useArtists, type ArtistLink, type ArtistList, type FoundWork, type LocalArtist, type StyleLike } from "../artistsStore";
 import { SURE_MATCH } from "../lib/findCheck";
 import { useFind, useFindImage, useHave } from "../findStore";
 import { finder as finders_, useFinders, type Finder, type FindArtist, type FindItem } from "../plugins/find";
@@ -31,8 +30,9 @@ type Order = "pictures" | "name" | "newest";
 /**
  * Artists: who made the library's pictures. Each has a page with their pictures, and, when linked
  * to a platform account, their icon, what they say about themselves and their other pages, kept
- * with the library. Pictures brought in through Find suggest their artist at the top; nothing is
- * given an artist until it is accepted. Pictures are given one by hand from a selection in Browse.
+ * with the library. Pictures brought in through Find are given their artist by themselves; those who
+ * only came in so are a list of their own, apart from the ones followed or kept by hand (`listOf`).
+ * Pictures are given one by hand from a selection in Browse.
  */
 export function Artists() {
   const a = useArtists();
@@ -46,6 +46,11 @@ export function Artists() {
     void a.load();
     void useStore.getState().loadAll();
   }, [a, root]);
+  // Whether each is followed on their platforms, for the lists: those not asked about yet are.
+  const loaded = !!a.doc;
+  useEffect(() => {
+    if (loaded) void useArtists.getState().askAbout(Object.keys(useArtists.getState().doc?.artists ?? {}));
+  }, [loaded, root]);
 
   const open = a.open && a.doc?.artists[a.open] ? a.doc.artists[a.open] : null;
 
@@ -117,33 +122,29 @@ function ArtistsSide({ q, setQ, order, setOrder, findRef }: { q: string; setQ: (
           <Plus /> Add
         </button>
       </div>
-      <p className="small dim find-side-help">Pictures brought in with Find suggest their artist here. To give pictures an artist yourself, select them in Browse and choose Artist….</p>
+      <p className="small dim find-side-help">What comes in with Find is given its artist by itself. To give pictures an artist yourself, select them in Browse and choose Artist….</p>
     </aside>
   );
 }
 
-/* ---------- the roster, with what Find suggests ---------- */
+/* ---------- the roster: yours, and who came in with imports ---------- */
 
-/** What Find suggests, folded to a line: kept on this computer, until it is opened again. */
-const FOLDED_KEY = "quire.artists.suggestionsFolded";
+export const LISTS: { id: ArtistList; label: string; to: string; empty: string }[] = [
+  { id: "yours", label: "Yours", to: "Move to yours", empty: "None of yours yet: artists you follow on a platform, add by name, or move here from imports." },
+  { id: "imported", label: "From imports", to: "Move to imports", empty: "No one here: who made what you bring in with Find comes up here, unless you follow them." },
+];
+/** The list chosen last, kept for coming back; until one is, yours (or the imports while none are yours). */
+let lastList: ArtistList | null = null;
+export const firstList = (artists: LocalArtist[]): ArtistList => (artists.length && !artists.some((a) => listOf(a) === "yours") ? "imported" : "yours");
 
 function Roster({ q, order }: { q: string; order: Order }) {
   const doc = useArtists((s) => s.doc)!;
   const setOpen = useArtists((s) => s.setOpen);
-  const sources = useStore((s) => s.library?.sources);
   const all = useStore((s) => s.allItems);
   const present = useMemo(() => (all.length ? new Set(all.map((i) => i.key)) : null), [all]);
-  const albumOf = useMemo(() => {
-    const m = new Map(all.filter((i) => i.albumKey).map((i) => [i.key, i.albumKey!]));
-    return (k: string) => m.get(k);
-  }, [all]);
-  const suggestions = useMemo(() => suggestionsFor(doc, sources ?? {}, present, albumOf), [doc, sources, present, albumOf]);
-  const [folded, setFoldedNow] = useState(() => loadPref(FOLDED_KEY, { v: false }).v);
-  const setFolded = (on: boolean) => (savePref(FOLDED_KEY, { v: on }), setFoldedNow(on));
-  const dismissAll = async () => {
-    const n = suggestions.length;
-    if (await ask({ title: "Dismiss every suggestion", message: `Turn down ${n === 1 ? "this suggestion" : `all ${n} suggestions`}? The pictures stay as they are; they just aren't suggested for an artist again.`, confirm: "Dismiss all" })) useArtists.getState().dismissAll(suggestions);
-  };
+  const [chosen, setChosen] = useState(lastList);
+  const list = chosen ?? firstList(Object.values(doc.artists));
+  const show = (l: ArtistList) => ((lastList = l), setChosen(l));
   const counts = useMemo(() => countsOf(doc), [doc]);
   const albumCounts = useMemo(() => countsOf(doc, true), [doc]);
   const works = useMemo(() => worksOf(doc), [doc]);
@@ -152,129 +153,82 @@ function Roster({ q, order }: { q: string; order: Order }) {
     for (const f of doc.found ?? []) if (present?.has(f.item) ?? true) out.set(f.artist, (out.get(f.artist) ?? 0) + 1);
     return out;
   }, [doc, present]);
-  const list = useMemo(() => {
+  const lists = useMemo(() => {
     const needle = q.trim().toLowerCase();
     const shown = Object.values(doc.artists).filter((a) => !needle || a.name.toLowerCase().includes(needle) || a.links.some((l) => l.account.toLowerCase().includes(needle)));
-    return shown.sort((a, b) => (order === "name" ? a.name.localeCompare(b.name) : order === "newest" ? b.added - a.added : (works[b.id] ?? 0) - (works[a.id] ?? 0) || a.name.localeCompare(b.name)));
+    shown.sort((a, b) => (order === "name" ? a.name.localeCompare(b.name) : order === "newest" ? b.added - a.added : (works[b.id] ?? 0) - (works[a.id] ?? 0) || a.name.localeCompare(b.name)));
+    return { yours: shown.filter((a) => listOf(a) === "yours"), imported: shown.filter((a) => listOf(a) === "imported") };
   }, [doc, q, order, works]);
+  const [menu, setMenu] = useState<{ at: { x: number; y: number }; artist: LocalArtist } | null>(null);
+  const [merging, setMerging] = useState<LocalArtist | null>(null);
+  const here = LISTS.find((l) => l.id === list)!;
+  const other = LISTS.find((l) => l.id !== list)!;
 
   return (
     <div className="artists-body">
-      {suggestions.length > 0 && !q && (
-        <section className="artist-suggestions">
-          {folded ? (
-            <div className="row dim artist-suggestions-head">
-              <span>
-                {suggestions.length} suggestion{suggestions.length === 1 ? "" : "s"} from what came in with Find
-              </span>
-              <button className="btn sm ghost" onClick={() => setFolded(false)}>
-                Show
-              </button>
-            </div>
-          ) : (
-            <>
-              <div className="row artist-suggestions-head">
-                <h2 className="grow">Suggested by what came in from Find</h2>
-                <button className="btn sm ghost" onClick={() => void dismissAll()} title="Turn every suggestion down: none of them is suggested again">
-                  Dismiss all
-                </button>
-                <button className="btn sm ghost" onClick={() => setFolded(true)} title="Hide the suggestions: they wait in one line, until you show them again" aria-label="Hide the suggestions">
-                  <X />
-                </button>
-              </div>
-              {suggestions.slice(0, 12).map((s) => (
-                <Suggestion key={s.key} s={s} />
-              ))}
-              {suggestions.length > 12 && <div className="small dim">And {suggestions.length - 12} more, after these.</div>}
-            </>
-          )}
-        </section>
-      )}
-      <section>
-        <div className="artists-head">
-          <h2>Artists</h2>
-          <span className="faint mono small">{list.length}</span>
-
-        </div>
-        {list.length ? (
-          <div className="artists-grid">
-            {list.map((a) => (
-              <ArtistCard key={a.id} artist={a} count={counts[a.id] ?? 0} albums={albumCounts[a.id] ?? 0} toCheck={toCheck.get(a.id) ?? 0} onOpen={() => setOpen(a.id)} />
-            ))}
-          </div>
-        ) : (
-          <div className="find-note dim">{q ? `No artist called “${q}”.` : "No artists yet. Accept a suggestion above when pictures come in with Find, or add one by name on the left."}</div>
-        )}
-      </section>
-    </div>
-  );
-}
-
-function Suggestion({ s }: { s: ArtistSuggestion }) {
-  const accept = useArtists((st) => st.accept);
-  const dismiss = useArtists((st) => st.dismiss);
-  const anyArtists = useArtists((st) => Object.keys(st.doc?.artists ?? {}).length > 0);
-  const [linking, setLinking] = useState(false);
-  const all = useStore((st) => st.allItems);
-  const byKey = useMemo(() => new Map(all.map((i) => [i.key, i])), [all]);
-  const items = s.items.map((k) => byKey.get(k)).filter((i): i is MediaItem => !!i);
-  // An album's pages are one album, not so many pictures.
-  const singles = items.filter((i) => !i.albumKey).length;
-  const albums = new Set(items.flatMap((i) => (i.albumKey ? [i.albumKey] : []))).size;
-  const what = [singles || !albums ? `${singles || s.items.length} picture${(singles || s.items.length) === 1 ? "" : "s"}` : "", albums ? `${albums} album${albums === 1 ? "" : "s"}` : ""].filter(Boolean).join(" and ");
-  const platform = useFinders((f) => Object.values(f.finders).find((x) => x.platform === s.platform)?.name ?? s.platform);
-  return (
-    <div className="artist-suggestion panel">
-      <div className="artist-suggestion-pics">
-        {items.slice(0, 4).map((it) => (
-          <Thumb key={it.key} item={it} aspect={1} onClick={() => useStore.getState().openViewer(items, items.indexOf(it), { kind: "browse" })} />
+      <div className="page-tabs artist-lists" role="tablist">
+        {LISTS.map((l) => (
+          <button key={l.id} role="tab" aria-selected={list === l.id} className={`page-tab ${list === l.id ? "active" : ""}`} onClick={() => show(l.id)}>
+            {l.label} <span className="faint mono small">{lists[l.id].length}</span>
+          </button>
         ))}
       </div>
-      <div className="grow artist-suggestion-text">
-        <b>{s.artist ? s.artist.name : s.name}</b>
-        <span className="small dim">
-          {what} from {platform}
-          {s.account ? ` (@${s.account})` : ""}
-          {s.artist ? ", without their artist yet" : ""}
-        </span>
-      </div>
-      <button className="btn primary" onClick={() => void accept(s)}>
-        {s.artist ? `Give them to ${s.artist.name}` : "Make them an artist"}
-      </button>
-      {!s.artist && anyArtists && (
-        <button className="btn" onClick={() => setLinking(true)} title="One of your artists already, met on another platform: this account linked to them">
-          Link to an existing artist…
-        </button>
+      {lists[list].length ? (
+        <div className="artists-grid">
+          {lists[list].map((a) => (
+            <ArtistCard key={a.id} artist={a} count={counts[a.id] ?? 0} albums={albumCounts[a.id] ?? 0} toCheck={toCheck.get(a.id) ?? 0} onOpen={() => setOpen(a.id)} onMenu={(e) => (e.preventDefault(), setMenu({ at: { x: e.clientX, y: e.clientY }, artist: a }))} />
+          ))}
+        </div>
+      ) : (
+        <div className="find-note dim">
+          {q ? `No artist called “${q}” here.` : here.empty}
+          {q && lists[other.id].length > 0 && (
+            <button className="btn sm ghost" onClick={() => show(other.id)}>
+              {lists[other.id].length} in {other.label}
+            </button>
+          )}
+        </div>
       )}
-      {linking && (
-        <ArtistLinkPicker
-          name={s.name || s.account}
-          title={`${s.name || s.account} on ${platform} is…`}
-          onClose={() => setLinking(false)}
-          onPick={(a) => {
-            setLinking(false);
-            accept(s, a.id).then(
-              () => useStore.getState().toast(`${s.name || s.account} on ${platform} is ${a.name} now: their pictures are theirs`, "ok"),
-              (e) => useStore.getState().toast(String(e).replace(/^Error: /, ""), "error"),
-            );
-          }}
-        />
-      )}
-      <button className="btn ghost" onClick={() => dismiss(s)} title="Don't suggest these again">
-        Not now
-      </button>
+      <ContextMenu
+        at={menu?.at ?? null}
+        items={
+          menu
+            ? [
+                { label: "Open", onClick: () => setOpen(menu.artist.id) },
+                { label: other.to, onClick: () => useArtists.getState().setList(menu.artist.id, other.id) },
+                { label: "Merge with…", onClick: () => setMerging(menu.artist) },
+              ]
+            : []
+        }
+        onClose={() => setMenu(null)}
+      />
+      {merging && <MergeWith artist={merging} onClose={() => setMerging(null)} />}
     </div>
   );
 }
 
-export function ArtistCard({ artist, count, albums, toCheck, onOpen }: { artist: LocalArtist; count: number; albums: number; toCheck: number; onOpen: () => void }) {
+/** Another of the artists made one with this one: who is kept is this one, unless only the other is one of yours. */
+export function MergeWith({ artist, onClose }: { artist: LocalArtist; onClose: () => void }) {
+  const merge = (other: LocalArtist) => {
+    const [gone, kept] = listOf(artist) === "imported" && listOf(other) === "yours" ? [artist, other] : [other, artist];
+    useArtists.getState().merge(gone.id, kept.id);
+    useStore.getState().toast(`${gone.name} is ${kept.name} now: one artist, with the works and platforms of both`, "ok");
+    onClose();
+  };
+  return <ArtistLinkPicker name={artist.name} title={`Merge ${artist.name} with…`} without={artist.id} onPick={merge} onClose={onClose} />;
+}
+
+/** How much of the library is theirs: "3 pictures · 2 albums". */
+const worksLine = (pictures: number, albums: number) => [pictures || !albums ? `${pictures.toLocaleString("en-GB")} picture${pictures === 1 ? "" : "s"}` : "", albums ? `${albums.toLocaleString("en-GB")} album${albums === 1 ? "" : "s"}` : ""].filter(Boolean).join(" · ");
+
+export function ArtistCard({ artist, count, albums, toCheck, onOpen, onMenu }: { artist: LocalArtist; count: number; albums: number; toCheck: number; onOpen: () => void; onMenu?: (e: MouseEvent) => void }) {
   return (
-    <button className="artist-card" onClick={onOpen}>
+    <button className="artist-card" onClick={onOpen} onContextMenu={onMenu}>
       <ArtistIcon artist={artist} size={72} />
       <span className="artist-card-text">
         <b className="ellipsis">{artist.name}</b>
         <span className="small dim">
-          {[count || !albums ? `${count} picture${count === 1 ? "" : "s"}` : "", albums ? `${albums} album${albums === 1 ? "" : "s"}` : ""].filter(Boolean).join(" · ")}
+          {worksLine(count, albums)}
           {toCheck > 0 && <span className="artist-to-check"> · {toCheck} of yours to check</span>}
           {artist.links.length ? ` · ${artist.links.map((l) => l.platform).join(", ")}` : ""}
         </span>
@@ -312,10 +266,15 @@ function ArtistPage({ artist }: { artist: LocalArtist }) {
   const items = useMemo(() => all.filter((i) => a.doc?.items[i.key]?.includes(artist.id)), [all, a.doc, artist.id]);
   const allAlbums = useStore((s) => s.albums);
   const links = useStore((s) => s.library?.albumTranslations);
-  useEffect(() => void useStore.getState().loadAlbums(), []);
+  // Again when the list is let go of (something brought in or moved while their page is open).
+  const albumsLoaded = useStore((s) => s.albumsLoaded);
+  useEffect(() => {
+    if (!albumsLoaded) void useStore.getState().loadAlbums();
+  }, [albumsLoaded]);
   // eachOnce reads the library's albumTranslations (links).
   const albums = useMemo(() => eachOnce(allAlbums).filter((al) => a.doc?.items[albumArtistKey(al.key)]?.includes(artist.id)), [allAlbums, links, a.doc, artist.id]); // eslint-disable-line react-hooks/exhaustive-deps
-  const others = Object.values(a.doc?.artists ?? {}).filter((x) => x.id !== artist.id).sort((x, y) => x.name.localeCompare(y.name));
+  const others = Object.keys(a.doc?.artists ?? {}).length > 1;
+  const other = LISTS.find((l) => l.id !== listOf(artist))!;
   const say = (e: unknown) => useStore.getState().toast(String(e).replace(/^Error: /, ""), "error");
   const finderFor = (platform: string) => Object.values(finders).find((f) => f.platform === platform);
   const linkedTo = artist.links.map((l) => finderFor(l.platform)).find(Boolean);
@@ -411,26 +370,15 @@ function ArtistPage({ artist }: { artist: LocalArtist }) {
         <button className="btn sm ghost" onClick={() => setRenaming(true)}>
           <PencilSimple /> Rename
         </button>
-        <Popover
-          open={merging}
-          onClose={() => setMerging(false)}
-          width={240}
-          className="merge-menu"
-          trigger={
-            <button className="btn sm ghost" disabled={!others.length} onClick={() => setMerging(!merging)}>
-              <GitMerge /> Same as…
-            </button>
-          }
-        >
-          {others.map((x) => (
-            <button key={x.id} className="btn sm ghost" onClick={() => (setMerging(false), a.merge(artist.id, x.id))} title={`${artist.name}'s pictures and links go to ${x.name}`}>
-              {x.name}
-            </button>
-          ))}
-        </Popover>
+        <button className="btn sm ghost" onClick={() => a.setList(artist.id, other.id)} title={other.id === "yours" ? "Among your artists, though you don't follow them on a platform" : "With those who only came in with what you imported"}>
+          <ArrowsLeftRight /> {other.to}
+        </button>
+        <button className="btn sm ghost" disabled={!others} onClick={() => setMerging(true)} title="The same artist as another here (met on another platform, say): one artist, with the works and platforms of both">
+          <GitMerge /> Merge with…
+        </button>
         {sure ? (
           <>
-            <span className="small">Remove {artist.name}? Their pictures stay.</span>
+            <span className="small">Remove {artist.name}? Their pictures stay, and what comes in later doesn't bring them back.</span>
             <button className="btn sm danger" onClick={() => a.remove(artist.id)}>
               Remove
             </button>
@@ -477,12 +425,12 @@ function ArtistPage({ artist }: { artist: LocalArtist }) {
         name={artist.name}
         line={
           <>
-            {items.length.toLocaleString("en-GB")} picture{items.length === 1 ? "" : "s"}
-            {albums.length ? ` · ${albums.length} album${albums.length === 1 ? "" : "s"}` : ""}
+            {worksLine(items.length, albums.length)}
             {artist.region ? ` · ${artist.region}` : ""}
           </>
         }
       />
+      {merging && <MergeWith artist={artist} onClose={() => setMerging(false)} />}
       {choosingIcon && <ArtistIconChooser artist={artist} pictures={[...items, ...albums.flatMap((al) => (al.cover ? [al.cover] : []))]} onClose={() => setChoosingIcon(false)} />}
       <section className="artist-about">
         {artist.fetched ? (
@@ -635,6 +583,7 @@ function ArtistPage({ artist }: { artist: LocalArtist }) {
         </section>
       )}
 
+      {(items.length > 0 || !albums.length) && (
       <section>
         <div className="artists-head">
           <h2>Pictures</h2>
@@ -655,9 +604,10 @@ function ArtistPage({ artist }: { artist: LocalArtist }) {
             ))}
           </div>
         ) : (
-          <div className="find-note dim">No pictures of theirs yet. Select pictures in Browse and choose Artist… to give them {artist.name}.</div>
+          <div className="find-note dim">Nothing of theirs yet. Select pictures in Browse and choose Artist… to give them {artist.name}.</div>
         )}
       </section>
+      )}
         </>
       )}
       {tab === "found" && linkedTo && <FoundWorks artist={artist} />}

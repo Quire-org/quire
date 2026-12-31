@@ -82,18 +82,17 @@ pub(crate) async fn import_fingerprints(vs: VS<'_>, root: String, paths: Vec<Str
     blocking(move || {
         let root = PathBuf::from(root);
         let (_job, ctl) = control(job.as_deref(), "Looking for duplicates", "Import");
-        with_ctx_read(&vs, &root, |ctx| {
-            let mut out = Vec::with_capacity(paths.len());
-            for (i, p) in paths.iter().enumerate() {
-                let _ = on_progress.send(VaultProgress { done: i, total: paths.len(), bytes: 0, total_bytes: 0, current: Path::new(p).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default() });
-                if !ctl.go_on() {
-                    return Err("stopped".into());
-                }
-                let p = PathBuf::from(p);
-                out.push(if staged::is_staged(&p) { staged_fingerprint(&p) } else if p.starts_with(&root) { ctx.fingerprint(&p) } else { dupes::file_fingerprint(&p) }.ok());
+        let mut out = Vec::with_capacity(paths.len());
+        for (i, p) in paths.iter().enumerate() {
+            let _ = on_progress.send(VaultProgress { done: i, total: paths.len(), bytes: 0, total_bytes: 0, current: Path::new(p).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default() });
+            // Between files, holding nothing: paused, the vault can still be locked.
+            if !ctl.go_on() {
+                return Err("stopped".into());
             }
-            Ok(out)
-        })
+            let p = PathBuf::from(p);
+            out.push(if staged::is_staged(&p) { staged_fingerprint(&p) } else if p.starts_with(&root) { with_ctx_read(&vs, &root, |ctx| ctx.fingerprint(&p)) } else { dupes::file_fingerprint(&p) }.ok());
+        }
+        Ok(out)
     })
     .await
 }
@@ -201,15 +200,15 @@ pub(crate) fn copy_in(vs: &VaultLock, root: &Path, src: &Path, dest_dir: &Path, 
     // Into the vault only in the library's own folder: a sort target kept elsewhere takes it plain, as
     // everything there is (sealed under a name outside the library, it would be lost from sight).
     if open && library::inside(root, dest_dir) {
+        // Nothing of the vault held while it is encrypted (see `Keys::seal`).
+        let keys = vs.read().unwrap_or_else(|p| p.into_inner()).as_ref().filter(|v| v.root == root).ok_or(fsx::LOCKED)?.keys();
         let sealed = {
-            let g = vs.read().unwrap_or_else(|p| p.into_inner());
-            let v = g.as_ref().filter(|v| v.root == root).ok_or(fsx::LOCKED)?;
             if staged::is_staged(src) {
                 // A download: from its key to the vault's, never in the clear between.
                 let mtime = std::fs::metadata(src).and_then(|m| m.modified()).ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_millis() as u64).unwrap_or(0);
-                v.keys().seal_stream(&mut staged::open(src)?, mtime)?
+                keys.seal_stream(&mut staged::open(src)?, mtime)?
             } else {
-                v.seal(src)?
+                keys.seal(src)?
             }
         };
         let mut g = vs.write().unwrap_or_else(|p| p.into_inner());
@@ -217,6 +216,9 @@ pub(crate) fn copy_in(vs: &VaultLock, root: &Path, src: &Path, dest_dir: &Path, 
             vault::remove_either(&root.join(vault::VAULT_DIR).join("objects"), sealed.id());
             return Err(fsx::LOCKED.into());
         };
+        if !v.holds(&sealed) {
+            return Err(fsx::LOCKED.into());
+        }
         let (t, k) = free(&|t: &Path| t.exists() || v.entry_by_rel(&media::rel_key(root, t)).is_some());
         let id = sealed.id().to_string();
         v.commit(sealed, &media::rel_key(root, &t))?;

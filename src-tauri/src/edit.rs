@@ -247,39 +247,6 @@ fn run_ffmpeg(tools: &Tools, args: &[String], input: &str, ctl: &Arc<Control>, m
     Ok(())
 }
 
-/// The ffconcat list for an animation's frames (file name, milliseconds each): every frame for its
-/// own time, the last named twice so it is shown for its time too.
-pub fn frame_list(frames: &[(String, u32)]) -> String {
-    let mut out = String::from("ffconcat version 1.0\n");
-    for (file, ms) in frames {
-        out.push_str(&format!("file '{}'\nduration {:.3}\n", file.replace('\'', "'\\''"), f64::from((*ms).max(10)) / 1000.0));
-    }
-    if let Some((last, _)) = frames.last() {
-        out.push_str(&format!("file '{}'\n", last.replace('\'', "'\\''")));
-    }
-    out
-}
-
-/// Frames in `dir` played at their own timings (an animation from Find), made into an H.264 MP4.
-pub fn frames_to_mp4(dir: &Path, frames: &[(String, u32)], out: &Path, ctl: &Arc<Control>) -> Result<(), String> {
-    if frames.is_empty() {
-        return Err("the animation has no frames".into());
-    }
-    let list = dir.join("frames.ffconcat");
-    std::fs::write(&list, frame_list(frames)).map_err(|e| e.to_string())?;
-    let tools = tools();
-    let codec = if tools.encoders.iter().any(|e| e == "libx264") { "libx264" } else { "h264_videotoolbox" };
-    let mut args: Vec<String> = ["-f", "concat", "-safe", "0", "-i"].iter().map(|s| s.to_string()).collect();
-    args.push(list.to_string_lossy().into_owned());
-    // Even sizes for yuv420p, and every frame kept at its own time.
-    args.extend(["-vf", "pad=ceil(iw/2)*2:ceil(ih/2)*2", "-fps_mode", "vfr", "-c:v", codec, "-pix_fmt", "yuv420p", "-movflags", "+faststart"].iter().map(|s| s.to_string()));
-    if codec == "libx264" {
-        args.extend(["-crf", "18", "-preset", "medium"].iter().map(|s| s.to_string()));
-    }
-    args.push(out.to_string_lossy().into_owned());
-    run_ffmpeg(&tools, &args, "", ctl, |_| {})
-}
-
 /// What a piped ffmpeg run gives: what was made of its output, and how ffmpeg ended.
 type Piped<T> = (Result<T, String>, Result<(), String>);
 
@@ -766,6 +733,9 @@ pub fn finish(ctx: &mut Ctx, primary: &Path, files: &[PathBuf], produced: Produc
     match (made, vault) {
         // commit removes the object itself if it can't take it.
         (Made::Sealed(s, _), Some(v)) => {
+            if !v.holds(&s) {
+                return Err("the vault was locked while the edit ran".into());
+            }
             v.commit(s, &rel)?;
             v.flush()?;
         }
@@ -823,12 +793,6 @@ impl TapMkdir for PathBuf {
 mod tests {
     use super::*;
     use image::{ImageBuffer, Rgb};
-
-    #[test]
-    fn an_animation_frame_list_keeps_each_frames_time() {
-        let list = frame_list(&[("000000.jpg".into(), 80), ("it's.jpg".into(), 1200), ("000002.jpg".into(), 0)]);
-        assert_eq!(list, "ffconcat version 1.0\nfile '000000.jpg'\nduration 0.080\nfile 'it'\\''s.jpg'\nduration 1.200\nfile '000002.jpg'\nduration 0.010\nfile '000002.jpg'\n");
-    }
 
     fn tmp(name: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("ms-edit-{name}-{}", std::process::id()));

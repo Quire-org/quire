@@ -212,6 +212,8 @@ pub(crate) async fn empty_trash(vs: VS<'_>, root: String, library: LibraryPlaces
         // trash folder named otherwise (a library file from elsewhere, a slip) would be emptied for good.
         let trash = library::deletable(&root, &library.trash_path(&root))?;
         let (files, links) = with_ctx_read(&vs, &root, |ctx| Ok::<_, String>((ctx.list_files(&trash, &[]), versions::load(ctx)?)))?;
+        // Listed now, so nothing trashed while this runs goes with them.
+        let rest = ops::rest_of(&trash, &files.iter().map(|f| f.path.clone()).collect::<Vec<_>>());
         // Versions among them take the originals kept for them along.
         let mut gone: Vec<String> = Vec::new();
         let mut say = files::told(on_progress, &root);
@@ -228,10 +230,8 @@ pub(crate) async fn empty_trash(vs: VS<'_>, root: String, library: LibraryPlaces
             if done == Ok(files.len()) {
                 // The folders deleted with them, kept in a vault by a hidden file each.
                 ctx.forget_dir(&trash)?;
-                // Also drop anything left on disk (non-media files) and empty dirs.
-                if trash.is_dir() {
-                    let _ = ops::purge_dir(&trash);
-                }
+                // Also what else was there (files that aren't pictures) and the folders left empty.
+                ops::purge_rest(&trash, &rest, false);
             }
             // Also when it stopped or failed part-way: for those that did go.
             versions::forget(ctx, gone)

@@ -763,6 +763,7 @@ async function forgetPluginData(p: PluginInfo) {
   if (useDupes.getState().versionsOn.includes(p.id)) useDupes.getState().setVersionCheck(p.id, false);
   try {
     localStorage.removeItem(`quire.find.ltr.${p.id}`);
+    localStorage.removeItem(`quire.find.grid.${p.id}`);
   } catch {
     /* nothing kept */
   }

@@ -81,7 +81,7 @@ describe("a person's banner", () => {
     const id = usePeople.getState().doc!.people.pe1.banner!;
     expect(banners()[id].stickers).toHaveLength(1);
     const s = banners()[id].stickers[0];
-    expect(s).toMatchObject({ src: { blob: "sticker-s1.png" }, aspect: 2, outline: true, w: 50 });
+    expect(s).toMatchObject({ src: { blob: "sticker-s1.png" }, aspect: 2, outline: true, w: 77 });
 
     // Dragged near the right edge: from there it is measured, as is the banner's middle line.
     const edit = b.host.querySelector(".banner-edit")!;

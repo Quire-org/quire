@@ -474,6 +474,11 @@ input[type="range"] {
   padding-bottom: var(--m-bar-room);
 }
 
+/* Artists: yours, or from imports, over the cards. */
+.m-artist-lists {
+  margin-bottom: 12px;
+}
+
 /* Every screen, for a thumb: the Mac's groups as big targets. */
 .m-places .label {
   margin: 12px 0 6px;
@@ -1085,6 +1090,14 @@ input[type="range"] {
   align-items: center;
   padding: 4px calc(6px + env(safe-area-inset-right)) 4px calc(4px + env(safe-area-inset-left));
   border-bottom: 1px solid var(--border);
+}
+
+.m-page-face {
+  flex: none;
+  padding: 0;
+  line-height: 0;
+  background: none;
+  border: 0;
 }
 
 .m-page-name {

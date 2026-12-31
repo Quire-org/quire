@@ -24,7 +24,7 @@ pub const CHUNK: usize = 64 * 1024;
 const TAG: usize = 16;
 const MAGIC: &[u8; 4] = b"MSV1";
 const OBJ_HEADER: usize = 4 + 20 + 8;
-/// The metadata log of objects sealed but not yet named by the index (see `Vault::note_pending`).
+/// The metadata log of objects sealed but not yet named by the index (see `Keys::seal_stream`).
 const PENDING: &str = "pending";
 /// How many of an object's random header bytes its entry notes (`Entry::head`).
 const HEAD_NOTED: usize = 8;
@@ -117,6 +117,8 @@ pub struct Vault {
     by_id: BTreeMap<String, usize>,
     /// Index changes (renames) not written yet: one write per command, not one per file.
     unsaved: bool,
+    /// Folders new objects were put in, not brought to the disk yet: they are before the index names them.
+    unsynced: std::collections::BTreeSet<PathBuf>,
 }
 
 /// An object written to the vault but not in its index yet (see `seal`, `commit`).
@@ -138,6 +140,7 @@ impl Sealed {
 pub struct Keys {
     key: DataKey,
     objects: PathBuf,
+    meta: PathBuf,
 }
 
 impl Keys {
@@ -195,11 +198,27 @@ impl Keys {
                 return Err(e);
             }
         };
-        if let Err(e) = fs::rename(&tmp, &out_path) {
+        drop(_turn);
+        // Noted before it has its name, so one a crash leaves unnamed by the index goes the next time the
+        // vault opens. Cleared with `clear_pending`, or as it opens.
+        let named = append_record(&self.meta, &self.key.0, PENDING, id.as_bytes()).and_then(|()| {
+            let _turn = crate::fsx::one_at_a_time(&self.objects);
+            fs::rename(&tmp, &out_path).map_err(|e| e.to_string())
+        });
+        if let Err(e) = named {
             let _ = fs::remove_file(&tmp);
-            return Err(e.to_string());
+            return Err(e);
         }
         Ok(Sealed { id, size, mtime, head: hex::encode(&base[..HEAD_NOTED]) })
+    }
+
+    /// Encrypt a file into an object, not yet in the index. Nothing of the vault is held meanwhile: a
+    /// large video takes minutes, and locking or unlocking must not wait for it.
+    pub fn seal(&self, src: &Path) -> Result<Sealed, String> {
+        let meta = fs::metadata(src).map_err(|e| e.to_string())?;
+        let mtime = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_millis() as u64).unwrap_or(0);
+        let mut inp = fs::File::open(src).map_err(|e| e.to_string())?;
+        self.seal_stream(&mut inp, mtime)
     }
 
     /// An object written but never put in the index (a failed edit, say): removed.
@@ -339,13 +358,32 @@ fn seal_small(key: &[u8; 32], plain: &[u8], aad: &[u8]) -> Vec<u8> {
     [nonce, ct].concat()
 }
 
+const TOO_SHORT: &str = "encrypted data too short";
+const CORRUPTED: &str = "wrong passphrase or corrupted data";
+
 fn open_small(key: &[u8; 32], data: &[u8], aad: &[u8]) -> Result<Vec<u8>, String> {
     if data.len() < 24 + TAG {
-        return Err("encrypted data too short".into());
+        return Err(TOO_SHORT.into());
     }
     cipher(key)
         .decrypt(&data[..24], &data[24..], aad)
-        .map_err(|_| "wrong passphrase or corrupted data".to_string())
+        .map_err(|_| CORRUPTED.to_string())
+}
+
+/// Whether an error says that something in the vault doesn't decrypt (damaged), not that it couldn't be read.
+pub fn wont_open(e: &str) -> bool {
+    e == TOO_SHORT || e == CORRUPTED
+}
+
+/// A record added to the end of a log in the vault's metadata folder, encrypted on its own.
+fn append_record(dir: &Path, key: &[u8; 32], name: &str, plain: &[u8]) -> Result<(), String> {
+    fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    let sealed = seal_small(key, plain, name.as_bytes());
+    let _turn = crate::fsx::one_at_a_time(dir);
+    let mut f = fs::OpenOptions::new().create(true).append(true).open(dir.join(format!("{name}.log"))).map_err(|e| e.to_string())?;
+    let mut record = (sealed.len() as u32).to_le_bytes().to_vec();
+    record.extend_from_slice(&sealed);
+    f.write_all(&record).map_err(|e| e.to_string())
 }
 
 fn chunk_nonce(base: &[u8], i: u32) -> [u8; 24] {
@@ -392,8 +430,8 @@ impl Vault {
         let wrap_nonce = random(24);
         let wrapped = cipher(&kek).encrypt(&wrap_nonce, key.as_slice(), &[]).map_err(|e| e.to_string())?;
         let header = Header { version: 1, salt: hex::encode(&salt), m_cost: m, t_cost: t, p_cost: p, wrap_nonce: hex::encode(&wrap_nonce), wrapped_key: hex::encode(&wrapped), created: now_ms(), recovery_salt: None, recovery_nonce: None, recovery_wrapped: None };
-        fs::write(dir.join("vault.json"), serde_json::to_vec_pretty(&header).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
-        let v = Vault { root: root.to_path_buf(), key: DataKey(key), index: Index::default(), by_rel: BTreeMap::new(), by_id: BTreeMap::new(), unsaved: false };
+        Self::write_header(root, &header)?;
+        let mut v = Vault { root: root.to_path_buf(), key: DataKey(key), index: Index::default(), by_rel: BTreeMap::new(), by_id: BTreeMap::new(), unsaved: false, unsynced: Default::default() };
         // Brand new: nothing on the drive for another device to have changed.
         v.write_index()?;
         Ok(v)
@@ -436,7 +474,7 @@ impl Vault {
     /// Unlock with the recovery code instead of the passphrase.
     pub fn unlock_with_recovery(root: &Path, code: &str) -> Result<Vault, String> {
         let key = Self::recovery_key(root, code, WRONG_CODE)?;
-        let mut v = Vault { root: root.to_path_buf(), key, index: Index::default(), by_rel: BTreeMap::new(), by_id: BTreeMap::new(), unsaved: false };
+        let mut v = Vault { root: root.to_path_buf(), key, index: Index::default(), by_rel: BTreeMap::new(), by_id: BTreeMap::new(), unsaved: false, unsynced: Default::default() };
         v.load_index()?;
         Ok(v)
     }
@@ -481,7 +519,7 @@ impl Vault {
 
     pub fn unlock(root: &Path, passphrase: &str) -> Result<Vault, String> {
         let key = Self::passphrase_key(root, passphrase, WRONG_PASSPHRASE)?;
-        let mut v = Vault { root: root.to_path_buf(), key, index: Index::default(), by_rel: BTreeMap::new(), by_id: BTreeMap::new(), unsaved: false };
+        let mut v = Vault { root: root.to_path_buf(), key, index: Index::default(), by_rel: BTreeMap::new(), by_id: BTreeMap::new(), unsaved: false, unsynced: Default::default() };
         v.load_index()?;
         Ok(v)
     }
@@ -514,7 +552,7 @@ impl Vault {
     /// Open with the data key itself (quick unlock). The header still has to exist.
     pub fn unlock_with_key(root: &Path, key: [u8; 32]) -> Result<Vault, String> {
         Self::read_header(root)?;
-        let mut v = Vault { root: root.to_path_buf(), key: DataKey(key), index: Index::default(), by_rel: BTreeMap::new(), by_id: BTreeMap::new(), unsaved: false };
+        let mut v = Vault { root: root.to_path_buf(), key: DataKey(key), index: Index::default(), by_rel: BTreeMap::new(), by_id: BTreeMap::new(), unsaved: false, unsynced: Default::default() };
         v.load_index().map_err(|_| "stored key does not open this vault".to_string())?;
         Ok(v)
     }
@@ -527,11 +565,18 @@ impl Vault {
     }
 
     fn load_index(&mut self) -> Result<(), String> {
-        let p = Self::dir(&self.root).join("index.enc");
-        if p.exists() {
-            let data = fs::read(&p).map_err(|e| e.to_string())?;
-            let plain = open_small(&self.key.0, &data, b"index")?;
-            self.index = serde_json::from_slice(&plain).map_err(|e| e.to_string())?;
+        match fs::read(Self::dir(&self.root).join("index.enc")) {
+            Ok(data) => {
+                let plain = open_small(&self.key.0, &data, b"index")?;
+                self.index = serde_json::from_slice(&plain).map_err(|e| e.to_string())?;
+            }
+            // None yet, with nothing in the vault. With files in it, opening it as an empty one would
+            // show nothing, and write an empty list for good.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && !self.holds_objects() => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Err("the vault's list of its files (.vault/index.enc) is missing, though the files are there: put it back from a backup. Nothing was changed.".into());
+            }
+            Err(e) => return Err(format!("the vault's list of its files couldn't be read: {e}")),
         }
         self.rebuild_maps();
         // Objects a crash left half written (always encrypted) are of no use: gone, from the objects
@@ -549,8 +594,8 @@ impl Vault {
                 }
             }
         }
-        // So are whole objects a crash left before the index named them (see `note_pending`): their
-        // files were still in the clear, and encrypting them again makes new objects.
+        // So are whole objects a crash left before the index named them (see `Keys::seal_stream`):
+        // their files were still in the clear, and encrypting them again makes new objects.
         for id in self.read_meta_records(PENDING).unwrap_or_default() {
             let id = String::from_utf8_lossy(&id).into_owned();
             if !self.by_id.contains_key(&id) && id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -562,6 +607,10 @@ impl Vault {
         Ok(())
     }
 
+    fn holds_objects(&self) -> bool {
+        walkdir::WalkDir::new(self.objects_dir()).into_iter().filter_map(Result::ok).any(|e| e.file_type().is_file() && e.path().extension().is_none())
+    }
+
     /// The index written, once the library is still the one this copy of the app opened (see
     /// `fsx::session_check`): an index from memory written over one another device changed would
     /// leave that device's files unnamed.
@@ -570,8 +619,13 @@ impl Vault {
         self.write_index()
     }
 
-    fn write_index(&self) -> Result<(), String> {
+    fn write_index(&mut self) -> Result<(), String> {
         let dir = Self::dir(&self.root);
+        // The objects' names first (their bytes are there since they were sealed): an original goes once
+        // the index is written, and a drive pulled then must have the object.
+        for d in std::mem::take(&mut self.unsynced) {
+            crate::fsx::sync_dir(&d.join("object"));
+        }
         let plain = serde_json::to_vec(&self.index).map_err(|e| e.to_string())?;
         let data = seal_small(&self.key.0, &plain, b"index");
         // The index names every object: it is never left half written (see fsx::write_atomic).
@@ -682,19 +736,15 @@ impl Vault {
         Ok(e)
     }
 
-    /// Encrypt a file into an object, not yet in the index. Only reads the vault, so a long job
-    /// can do this while other commands use the vault, and lock it just for `commit`.
+    /// Encrypt a file into an object, not yet in the index (see `Keys::seal`).
     pub fn seal(&self, src: &Path) -> Result<Sealed, String> {
-        let meta = fs::metadata(src).map_err(|e| e.to_string())?;
-        let mtime = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_millis() as u64).unwrap_or(0);
-        let mut inp = fs::File::open(src).map_err(|e| e.to_string())?;
-        self.keys().seal_stream(&mut inp, mtime)
+        self.keys().seal(src)
     }
 
     /// What a job needs to read and write objects without holding the vault: a copy of the key
     /// (wiped when dropped) and where the objects are.
     pub fn keys(&self) -> Keys {
-        Keys { key: DataKey(self.key.0), objects: self.objects_dir() }
+        Keys { key: DataKey(self.key.0), objects: self.objects_dir(), meta: self.meta_dir() }
     }
 
 
@@ -709,6 +759,7 @@ impl Vault {
         let i = self.index.entries.len();
         self.by_rel.insert(e.rel.clone(), i);
         self.by_id.insert(e.id.clone(), i);
+        self.unsynced.extend(shard(&self.objects_dir(), &e.id).ancestors().skip(1).take(2).map(Path::to_path_buf));
         self.index.entries.push(e.clone());
         self.unsaved = true;
         Ok(e)
@@ -725,13 +776,13 @@ impl Vault {
         }
     }
 
-    /// A sealed object noted before the index names it, so a crash in between can't leave it behind
-    /// unnamed (it is removed the next time the vault opens). Cleared with `clear_pending` once the
-    /// index naming it is written. Not synced on its own: an app that crashes still has it written.
-    pub fn note_pending(&self, id: &str) -> Result<(), String> {
-        self.append_meta_record(PENDING, id.as_bytes())
+    /// Whether a sealed object is still there to be named: not after the vault was locked and opened
+    /// again since, which sweeps those no index names.
+    pub fn holds(&self, s: &Sealed) -> bool {
+        self.object_path(&s.id).is_file()
     }
 
+    /// The notes of objects sealed and not named yet (`Keys::seal_stream`) gone, once the index names them.
     pub fn clear_pending(&self) -> Result<(), String> {
         self.remove_meta(PENDING)
     }
@@ -916,6 +967,7 @@ impl Vault {
             for r in self.read_meta_records(from)? {
                 self.append_meta_record(to, &r)?;
             }
+            self.sync_meta_log(to)?;
             fs::remove_file(self.meta_dir().join(format!("{from}.log"))).map_err(|e| e.to_string())?;
         }
         Ok(())
@@ -1018,15 +1070,20 @@ impl Vault {
 
     /// A record added to the end of a metadata log, encrypted on its own (see `fsx::Ctx::append_meta_record`).
     pub fn append_meta_record(&self, name: &str, plain: &[u8]) -> Result<(), String> {
-        use std::io::Write;
-        let dir = self.meta_dir();
-        fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-        let sealed = seal_small(&self.key.0, plain, name.as_bytes());
-        let _turn = crate::fsx::one_at_a_time(&dir);
-        let mut f = fs::OpenOptions::new().create(true).append(true).open(dir.join(format!("{name}.log"))).map_err(|e| e.to_string())?;
-        let mut record = (sealed.len() as u32).to_le_bytes().to_vec();
-        record.extend_from_slice(&sealed);
-        f.write_all(&record).map_err(|e| e.to_string())
+        append_record(&self.meta_dir(), &self.key.0, name, plain)
+    }
+
+    /// A metadata log brought to the disk: before what it was copied from goes.
+    pub fn sync_meta_log(&self, name: &str) -> Result<(), String> {
+        let p = self.meta_dir().join(format!("{name}.log"));
+        match fs::OpenOptions::new().append(true).open(&p) {
+            Ok(f) => f.sync_all().map_err(|e| e.to_string())?,
+            // It has no records.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.to_string()),
+        }
+        crate::fsx::sync_dir(&p);
+        Ok(())
     }
 
     /// See `fsx::Ctx::mend_meta_log`.
@@ -1245,9 +1302,7 @@ mod tests {
             let mut v = Vault::create(&root, pass).unwrap();
             let keys = v.keys();
             let a = keys.seal_stream(&mut &b"named"[..], 1).unwrap();
-            v.note_pending(&a.id).unwrap();
             let b = keys.seal_stream(&mut &b"never named"[..], 1).unwrap();
-            v.note_pending(&b.id).unwrap();
             let stray = b.id.clone();
             let e = v.commit(a, "a.jpg").unwrap();
             v.flush().unwrap();
@@ -1263,13 +1318,32 @@ mod tests {
     }
 
     #[test]
+    fn a_vault_without_its_list_opens_only_when_it_is_empty() {
+        let root = tmp("no-index");
+        let pass = "a long enough passphrase";
+        let mut v = Vault::create(&root, pass).unwrap();
+        let index = Vault::dir(&root).join("index.enc");
+        fs::remove_file(&index).unwrap();
+        assert!(Vault::unlock(&root, pass).is_ok(), "nothing in it yet");
+        fs::write(root.join("a.jpg"), b"a").unwrap();
+        v.add_file(&root.join("a.jpg"), "a.jpg").unwrap();
+        drop(v);
+        let kept = fs::read(&index).unwrap();
+        fs::remove_file(&index).unwrap();
+        assert!(Vault::unlock(&root, pass).err().unwrap().contains("missing"));
+        assert!(!index.exists(), "no empty one written in its place");
+        fs::write(&index, kept).unwrap();
+        assert_eq!(Vault::unlock(&root, pass).unwrap().entries().len(), 1);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn the_passphrase_is_checked_without_opening_the_vault_again() {
         let root = tmp("check");
         let pass = "a long enough passphrase";
         let v = Vault::create(&root, pass).unwrap();
         // An object Encrypt has sealed and not named yet: opening the vault again would sweep it.
         let s = v.keys().seal_stream(&mut &b"waiting"[..], 1).unwrap();
-        v.note_pending(s.id()).unwrap();
         assert_eq!(v.check_passphrase("not the passphrase", "wrong").unwrap_err(), "wrong");
         v.check_passphrase(pass, "wrong").unwrap();
         let code = v.set_recovery_code().unwrap();

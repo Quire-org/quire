@@ -30,6 +30,8 @@ vi.mock("@tauri-apps/api/core", () => ({ convertFileSrc: (p: string) => p, invok
 };
 
 const { Dupes } = await import("../screens/Dupes");
+// Loaded lazily by the screen: here already, so the test doesn't wait for it.
+await import("../components/TopNavDesktop");
 const { Toasts } = await import("../components/Toasts");
 const { useStore } = await import("../store");
 const { steppedJob } = await import("../lib/jobs");

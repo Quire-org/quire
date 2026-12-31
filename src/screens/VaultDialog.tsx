@@ -3,11 +3,13 @@ import { useStore } from "../store";
 import { api, pickFolder, VAULT_ENCRYPT_TITLE, VAULT_REMOVE_TITLE } from "../lib/api";
 import { useJobs } from "../lib/jobs";
 import { Modal } from "../components/Modal";
+import { Select } from "../components/Select";
+import { goIdle, useIdle } from "../idle";
 import { formatBytes } from "../lib/format";
 import { strength } from "../lib/strength";
-import type { VaultProgress, VaultProof } from "../lib/types";
+import type { AwaySetting, VaultProgress, VaultProof } from "../lib/types";
 import { ProofPicker, quickName as nameOfQuick, useProof, VaultLog } from "../components/VaultProof";
-import { ClockCounterClockwise, Copy, Fingerprint, Key, LockKey, LockKeyOpen, ShieldCheck, Warning } from "@phosphor-icons/react";
+import { ClockCounterClockwise, Copy, Fingerprint, Key, LockKey, LockKeyOpen, Moon, ShieldCheck, Warning } from "@phosphor-icons/react";
 
 /**
  * Vault management: create (shows the recovery code once), encrypt plain
@@ -26,6 +28,7 @@ export function VaultDialog() {
   const proof: VaultProof | null = s.needsNewPassphrase ? { by: "recovered" } : p.proof;
   /** Bumped as the log gains a line here. */
   const [logSeq, setLogSeq] = useState(0);
+  const idle = useIdle((i) => i.on);
   // Kept in the store till it is ticked as saved: Settings stays on it meanwhile.
   const code = s.vaultCode && s.vaultCode.root === s.root ? s.vaultCode.code : null;
   const setCode = (c: string | null) => s.set({ vaultCode: c && s.root ? { root: s.root, code: c } : null });
@@ -254,9 +257,16 @@ export function VaultDialog() {
               <h3>
                 <ShieldCheck /> Vault is {v.unlocked ? "unlocked" : "locked"}
               </h3>
-              <button className="btn sm" onClick={() => void s.lockVault()}>
-                <LockKey /> Lock and close
-              </button>
+              <div className="side-row">
+                {v.unlocked && (
+                  <button className="btn sm" onClick={() => void goIdle()} title="⌘L">
+                    <Moon /> Go idle
+                  </button>
+                )}
+                <button className="btn sm" onClick={() => void s.lockVault()}>
+                  <LockKey /> Lock and close
+                </button>
+              </div>
             </div>
             <div className="drive-grid mono small">
               <span className="label">Encrypted</span>
@@ -294,6 +304,13 @@ export function VaultDialog() {
               </div>
             )}
           </section>
+
+          {v.unlocked && (
+            <>
+              <hr className="rule" />
+              <Away />
+            </>
+          )}
 
           <hr className="rule" />
           <section>
@@ -352,7 +369,8 @@ export function VaultDialog() {
                   Kept inside the vault, encrypted with the rest. Wrong tries are counted on the device they were made on, and show with its
                   next unlock.
                 </p>
-                <VaultLog seq={logSeq} />
+                {/* Read again on coming back from idle, which is an unlock too. */}
+                <VaultLog key={String(idle)} seq={logSeq} />
               </section>
             </>
           )}
@@ -389,6 +407,65 @@ export function VaultDialog() {
         </>
       )}
     </Modal>
+  );
+}
+
+/** What the vault does by itself once nobody has touched the app for a while. */
+function Away() {
+  const away = useStore((s) => s.library?.settings?.away) ?? null;
+  const keep = useStore((s) => s.keepSettings);
+  // Typed freely, kept once it is a number of minutes.
+  const [typed, setTyped] = useState(String(away?.after ?? 10));
+  const minutes = (t: string) => Math.min(1440, Math.round(Number(t))) || 0;
+  return (
+    <section>
+      <div className="sec-head">
+        <h3>
+          <Moon /> When you're away
+        </h3>
+        <div className="side-row">
+          <Select
+            compact
+            title="What the vault does when you're away"
+            value={away?.do ?? "no"}
+            options={[
+              { value: "no", label: "Stay unlocked" },
+              { value: "idle", label: "Go idle" },
+              { value: "lock", label: "Lock and close" },
+            ]}
+            onChange={(d) => keep({ away: d === "no" ? null : { ...away, do: d as AwaySetting["do"], after: minutes(typed) || 10 } })}
+          />
+          {away && (
+            <label className="side-row small">
+              after
+              <input
+                className="input mono away-minutes"
+                type="number"
+                min={1}
+                max={1440}
+                value={typed}
+                onChange={(e) => {
+                  setTyped(e.target.value);
+                  const n = minutes(e.target.value);
+                  if (n >= 1) keep({ away: { ...away, after: n } });
+                }}
+                onBlur={() => setTyped(String(away.after))}
+              />
+              minutes
+            </label>
+          )}
+        </div>
+      </div>
+      <p className="dim small">
+        Idle hides everything until you unlock it again, and what runs in Activity goes on. Lock and close ends it, and what runs stops. A video plays
+        through once before its time counts. Kept with this library.
+      </p>
+      {away && (
+        <label className="check side-row small">
+          <input type="checkbox" checked={!!away.exceptBoards} onChange={(e) => keep({ away: { ...away, exceptBoards: e.target.checked } })} /> Exclude boards: no time counts while a board is open in its own window
+        </label>
+      )}
+    </section>
   );
 }
 

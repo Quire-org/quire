@@ -1,5 +1,6 @@
 import { create } from "zustand";
 import { api } from "../lib/api";
+import { useStore } from "../store";
 import type { LogLine, OverlayBox, PanelControl, PluginButton, PluginDupeVersions, PluginInfo, PluginPanel, PluginTask, SharedPart, UpdateCheck } from "./types";
 import type { Stroke } from "./brush";
 import { RADIUS } from "./brush";
@@ -28,7 +29,6 @@ interface PluginsStore {
   /** Versions of pictures plugins make, for the duplicate check (`dupes.versions`), by plugin. */
   dupeVersions: Record<string, PluginDupeVersions>;
   setDupeVersions(pluginId: string, v: PluginDupeVersions | null): void;
-  /** A plugin asking the reader to mark part of the viewer's image (`viewer.pickArea`). */
   /** Each plugin's panel for the viewer, and whose is open. */
   panels: Record<string, PluginPanel>;
   panelOpen: string | null;
@@ -109,13 +109,17 @@ export const usePlugins = create<PluginsStore>((set, get) => ({
   },
 
   async loadSites(root) {
+    // Another library opened meanwhile: its own are being read, and these aren't for it.
+    const left = () => root !== useStore.getState().root;
     const wanted = get().list.filter((p) => p.manifest?.permissions.includes("sites") && p.state.granted.includes("sites"));
     const next: Record<string, string[]> = {};
     for (const p of wanted) {
       // A locked vault, or no library: no sites.
       const kept = root ? await api.pluginLibraryGet(p.id, root, SITES_KEY).catch(() => null) : null;
+      if (left()) return;
       next[p.id] = await api.pluginSitesSet(p.id, Array.isArray(kept) ? kept.filter((x): x is string => typeof x === "string") : []).catch(() => []);
     }
+    if (left()) return;
     const before = get().sites;
     set({ sites: next, list: get().list.map((p) => ({ ...p, sites: next[p.id] ?? [] })) });
     for (const [id, list] of Object.entries(next)) if (list.join() !== (before[id] ?? []).join()) get().reload(id);
@@ -147,12 +151,7 @@ export const usePlugins = create<PluginsStore>((set, get) => ({
 
   clearRuntime(id) {
     dropFinder(id);
-    const overlays: PluginsStore["overlays"] = {};
-    for (const [k, byPlugin] of Object.entries(get().overlays)) {
-      const { [id]: drop, ...rest } = byPlugin;
-      revokeImages(drop);
-      if (Object.keys(rest).length) overlays[k] = rest;
-    }
+    get().clearOverlays(id, null);
     set({
       buttons: get().buttons.filter((b) => b.pluginId !== id),
       tasks: get().tasks.filter((t) => t.pluginId !== id),
@@ -162,7 +161,6 @@ export const usePlugins = create<PluginsStore>((set, get) => ({
       panelOpen: get().panelOpen === id ? null : get().panelOpen,
       brush: get().panelOpen === id ? { ...get().brush, strokes: [] } : get().brush,
       keeping: get().keeping?.pluginId === id ? null : get().keeping,
-      overlays,
       directions: get().directions.filter((d) => d.pluginId !== id),
     });
   },
@@ -204,7 +202,13 @@ export const usePlugins = create<PluginsStore>((set, get) => ({
 
   clearOverlays(pluginId, itemKey) {
     if (itemKey) return get().setOverlay(itemKey, pluginId, null);
-    get().clearRuntime(pluginId);
+    const overlays: PluginsStore["overlays"] = {};
+    for (const [k, byPlugin] of Object.entries(get().overlays)) {
+      const { [pluginId]: drop, ...rest } = byPlugin;
+      revokeImages(drop);
+      if (Object.keys(rest).length) overlays[k] = rest;
+    }
+    set({ overlays });
   },
 
   setPanel(pluginId, panel) {

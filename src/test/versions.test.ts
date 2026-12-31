@@ -96,6 +96,18 @@ describe("Revert", () => {
     expect(s.unsorted.map((u) => u.key)).toEqual(["A/Cleaned 012.png"]);
     expect(s.library!.ratings).toEqual({ "A/Cleaned 012.png": 8 });
   });
+
+  it("and the steps before it still undo, once it is undone", async () => {
+    const [, version] = useStore.getState().queue;
+    const step = { type: "move" as const, label: "Moved to A", moves: [["/vol/in/Cleaned 012.png", version.primary]] as [string, string][], item: pic("in/Cleaned 012.png"), index: 0, fromKey: "in/Cleaned 012.png", toKey: version.key };
+    useStore.setState({ undoStack: [step] });
+    await useStore.getState().revertItem(version);
+    expect(useStore.getState().undoStack[0]).toMatchObject({ toKey: "A/012.jpg", fromKey: "in/012.jpg" });
+    await useStore.getState().undo();
+    await useStore.getState().undo();
+    expect(be.restored[1]).toEqual(step.moves);
+    expect(useStore.getState().queue.map((q) => q.key).sort()).toEqual(["A/011.jpg", "in/Cleaned 012.png"]);
+  });
 });
 
 describe("Revert on a selection", () => {

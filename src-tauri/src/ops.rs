@@ -54,12 +54,21 @@ fn move_by_copy(src: &Path, dst: &Path) -> io::Result<()> {
 }
 
 /// A file copied with its modified time, which is part of how the library knows it (a copy dated now
-/// is taken for a changed file, and looked at again).
+/// is taken for a changed file, and looked at again), and brought to the disk, its name too: the
+/// original may go next, and a drive pulled right after must have the copy.
 pub fn copy_keeping_time(src: &Path, dst: &Path) -> io::Result<()> {
     fs::copy(src, dst)?;
+    // A copy of a file that may not be written may not be either: brought to the disk through reading.
+    let copy = fs::File::options().write(true).open(dst).or_else(|_| fs::File::open(dst))?;
     if let Ok(m) = fs::metadata(src).and_then(|m| m.modified()) {
-        let _ = fs::File::options().write(true).open(dst).and_then(|f| f.set_modified(m));
+        let _ = copy.set_modified(m);
     }
+    let synced = copy.sync_all();
+    // Windows brings a file to the disk only through a handle that may write it.
+    if cfg!(unix) {
+        synced?;
+    }
+    crate::fsx::sync_dir(dst);
     Ok(())
 }
 
@@ -69,33 +78,24 @@ fn is_cross_device(e: &io::Error) -> bool {
         || e.kind() == io::ErrorKind::CrossesDevices
 }
 
-/// Permanently delete everything inside `trash_dir`. Returns number of files removed.
-pub fn purge_dir(trash_dir: &Path) -> Result<usize, String> {
-    if !trash_dir.exists() {
-        return Ok(0);
-    }
-    let mut count = 0usize;
-    for entry in fs::read_dir(trash_dir).map_err(|e| e.to_string())? {
-        let entry = entry.map_err(|e| e.to_string())?;
-        let p = entry.path();
-        let ft = entry.file_type().map_err(|e| e.to_string())?;
-        if ft.is_dir() {
-            count += count_files(&p);
-            fs::remove_dir_all(&p).map_err(|e| format!("remove {}: {e}", p.display()))?;
-        } else {
-            fs::remove_file(&p).map_err(|e| format!("remove {}: {e}", p.display()))?;
-            count += 1;
-        }
-    }
-    Ok(count)
+/// What a folder about to be emptied holds beside `files` (which go one by one): files that aren't
+/// pictures, hidden ones. Listed before the emptying starts, for `purge_rest`.
+pub fn rest_of(dir: &Path, files: &[PathBuf]) -> Vec<PathBuf> {
+    let files: std::collections::HashSet<&PathBuf> = files.iter().collect();
+    walkdir::WalkDir::new(dir).into_iter().filter_map(Result::ok).filter(|e| !e.file_type().is_dir()).map(walkdir::DirEntry::into_path).filter(|p| !files.contains(p)).collect()
 }
 
-fn count_files(dir: &Path) -> usize {
-    walkdir::WalkDir::new(dir)
-        .into_iter()
-        .filter_map(Result::ok)
-        .filter(|e| e.file_type().is_file())
-        .count()
+/// The last of an emptied folder deleted: `rest` (see `rest_of`), then the folders left empty, `dir`
+/// itself too with `itself`. Only what was listed goes: what came into it meanwhile stays, and so do
+/// the folders holding it.
+pub fn purge_rest(dir: &Path, rest: &[PathBuf], itself: bool) {
+    for p in rest {
+        let _ = fs::remove_file(p);
+    }
+    for e in walkdir::WalkDir::new(dir).min_depth(usize::from(!itself)).contents_first(true).into_iter().filter_map(Result::ok).filter(|e| e.file_type().is_dir()) {
+        // Refused for one that isn't empty.
+        let _ = fs::remove_dir(e.path());
+    }
 }
 
 #[cfg(test)]
@@ -146,8 +146,28 @@ mod tests {
         assert!(!src.join("a.jpg").exists());
         assert_eq!(fs::read(dst.join("a.jpg")).unwrap(), b"old");
 
-        assert_eq!(purge_dir(&dst).unwrap(), 3);
-        assert_eq!(fs::read_dir(&dst).unwrap().count(), 0);
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn emptying_a_folder_leaves_what_came_into_it_meanwhile() {
+        let root = std::env::temp_dir().join(format!("quire-ops-purge-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        for f in ["Trip/a.jpg", "Trip/notes.txt", "Old/.hidden", "b.jpg"] {
+            fs::create_dir_all(root.join(f).parent().unwrap()).unwrap();
+            fs::write(root.join(f), b"x").unwrap();
+        }
+        let files = [root.join("Trip/a.jpg"), root.join("b.jpg")];
+        let rest = rest_of(&root, &files);
+        assert_eq!(rest.len(), 2);
+        files.iter().for_each(|f| fs::remove_file(f).unwrap());
+        // Trashed while the emptying ran, one onto a name just freed.
+        fs::write(root.join("b.jpg"), b"new").unwrap();
+        fs::write(root.join("Trip/new.txt"), b"new").unwrap();
+        purge_rest(&root, &rest, false);
+        assert!(root.join("b.jpg").is_file() && root.join("Trip/new.txt").is_file());
+        assert!(!root.join("Trip/notes.txt").exists() && !root.join("Old").exists());
+        purge_rest(&root, &[root.join("b.jpg"), root.join("Trip/new.txt")], true);
+        assert!(!root.exists());
     }
 }

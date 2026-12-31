@@ -44,6 +44,7 @@ export const VIEWER_KEYS: { keys: string[]; label: string }[] = [
   { keys: ["G"], label: "Open settings" },
   { keys: ["I"], label: "Show file info" },
   { keys: ["F"], label: "Toggle fullscreen (key only)" },
+  { keys: ["⌘L"], label: "Vault idle: everything hidden until you unlock it, while what runs goes on (with an open vault)" },
   { keys: ["Esc"], label: "Back / leave fullscreen" },
 ];
 

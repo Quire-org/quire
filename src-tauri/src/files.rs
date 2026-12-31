@@ -6,7 +6,7 @@ use crate::jobs::{control, in_batches};
 use crate::library::{self, resolve, LibraryPlaces};
 use crate::media::{self, MediaItem};
 use crate::vaultcmds::VaultProgress;
-use crate::{blocking, jobctl, versions, with_ctx, with_ctx_read, VS, VaultLock};
+use crate::{blocking, jobctl, ops, versions, with_ctx, with_ctx_read, VS, VaultLock};
 use serde::Serialize;
 use std::path::{Path, PathBuf};
 
@@ -390,6 +390,8 @@ pub(crate) async fn fs_delete(vs: VS<'_>, root: String, paths: Vec<String>, job:
             }
             Ok::<_, String>((files, ends, versions::load(ctx)?))
         })?;
+        // Listed now, so nothing moved into a folder while this runs goes with it.
+        let rests: Vec<Vec<PathBuf>> = paths.iter().map(|p| if p.is_dir() { ops::rest_of(p, &files) } else { Vec::new() }).collect();
         // Versions among them take the originals kept for them along (as emptying the trash does).
         let mut gone: Vec<String> = Vec::new();
         let mut say = told(on_progress, &root);
@@ -407,13 +409,13 @@ pub(crate) async fn fs_delete(vs: VS<'_>, root: String, paths: Vec<String>, job:
         let reached = *done.as_ref().unwrap_or(&0);
         with_ctx(&vs, &root, |ctx| {
             // Each path all of whose files went goes itself (a folder, and what is left in it).
-            for (p, end) in paths.iter().zip(&ends) {
+            for ((p, end), rest) in paths.iter().zip(&ends).zip(&rests) {
                 if *end > reached {
                     break;
                 }
                 ctx.forget_dir(p)?;
                 if p.is_dir() {
-                    let _ = std::fs::remove_dir_all(p);
+                    ops::purge_rest(p, rest, true);
                 }
             }
             versions::forget(ctx, gone)

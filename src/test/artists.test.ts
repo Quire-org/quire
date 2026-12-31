@@ -17,9 +17,10 @@ vi.mock("../lib/api", () => ({
 }));
 vi.mock("@tauri-apps/api/core", () => ({ convertFileSrc: (p: string) => p, invoke: vi.fn() }));
 
-const { suggestionsFor, countsOf, linkedArtist, sameArtists, useArtists, PACE } = await import("../artistsStore");
+const { unclaimed, listOf, countsOf, linkedArtist, sameArtists, useArtists, PACE } = await import("../artistsStore");
 PACE.list = 0;
 PACE.fetch = 0;
+const { useFinders } = await import("../plugins/find");
 const { useStore } = await import("../store");
 // Taken in by the store later (a source's platform tags): loaded now, so that never comes after the test is done.
 await import("../tagsStore");
@@ -30,68 +31,167 @@ beforeEach(async () => {
   saved.docs.length = 0;
   saved.deleted.length = 0;
   useStore.setState({ root: "/vol" } as never);
+  useStore.setState({ allLoaded: false, allItems: [] });
   useArtists.setState({ doc: null, docRoot: null, open: null, busy: {} });
   await useArtists.getState().load();
 });
 
 
-describe("artists suggested by what came in from Find", () => {
-  it("groups pictures by their account, leaving out ones with an artist, gone, or turned down", () => {
+const items = (...keys: string[]) => keys.map((key) => ({ key }));
+const page = (key: string) => ({ key, albumKey: key.slice(0, key.lastIndexOf("/")) });
+const doc = () => useArtists.getState().doc!;
+
+describe("what came in from Find", () => {
+  it("is grouped by its maker's account, leaving out what has an artist, is gone, or whose artist was removed", () => {
     const sources = { "a/1.png": src("7", "Kaze"), "a/2.png": src("7", "Kaze"), "b/3.png": src("8", "Mori"), "gone.png": src("8", "Mori"), "c/4.png": src("9", "Nori") };
-    const doc = { version: 1 as const, artists: {}, items: { "b/3.png": ["x"] }, dismissed: ["example:9"] };
-    const s = suggestionsFor(doc, sources, new Set(["a/1.png", "a/2.png", "b/3.png", "c/4.png"]));
+    const had = { version: 1 as const, artists: {}, items: { "b/3.png": ["x"] }, dismissed: ["example:9"] };
+    const s = unclaimed(had, sources, items("a/1.png", "a/2.png", "b/3.png", "c/4.png"));
     expect(s.map((g) => [g.key, g.name, g.items])).toEqual([["example:7", "Kaze", ["a/1.png", "a/2.png"]]]);
     expect(s[0].artist).toBeNull();
   });
 
-  it("points a suggestion at the artist linked to that account already", () => {
-    const a = useArtists.getState();
-    const id = a.create("Kaze Studio", { platform: "example", id: "7", account: "kaze", url: null })!;
-    const doc = useArtists.getState().doc!;
-    expect(linkedArtist(doc, "example", "7")?.id).toBe(id);
-    expect(suggestionsFor(doc, { "a/1.png": src("7", "Kaze") }, null)[0].artist?.name).toBe("Kaze Studio");
+  it("gives an album to who made it, not one put together from several makers or mostly from elsewhere", () => {
+    const sources = { "M/one/1.png": src("7", "Kaze"), "M/one/2.png": src("7", "Kaze"), "M/two/1.png": src("7", "Kaze"), "M/two/2.png": src("8", "Mori"), "M/three/1.png": src("7", "Kaze") };
+    const pages = ["M/one/1.png", "M/one/2.png", "M/two/1.png", "M/two/2.png", "M/three/1.png", "M/three/2.png", "M/three/3.png"].map(page);
+    expect(unclaimed(doc(), sources, pages).map((g) => g.items)).toEqual([["album:M/one"]]);
   });
 
-  it("gives the pictures to the artist when accepted, and makes one when there is none", async () => {
-    const a = useArtists.getState();
-    const [s] = suggestionsFor(useArtists.getState().doc!, { "a/1.png": src("7", "Kaze"), "a/2.png": src("7", "Kaze") }, null);
-    // No platform plugin here: making the artist works, filling them in from the platform waits.
-    const id = await a.accept(s);
-    const doc = useArtists.getState().doc!;
-    expect(doc.artists[id!]).toMatchObject({ name: "Kaze", renamed: false, links: [{ platform: "example", id: "7", account: "kaze" }] });
-    expect(countsOf(doc)[id!]).toBe(2);
-    expect(suggestionsFor(doc, { "a/1.png": src("7", "Kaze") }, null)).toEqual([]);
+  const comeIn = (sources: Record<string, ItemSource>, all: { key: string; albumKey?: string }[]) => {
+    useStore.setState({ allLoaded: true, allItems: all, library: { sources, albumRoots: ["M"] } } as never);
+    useArtists.getState().adopt();
+  };
+
+  it("goes to the artist linked to that account, albums too, else to one made for it, among those from imports", () => {
+    const kaze = useArtists.getState().create("Kaze Studio", { platform: "example", id: "7", account: "kaze", url: null, followed: true })!;
+    comeIn({ "a/1.png": src("7", "Kaze"), "M/one/1.png": src("7", "Kaze"), "b/3.png": src("8", "Mori") }, [...items("a/1.png", "b/3.png"), page("M/one/1.png")]);
+    const mori = linkedArtist(doc(), "example", "8")!;
+    expect(doc().items).toEqual({ "a/1.png": [kaze], "album:M/one": [kaze], "b/3.png": [mori.id] });
+    expect(countsOf(doc(), true)[kaze]).toBe(1);
+    expect([listOf(doc().artists[kaze]), listOf(mori)]).toEqual(["yours", "imported"]);
+    // Followed there, or put there by hand, they are yours; by hand wins.
+    useArtists.getState().noteFollowed("example", "8", true);
+    expect(listOf(doc().artists[mori.id])).toBe("yours");
+    useArtists.getState().setList(mori.id, "imported");
+    expect(listOf(doc().artists[mori.id])).toBe("imported");
   });
 
-  it("suggests a maker known on another platform than the work's as theirs there, linked by their page", async () => {
+  it("keeps a page's own artist: one page doesn't make the album theirs, and one moved in and back is theirs still", () => {
+    const kaze = useArtists.getState().create("Kaze")!;
+    useArtists.getState().assign(["a/1.png"], kaze);
+    const move = (from: string, to: string) => useArtists.getState().follow(Object.assign((k: string) => (k === from ? to : null), { made: true }));
+    move("a/1.png", "M/one/1.png");
+    comeIn({}, ["M/one/1.png", "M/one/2.png", "M/one/3.png"].map(page));
+    expect(doc().items).toEqual({ "M/one/1.png": [kaze] });
+    // An album of it alone is theirs.
+    comeIn({}, [page("M/one/1.png")]);
+    expect(doc().items).toEqual({ "album:M/one": [kaze] });
+    move("M/one/1.png", "a/1.png");
+    comeIn({}, items("a/1.png"));
+    expect(doc().items["a/1.png"]).toEqual([kaze]);
+    // The album said to be another's by hand: so are its pages, out of it too.
+    move("a/1.png", "M/two/1.png");
+    comeIn({}, [page("M/two/1.png")]);
+    const mori = useArtists.getState().create("Mori")!;
+    useArtists.getState().assign(["album:M/two"], mori);
+    move("M/two/1.png", "a/1.png");
+    comeIn({}, items("a/1.png"));
+    expect(doc().items["a/1.png"]).toBeUndefined();
+  });
+
+  it("takes an album back that it gave, once other makers' pages join, but not one given by hand", () => {
+    const sources = { "M/one/1.png": src("7", "Kaze"), "M/one/2.png": src("8", "Mori") };
+    comeIn(sources, [page("M/one/1.png")]);
+    const kaze = linkedArtist(doc(), "example", "7")!.id;
+    expect(doc().items).toEqual({ "album:M/one": [kaze] });
+    comeIn(sources, [page("M/one/1.png"), page("M/one/2.png")]);
+    expect(doc().items).toEqual({});
+    useArtists.getState().assign(["album:M/one"], kaze);
+    comeIn(sources, [page("M/one/1.png"), page("M/one/2.png")]);
+    expect(doc().items).toEqual({ "album:M/one": [kaze] });
+  });
+
+  it("stays followed when another of a platform's sites says otherwise, and keeps when it was asked through a merge", () => {
+    const kaze = useArtists.getState().create("Kaze", { platform: "example", id: "7", account: "kaze", url: null, followed: true })!;
+    const followed = () => doc().artists[kaze].links[0].followed;
+    useFinders.setState({ finders: { p: { pluginId: "p", platform: "example", sites: { current: "b" } } as never } });
+    useArtists.getState().noteFollowed("example", "7", false);
+    expect(followed()).toBe(true);
+    useFinders.setState({ finders: {} });
+    useArtists.getState().noteFollowed("example", "7", false);
+    expect(followed()).toBe(false);
+    const other = useArtists.getState().create("Kaze K")!;
+    useArtists.setState({ doc: { ...doc(), artists: { ...doc().artists, [kaze]: { ...doc().artists[kaze], fetched: 5 } } } });
+    useArtists.getState().merge(kaze, other);
+    expect(doc().artists[other].fetched).toBe(5);
+  });
+
+  it("isn't given again once said not to be theirs, nor makes a removed artist again", () => {
+    const sources = { "a/1.png": src("7", "Kaze"), "a/2.png": src("7", "Kaze") };
+    comeIn(sources, items("a/1.png", "a/2.png"));
+    const kaze = linkedArtist(doc(), "example", "7")!.id;
+    useArtists.getState().unassign(["a/1.png"], kaze);
+    comeIn(sources, items("a/1.png", "a/2.png"));
+    expect(doc().items).toEqual({ "a/2.png": [kaze] });
+    // Given by hand after all.
+    useArtists.getState().assign(["a/1.png"], kaze);
+    expect(doc().notTheirs).toEqual([]);
+    useArtists.getState().remove(kaze);
+    comeIn(sources, items("a/1.png", "a/2.png"));
+    expect(doc().artists).toEqual({});
+  });
+
+  it("whose album's pages were given one by one has the album instead", () => {
+    const kaze = useArtists.getState().create("Kaze")!;
+    useArtists.setState({ doc: { ...doc(), items: { "M/one/1.png": [kaze], "M/one/2.png": [kaze], "M/two/1.png": [kaze], "M/two/2.png": ["other"] } } });
+    comeIn({}, ["M/one/1.png", "M/one/2.png", "M/two/1.png", "M/two/2.png"].map(page));
+    expect(doc().items).toEqual({ "album:M/one": [kaze], "M/two/1.png": [kaze], "M/two/2.png": ["other"] });
+  });
+
+  it("from a maker known on another platform than the work's is theirs there, linked by their page", async () => {
     const pinned = (n: string): ItemSource => ({ ...src("", ""), platform: "pinboard-site", id: "p" + n, author: { id: "inkpot", name: "Inkpot", account: "Inkpot", platform: "sketchsite", url: "https://sketch.example.net/Inkpot" } });
-    const [s] = suggestionsFor(useArtists.getState().doc!, { "r/1.png": pinned("1"), "r/2.png": pinned("2") }, null);
+    const [s] = unclaimed(doc(), { "r/1.png": pinned("1"), "r/2.png": pinned("2") }, items("r/1.png", "r/2.png"));
     expect(s).toMatchObject({ key: "sketchsite:inkpot", platform: "sketchsite", authorId: "inkpot", url: "https://sketch.example.net/Inkpot", items: ["r/1.png", "r/2.png"] });
     // No plugin offers that platform: the artist is made and linked, with nothing to fill in from.
     const id = await useArtists.getState().accept(s);
-    expect(useArtists.getState().doc!.artists[id!].links).toEqual([{ platform: "sketchsite", id: "inkpot", account: "Inkpot", url: "https://sketch.example.net/Inkpot" }]);
+    expect(doc().artists[id!]).toMatchObject({ name: "Inkpot", renamed: false, links: [{ platform: "sketchsite", id: "inkpot", account: "Inkpot", url: "https://sketch.example.net/Inkpot" }] });
   });
 
-  it("can link an account to one of the library's artists instead: their pictures theirs, filled in only with what they lack", async () => {
+  it("can be linked to one of the library's artists instead: theirs, and they are filled in only with what they lack", async () => {
     const { useFinders, finder } = await import("../plugins/find");
     useFinders.setState({ finders: { "other-find": { pluginId: "other-find", name: "Other", platform: "other", imageHeaders: {}, sections: [] } } } as never);
-    const prof = vi.spyOn(finder, "artist").mockResolvedValue({ id: "kd", name: "kaze_draws", account: "kaze_draws", avatar: null, followed: false, works: 3, url: "https://other.example.net/kd", recent: [], bio: "Draws the sea.", region: "Somewhere", links: [{ label: "Site", url: "https://kaze.example.com/" }, { label: "Old", url: "https://www.old.example.org/kaze" }] });
+    const prof = vi.spyOn(finder, "artist").mockResolvedValue({ id: "kd", name: "kaze_draws", account: "kaze_draws", avatar: null, followed: true, works: 3, url: "https://other.example.net/kd", recent: [], bio: "Draws the sea.", region: "Somewhere", links: [{ label: "Site", url: "https://kaze.example.com/" }, { label: "Old", url: "https://www.old.example.org/kaze" }] });
     const a = useArtists.getState();
     const kaze = a.create("Kaze", { platform: "example", id: "7", account: "kaze", url: null })!;
-    useArtists.setState({ doc: { ...useArtists.getState().doc!, artists: { ...useArtists.getState().doc!.artists, [kaze]: { ...useArtists.getState().doc!.artists[kaze], region: "Here", pages: [{ label: "Old", url: "https://old.example.org/kaze/" }] } } } });
-    const s = { ...suggestionsFor(useArtists.getState().doc!, { "b/1.png": { ...src("kd", "kaze_draws"), platform: "other" } }, null)[0] };
-    expect(await a.accept(s, kaze)).toBe(kaze);
-    const doc = useArtists.getState().doc!;
-    expect(Object.keys(doc.artists)).toEqual([kaze]);
-    expect(doc.items["b/1.png"]).toEqual([kaze]);
-    expect(doc.artists[kaze]).toMatchObject({ name: "Kaze", bio: "Draws the sea.", region: "Here" });
-    expect(doc.artists[kaze].links.map((l) => [l.platform, l.id])).toEqual([["example", "7"], ["other", "kd"]]);
+    useArtists.setState({ doc: { ...doc(), artists: { ...doc().artists, [kaze]: { ...doc().artists[kaze], region: "Here", pages: [{ label: "Old", url: "https://old.example.org/kaze/" }] } } } });
+    useStore.setState({ allLoaded: true, allItems: items("b/1.png"), library: { sources: { "b/1.png": { ...src("kd", "kaze_draws"), platform: "other" } }, albumRoots: [] } } as never);
+    await a.linkTo(kaze, { platform: "other", id: "kd", account: "kaze_draws", url: null });
+    expect(Object.keys(doc().artists)).toEqual([kaze]);
+    expect(doc().items["b/1.png"]).toEqual([kaze]);
+    expect(doc().artists[kaze]).toMatchObject({ name: "Kaze", bio: "Draws the sea.", region: "Here" });
+    expect(doc().artists[kaze].links.map((l) => [l.platform, l.id, l.followed])).toEqual([["example", "7", undefined], ["other", "kd", true]]);
     // Their pages: theirs, and the other platform's they hadn't (the same address, written another way, once).
-    expect(doc.artists[kaze].pages.map((p) => p.url)).toEqual(["https://old.example.org/kaze/", "https://kaze.example.com/"]);
+    expect(doc().artists[kaze].pages.map((p) => p.url)).toEqual(["https://old.example.org/kaze/", "https://kaze.example.com/"]);
     // An account another artist has already isn't theirs too.
     const other = a.create("Someone else")!;
     await expect(useArtists.getState().linkTo(other, { platform: "other", id: "kd", account: "kaze_draws", url: null })).rejects.toThrow(/Kaze's already/);
     prof.mockRestore();
+    useFinders.setState({ finders: {} } as never);
+  });
+
+  it("has its new artists asked about once, stopping when the platform doesn't answer", async () => {
+    const { useFinders, finder } = await import("../plugins/find");
+    useFinders.setState({ finders: { f: { pluginId: "f", name: "Example", platform: "example", imageHeaders: {}, sections: [] } } } as never);
+    const prof = vi.spyOn(finder, "artist").mockImplementation(async (_p, { id }) => {
+      if (id !== "1") throw new Error("sign in first");
+      return { id, name: "One", account: "one", avatar: null, followed: true, works: 3, url: null, recent: [], bio: "Hi", region: "", links: [] } as never;
+    });
+    comeIn(Object.fromEntries(["1", "2", "3", "4", "5"].map((n) => [`${n}.png`, src(n, `Artist ${n}`)])), items("1.png", "2.png", "3.png", "4.png", "5.png"));
+    await vi.waitFor(() => expect(useArtists.getState().asking).toBe(false));
+    expect(prof).toHaveBeenCalledTimes(4);
+    const one = linkedArtist(doc(), "example", "1")!;
+    expect([one.bio, listOf(one)]).toEqual(["Hi", "yours"]);
+    prof.mockRestore();
+    useFinders.setState({ finders: {} } as never);
   });
 });
 
@@ -105,7 +205,7 @@ describe("an artist's pictures", () => {
     expect(Object.keys(useArtists.getState().doc!.items).sort()).toEqual(["Private/2026/1.png", "Private/2026/2.png"]);
   });
 
-  it("merge into the artist they're the same as, links and all, and a removed artist's icon goes", () => {
+  it("merge into the artist they're the same as, links, icon and all", () => {
     const a = useArtists.getState();
     const one = a.create("Kaze", { platform: "example", id: "7", account: "kaze", url: null })!;
     const two = a.create("Kaze Studio")!;
@@ -117,7 +217,10 @@ describe("an artist's pictures", () => {
     expect(Object.keys(doc.artists)).toEqual([two]);
     expect(doc.artists[two].links).toEqual([{ platform: "example", id: "7", account: "kaze", url: null }]);
     expect(doc.items).toEqual({ "1.png": [two], "2.png": [two] });
-    expect(saved.deleted).toEqual([`artist-${one}.jpg`]);
+    // Their icon goes to the one kept, who had none; their account is not one removed.
+    expect(doc.artists[two].avatar).toBe(`artist-${one}.jpg`);
+    expect(saved.deleted).toEqual([]);
+    expect(doc.dismissed).toEqual([]);
   });
 
   it("met on two platforms, are suggested as one by a page in common, joined with their pages, or said not to be", () => {

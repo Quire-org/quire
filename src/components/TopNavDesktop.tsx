@@ -1,8 +1,10 @@
 import { useEffect, useRef, useState } from "react";
-import { CaretDown, CaretUp, GearSix, LockKey, Question } from "@phosphor-icons/react";
+import { CaretDown, CaretUp, GearSix, LockKey, Moon, Question } from "@phosphor-icons/react";
 import { useShallow } from "zustand/react/shallow";
 import { useStore, type Screen } from "../store";
+import { slashed } from "../lib/moves";
 import { ActivityButton } from "./Activity";
+import { goIdle } from "../idle";
 import { useFinders } from "../plugins/find";
 import { useFind } from "../findStore";
 import { PlatformIcon } from "./PlatformIcon";
@@ -56,7 +58,7 @@ export default function DesktopNav({ current, children, bar }: { current: Screen
       <div className="hud-left">
         <BrandHome current={current} />
         <span className="faint mono hud-root" title={s.root ?? ""}>
-          {s.root ? s.root.split("/").filter(Boolean).slice(-2).join("/") : ""}
+          {s.root ? slashed(s.root).split("/").filter(Boolean).slice(-2).join("/") : ""}
         </span>
         {import.meta.env.VITE_DEMO && (
           <span className="hud-demo mono" title="The web demo: what you do here stays in this tab, and a reload starts it afresh.">
@@ -77,9 +79,14 @@ export default function DesktopNav({ current, children, bar }: { current: Screen
         <ActivityButton />
         {children}
         {s.vault?.unlocked && (
-          <button className="btn sm ghost accent2" onClick={() => void s.lockVault()} title="Vault unlocked. Click to lock and close">
-            <LockKey />
-          </button>
+          <>
+            <button className="btn sm ghost accent2" onClick={() => void goIdle()} title="Vault idle (⌘L): hidden until you unlock it, while what runs goes on">
+              <Moon />
+            </button>
+            <button className="btn sm ghost accent2" onClick={() => void s.lockVault()} title="Vault unlocked. Click to lock and close">
+              <LockKey />
+            </button>
+          </>
         )}
         <button className="btn sm ghost settings-btn" onClick={() => s.set({ settingsOpen: true })} title={updates ? `Settings (G): ${updates} update${updates === 1 ? "" : "s"} waiting, in Updates` : "Settings (G)"}>
           <GearSix /> <kbd className="kbd">G</kbd>

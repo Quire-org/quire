@@ -264,9 +264,9 @@ pub fn run(src: &Path, dest: &Path, plan: &Plan, mirror: bool, verify: bool, ctl
                     }
                     out.bytes += f.size;
                     // Every byte of the copy read back against the source's (a fingerprint samples
-                    // only parts of a large file).
+                    // only parts of a large file), from the drive rather than what memory still has of it.
                     if verify {
-                        match crate::dupes::same_files(&a, &b) {
+                        match crate::drive::forget_cached(&b).and_then(|()| crate::dupes::same_files(&a, &b)) {
                             Ok(true) => out.verified += 1,
                             Ok(false) => out.errors.push((f.rel.clone(), "copy does not match the source".into())),
                             Err(e) => out.errors.push((f.rel.clone(), format!("verify: {e}"))),
@@ -284,6 +284,9 @@ pub fn run(src: &Path, dest: &Path, plan: &Plan, mirror: bool, verify: bool, ctl
     // A folder that couldn't be read: what only seems gone from the source isn't deleted.
     if mirror && !out.cancelled && !plan.unreadable.is_empty() {
         out.errors.push((String::new(), "some folders couldn't be read: nothing was deleted from the backup".into()));
+    } else if mirror && !out.cancelled && !plan.extra.is_empty() && !out.errors.is_empty() {
+        // An old copy may be the only one left of a file whose new one didn't get there.
+        out.errors.push((String::new(), "not everything could be copied: nothing was deleted from the backup".into()));
     } else if mirror && !out.cancelled {
         for f in &plan.extra {
             if cancelled() {
@@ -476,6 +479,25 @@ mod tests {
         let base = std::env::temp_dir().join(format!("ms-backup-nested-{}", std::process::id()));
         fs::create_dir_all(base.join("card/sub")).unwrap();
         assert!(plan(&base.join("card"), &base.join("card/sub"), None).is_err());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn a_mirror_deletes_nothing_when_a_copy_failed() {
+        let base = std::env::temp_dir().join(format!("ms-backup-failed-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let (src, dst) = (base.join("card"), base.join("backup"));
+        write(src.join("new.jpg"), b"aaaa", 1_700_000_000);
+        write(dst.join("old.jpg"), b"b", 1_700_000_000);
+        let p = plan(&src, &dst, None).unwrap();
+        // Gone between the plan and the copy.
+        fs::remove_file(src.join("new.jpg")).unwrap();
+        let out = run(&src, &dst, &p, true, true, &crate::jobctl::none(), |_| {});
+        assert_eq!((out.deleted, out.errors.len()), (0, 2));
+        assert!(dst.join("old.jpg").is_file());
+        write(src.join("new.jpg"), b"aaaa", 1_700_000_000);
+        let out = run(&src, &dst, &p, true, true, &crate::jobctl::none(), |_| {});
+        assert_eq!((out.deleted, out.verified, out.errors.len()), (1, 1, 0));
         let _ = fs::remove_dir_all(&base);
     }
 

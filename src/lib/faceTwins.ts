@@ -12,13 +12,49 @@ import type { PeopleDoc } from "../peopleStore";
 /** Two faces at least this much one (their overlap over their union) are one face. */
 const TWIN_OVERLAP = 0.5;
 
-const overlap = (a: FaceView["bbox"], b: FaceView["bbox"]) => {
-  const w = Math.max(0, Math.min(a[2], b[2]) - Math.max(a[0], b[0]));
-  const h = Math.max(0, Math.min(a[3], b[3]) - Math.max(a[1], b[1]));
-  const both = w * h;
-  const area = (r: FaceView["bbox"]) => (r[2] - r[0]) * (r[3] - r[1]);
-  return both / Math.max(1e-9, area(a) + area(b) - both);
-};
+const area = (r: FaceView["bbox"]) => (r[2] - r[0]) * (r[3] - r[1]);
+const both = (a: FaceView["bbox"], b: FaceView["bbox"]) => Math.max(0, Math.min(a[2], b[2]) - Math.max(a[0], b[0])) * Math.max(0, Math.min(a[3], b[3]) - Math.max(a[1], b[1]));
+const overlap = (a: FaceView["bbox"], b: FaceView["bbox"]) => both(a, b) / Math.max(1e-9, area(a) + area(b) - both(a, b));
+
+/** Whether two boxes in one picture are around one face, as the face index has it (`one_face` in faceindex.rs). */
+function oneFace(a: FaceView, b: FaceView): boolean {
+  if ((a.at == null) !== (b.at == null) || Math.abs((a.at ?? 0) - (b.at ?? 0)) > 0.75) return false;
+  const [small, large] = [area(a.bbox), area(b.bbox)].sort((x, y) => x - y);
+  return overlap(a.bbox, b.bbox) >= 0.4 || (small > 0 && both(a.bbox, b.bbox) >= 0.7 * small && small >= 0.2 * large);
+}
+
+/**
+ * Faces that are another one of their picture found twice (by an earlier version), to let go. The one
+ * something was said of stays, else the surer. Two said to be different people both stay, and so does
+ * one marked by hand.
+ */
+export function doubled(faces: readonly FaceView[], doc: Pick<PeopleDoc, "faces" | "no" | "not" | "people">): number[] {
+  const byPicture = new Map<string, FaceView[]>();
+  for (const f of faces) {
+    const here = byPicture.get(f.key);
+    if (here) here.push(f);
+    else byPicture.set(f.key, [f]);
+  }
+  const no = new Set(doc.no);
+  const portraits = new Set(Object.values(doc.people).map((p) => p.portrait));
+  const whose = (f: FaceView) => {
+    const given = doc.faces[String(f.id)];
+    return given && !given.auto ? given.p : null;
+  };
+  const said = (f: FaceView) => (portraits.has(f.id) ? 5 : whose(f) ? 4 : f.marked ? 3 : no.has(f.id) ? 2 : doc.not[String(f.id)]?.length ? 1 : 0);
+  const gone: number[] = [];
+  for (const here of byPicture.values()) {
+    if (here.length < 2) continue;
+    const kept: FaceView[] = [];
+    for (const f of here.sort((a, b) => said(b) - said(a) || b.score - a.score)) {
+      const mine = whose(f);
+      const same = kept.some((k) => oneFace(k, f) && (!mine || whose(k) === mine));
+      if (same && !f.marked && !portraits.has(f.id)) gone.push(f.id);
+      else kept.push(f);
+    }
+  }
+  return gone;
+}
 
 /** Each face's twins on the other version of its album (both ways). */
 export function faceTwins(faces: readonly FaceView[], items: readonly MediaItem[], translations: Readonly<Record<string, string>>): Map<number, number[]> {

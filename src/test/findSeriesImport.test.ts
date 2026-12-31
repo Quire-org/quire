@@ -34,10 +34,10 @@ describe("an animation, imported from Find", () => {
     useStore.setState({ root: "/vol", library: { version: 1, targets: [], trashDir: "_deleted", albumRoots: [], ratings: {}, ids: {} }, importOpen: null } as never);
     useFinders.setState({ finders: { p: { pluginId: "p", name: "P", platform: "p", albums: false, imageHeaders: {} } as never } });
     useFind.setState({ pluginId: "p", picks: [anim], baskets: { p: [anim] }, basketsFor: "/vol", pulling: false } as never);
-    vi.spyOn(finder, "files").mockResolvedValue({ source: { platform: "p", id: "a1", url: "", title: "A", author: { id: "", name: "" }, tags: [], date: null, adult: false }, folder: "A", files: [], animation: { zip: "https://x/a.zip", name: "a1.mp4", frames: [{ file: "0.jpg", delay: 100 }] } } as never);
+    vi.spyOn(finder, "files").mockResolvedValue({ source: { platform: "p", id: "a1", url: "", title: "A", author: { id: "", name: "" }, tags: [], date: null, adult: false }, folder: "A", files: [], animation: { zip: "https://x/a.zip", name: "a1.gif", frames: [{ file: "0.jpg", delay: 100 }] } } as never);
     be.asked.length = 0;
     await useFind.getState().pull();
-    expect(be.asked[0]).toMatchObject([{ key: "a1", files: [], animation: { name: "a1.mp4" } }]);
+    expect(be.asked[0]).toMatchObject([{ key: "a1", files: [], animation: { name: "a1.gif" } }]);
     useStore.getState().importOpen?.closed?.();
   });
 });

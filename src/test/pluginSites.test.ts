@@ -73,12 +73,22 @@ describe("sites the reader adds to a plugin", () => {
   it("are another library's when another opens, and none without one", async () => {
     calls.kept["/vol|demo|__sites"] = ["a.example"];
     calls.kept["/other|demo|__sites"] = ["b.example"];
+    useStore.setState({ root: "/vol" } as never);
     await usePlugins.getState().loadSites("/vol");
     expect(usePlugins.getState().sites.demo).toEqual(["a.example"]);
+    useStore.setState({ root: "/other" } as never);
     await usePlugins.getState().loadSites("/other");
     expect(usePlugins.getState().list[0].sites).toEqual(["b.example"]);
+    useStore.setState({ root: null } as never);
     await usePlugins.getState().loadSites(null);
     expect(calls.told[calls.told.length - 1]).toEqual(["demo", []]);
+    // Another opened while its sites were read: they aren't told for that one.
+    useStore.setState({ root: "/vol" } as never);
+    const late = usePlugins.getState().loadSites("/vol");
+    useStore.setState({ root: "/other" } as never);
+    await late;
+    expect(calls.told[calls.told.length - 1]).toEqual(["demo", []]);
+    useStore.setState({ root: "/vol" } as never);
   });
 
   it("can have their browser check passed, on a site it may open", async () => {

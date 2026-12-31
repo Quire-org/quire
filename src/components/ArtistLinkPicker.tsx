@@ -18,7 +18,7 @@ function alike(a: string, b: string): number {
 }
 
 /**
- * One of the library's artists to link a platform account to (the same person there too): the ones
+ * One of the library's artists, the same person as another or as a platform account: the ones
  * whose names look like it first, then everyone by how many pictures they have; found by typing.
  */
 export function ArtistLinkPicker({ name, title, onPick, onClose, without }: { name: string; title: string; onPick: (artist: LocalArtist) => void; onClose: () => void; without?: string }) {

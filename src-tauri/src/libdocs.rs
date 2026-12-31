@@ -132,11 +132,12 @@ fn theirs_win(name: &str) -> bool {
 /// written now is never touched.
 const STALE_SAVE: std::time::Duration = std::time::Duration::from_secs(60);
 
-/// Half-written saves an app that stopped mid-write left beside the library and its scrapbook
-/// pictures: never read, they would only pile up (and one beside a vault may hold a document in
+/// Half-written saves an app that stopped mid-write left beside the library, its scrapbook pictures
+/// and in its vault: never read, they would only pile up (and one beside a vault may hold a document in
 /// the clear).
 pub fn sweep_stale_saves(root: &Path) {
-    for dir in [root.to_path_buf(), root.join(BLOBS_DIR)] {
+    let vault = root.join(crate::vault::VAULT_DIR);
+    for dir in [root.to_path_buf(), root.join(BLOBS_DIR), vault.join("meta"), vault.join("meta/scrapbook"), vault] {
         for e in fs::read_dir(&dir).into_iter().flatten().flatten() {
             let name = e.file_name().to_string_lossy().into_owned();
             let ours = dir != root || name.starts_with(PREFIX);
@@ -204,6 +205,7 @@ pub fn move_in(v: &Vault, root: &Path) -> Result<Moved, String> {
             for r in crate::fsx::records(&bytes) {
                 v.append_meta_record(&target, r)?;
             }
+            v.sync_meta_log(&target)?;
         } else {
             v.write_meta(&target, &bytes)?;
         }

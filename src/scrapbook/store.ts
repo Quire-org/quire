@@ -181,7 +181,7 @@ const scrapSave = debounced("scrapbook", 300, async (root) => {
   const lib = useScrapbook.getState().lib;
   if (lib && loadedFor === root) await api.scrapbookSave(root, lib);
 }, "The scrapbooks");
-function persist(_lib: ScrapLibrary) {
+function persist() {
   if (loadedFor) scrapSave.schedule(loadedFor);
 }
 
@@ -209,6 +209,8 @@ useStore.subscribe((s, prev) => {
     dropUrls();
     useScrapbook.setState({ lib: null });
   }
+  // What was open of the last one's pictures closes with it.
+  if (s.root !== prev.root) useScrapbook.setState({ editing: null, studio: null });
 });
 
 /**
@@ -415,7 +417,7 @@ export const useScrapbook = create<ScrapState>((set, get) => ({
       const doc: ScrapDoc = { ...e.doc, rendered, updated: Date.now() };
       const next: ScrapLibrary = { ...lib, books: { ...lib.books, [doc.id]: doc } };
       set({ lib: next });
-      persist(next);
+      persist();
       setCover(e.target, doc.id);
       // What the cover no longer uses (its old render, photos taken out) goes.
       await forget([...(before ? blobsOf(before) : []), ...e.had, ...get().editing!.added], next);
@@ -452,7 +454,7 @@ export const useScrapbook = create<ScrapState>((set, get) => ({
     delete books[id];
     const next = { ...lib, books };
     set({ lib: next });
-    persist(next);
+    persist();
     await forget(blobsOf(gone), next);
   },
 
@@ -460,7 +462,7 @@ export const useScrapbook = create<ScrapState>((set, get) => ({
     const lib = get().lib ?? EMPTY_LIBRARY;
     const next = { ...lib, stickers: [s, ...lib.stickers] };
     set({ lib: next });
-    persist(next);
+    persist();
     // Kept now: no longer something to clean up if the editing is cancelled.
     const e = get().editing;
     if (e) set({ editing: { ...e, added: e.added.filter((n) => n !== s.blob) } });
@@ -506,7 +508,7 @@ export const useScrapbook = create<ScrapState>((set, get) => ({
     else if (had) delete banners[had];
     const next = { ...lib, banners };
     set({ lib: next });
-    persist(next);
+    persist();
     if (id !== (had ?? null)) setBanner(target, id);
     // A sticker taken off it that was only there (one gone from the shelf) goes.
     if (before) void forget(blobsOfBanner(before), next);
@@ -520,7 +522,7 @@ export const useScrapbook = create<ScrapState>((set, get) => ({
     delete banners[id];
     const next = { ...lib, banners };
     set({ lib: next });
-    persist(next);
+    persist();
     await forget(blobsOfBanner(gone), next);
   },
 
@@ -529,7 +531,7 @@ export const useScrapbook = create<ScrapState>((set, get) => ({
     if (!lib) return;
     const next = { ...lib, stickers };
     set({ lib: next });
-    persist(next);
+    persist();
   },
 
   async newBoard(name, size) {
@@ -537,7 +539,7 @@ export const useScrapbook = create<ScrapState>((set, get) => ({
     const doc: ScrapDoc = { id: newId(), kind: "board", name: name.trim() || "Board", size, background: PIN_BOARD, layers: [], updated: Date.now() };
     const next = { ...lib, books: { ...lib.books, [doc.id]: doc } };
     set({ lib: next });
-    persist(next);
+    persist();
     await get().open({ kind: "board", id: doc.id, name: doc.name! });
   },
 
@@ -547,7 +549,7 @@ export const useScrapbook = create<ScrapState>((set, get) => ({
     if (!lib || !book || !name.trim()) return;
     const next = { ...lib, books: { ...lib.books, [id]: { ...book, name: name.trim() } } };
     set({ lib: next });
-    persist(next);
+    persist();
   },
 
   async removeBoard(id) {
@@ -558,7 +560,7 @@ export const useScrapbook = create<ScrapState>((set, get) => ({
     delete books[id];
     const next = { ...lib, books };
     set({ lib: next });
-    persist(next);
+    persist();
     await forget(blobsOf(gone), next);
   },
 
@@ -574,7 +576,7 @@ export const useScrapbook = create<ScrapState>((set, get) => ({
     if (Object.keys(books).every((id) => books[id] === lib.books[id]) && stickers.every((st, i) => st === lib.stickers[i])) return;
     const next = { ...lib, books, stickers };
     set({ lib: next });
-    persist(next);
+    persist();
     // The board being made follows too.
     const e = get().editing;
     if (e) set({ editing: { ...e, doc: photos(e.doc) } });
@@ -600,7 +602,7 @@ export const useScrapbook = create<ScrapState>((set, get) => ({
     if (!same) {
       const next = { ...lib, books, stickers };
       set({ lib: next });
-      persist(next);
+      persist();
     }
     // The board being made too.
     const e = get().editing;
@@ -616,7 +618,7 @@ export const useScrapbook = create<ScrapState>((set, get) => ({
     const gone = lib.stickers.find((s) => s.id === id);
     const next = { ...lib, stickers: lib.stickers.filter((s) => s.id !== id) };
     set({ lib: next });
-    persist(next);
+    persist();
     // Covers that use it keep their copy of it (their layer names the same file): only an unused one goes.
     if (gone) void forget(stickerFiles(gone), next);
   },
@@ -638,7 +640,7 @@ export const useScrapbook = create<ScrapState>((set, get) => ({
       banners: Object.fromEntries(Object.entries(lib.banners).map(([k, b]) => [k, swapBanner(b)])),
     };
     set({ lib: updated });
-    persist(updated);
+    persist();
     const e = get().editing;
     if (e) set({ editing: { ...e, doc: swap(e.doc), past: e.past.map(swap), future: e.future.map(swap) } });
     // The covers it is on, drawn again with it.
@@ -656,7 +658,7 @@ export const useScrapbook = create<ScrapState>((set, get) => ({
             const cur = get().lib!;
             const after = { ...cur, books: { ...cur.books, [book.id]: { ...cur.books[book.id], rendered } } };
             set({ lib: after });
-            persist(after);
+            persist();
             if (book.rendered) gone.push(book.rendered);
           } catch {
             // Its picture stays as it was drawn, until it is next saved.

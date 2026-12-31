@@ -1945,10 +1945,6 @@ section p {
   text-align: right;
 }
 
-/* Text that keeps to one line. */
-.nowrap {
-  white-space: nowrap;
-}
 
 /* ---------- Thumb extras ---------- */
 .thumb-media {
@@ -7692,6 +7688,7 @@ html.show-keys .subtab .kbd {
 
 /* ---------- Find: a platform's pages, pictures first, picks into the library ---------- */
 .find-layout {
+  position: relative;
   flex: 1;
   min-height: 0;
   display: grid;
@@ -8391,6 +8388,57 @@ button.source-pic:focus-visible {
 .find-preview-page .find-ph {
   height: 60vh;
 }
+/* Choosing the pages of a series: all of them small, side by side. */
+.find-preview-pages.choosing {
+  flex-flow: row wrap;
+  align-content: flex-start;
+  align-items: flex-start;
+  justify-content: center;
+}
+.find-preview-pages.choosing .find-preview-page {
+  width: auto;
+}
+.find-preview-pages.choosing .find-preview-page img {
+  max-height: 260px;
+}
+.find-preview-pages.choosing .find-preview-page .find-ph {
+  width: 180px;
+  height: 260px;
+}
+/* An animation playing (a click pauses it), or its still while the frames come. */
+.find-animation {
+  position: relative;
+  display: flex;
+  justify-content: center;
+  max-width: 100%;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: inherit;
+}
+button.find-animation {
+  cursor: pointer;
+}
+.find-animation canvas {
+  max-width: 100%;
+  max-height: calc(100vh - 120px);
+}
+.find-animation-note {
+  position: absolute;
+  left: 8px;
+  bottom: 8px;
+  display: inline-flex;
+  padding: 6px 8px;
+  background: var(--hud-bg);
+  color: var(--fg);
+}
+.find-animation-note.playing {
+  opacity: 0;
+}
+.find-animation:hover .find-animation-note,
+.find-animation:focus-visible .find-animation-note {
+  opacity: 1;
+}
 /* H, looking closer: only the work's pages (the reader's bar and strip, and the side panel, away). */
 .find-preview.bare {
   grid-template-columns: 1fr;
@@ -8735,48 +8783,11 @@ button.source-pic:focus-visible {
   gap: 10px;
   margin-bottom: 12px;
 }
-.artists-head h2,
-.artist-suggestions h2 {
+.artists-head h2 {
   font-size: 18px;
 }
-.artist-suggestions-head {
-  align-items: center;
-  gap: 8px;
-}
-.artist-suggestions {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-}
-.artist-suggestion {
-  display: flex;
-  /* In a narrow window its buttons go under its words. */
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 8px 14px;
-  padding: 8px 12px 8px 8px;
-}
-.artist-suggestion > .btn {
-  flex: none;
-}
-.artist-suggestion-pics {
-  display: grid;
-  grid-template-columns: repeat(4, 56px);
-  gap: 4px;
-}
-.artist-suggestion-pics .thumb-meta {
-  display: none;
-}
-.artist-suggestion .artist-suggestion-text {
-  display: flex;
-  flex: 1 1 180px;
-  flex-direction: column;
-  min-width: 0;
-}
-.artist-suggestion-text > * {
-  overflow: hidden;
-  white-space: nowrap;
-  text-overflow: ellipsis;
+.artist-lists {
+  padding: 0;
 }
 .artist-icon {
   flex: none;
@@ -9207,7 +9218,7 @@ button.source-pic:focus-visible {
   gap: 22px;
   flex-wrap: wrap;
 }
-.icon-crop-stage {
+.framing-stage {
   position: relative;
   flex: none;
   overflow: hidden;
@@ -9218,21 +9229,24 @@ button.source-pic:focus-visible {
   touch-action: none;
   user-select: none;
 }
-.icon-crop-stage:active {
+.framing-stage:active {
   cursor: grabbing;
 }
-.icon-crop-stage img {
+.framing-stage img,
+.framing-stage video {
   position: absolute;
   max-width: none;
   pointer-events: none;
 }
-/* The circle kept; around it, the rest of the picture dimmed. */
-.icon-crop-circle {
+/* What is kept; around it, the rest of the picture dimmed. */
+.framing-frame {
   position: absolute;
-  border-radius: 50%;
   box-shadow: 0 0 0 999px rgba(0, 0, 0, 0.6);
   outline: 2px solid var(--accent);
   pointer-events: none;
+}
+.framing-frame.round {
+  border-radius: 50%;
 }
 .icon-crop-side {
   flex: 1;
@@ -9257,14 +9271,60 @@ button.source-pic:focus-visible {
   position: absolute;
   max-width: none;
 }
-.icon-crop-zoom {
+.framing-zoom {
   display: flex;
   align-items: center;
   gap: 8px;
   color: var(--fg-dim);
 }
-.icon-crop-zoom input {
+.framing-zoom input {
   flex: 1;
+}
+/* Someone's portrait: the face framed, beside every face of theirs to pick from. */
+.portrait-choose {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 22px;
+}
+.portrait-frame {
+  flex: none;
+  width: 340px;
+  max-width: 100%;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+.portrait-faces {
+  flex: 1;
+  min-width: 220px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.portrait-grid {
+  display: flex;
+  flex-wrap: wrap;
+  align-content: flex-start;
+  gap: 8px;
+  max-height: 400px;
+  overflow-y: auto;
+  /* Room for the outline of the one picked. */
+  padding: 3px;
+}
+.portrait-face {
+  padding: 0;
+  border: none;
+  background: none;
+  line-height: 0;
+  cursor: pointer;
+  outline: 2px solid transparent;
+}
+.portrait-face:hover,
+.portrait-face:focus-visible {
+  outline-color: var(--border-strong);
+}
+.portrait-face.on {
+  outline-color: var(--accent);
 }
 
 /* Find: a tile's corner (into the basket while browsing, chosen to import in the basket), and a page's tick. */
@@ -9822,7 +9882,7 @@ html.show-keys .people-parts .kbd {
   position: relative;
 }
 .sticker-book-wrap.banner-host .banner-page {
-  height: clamp(160px, 13vw, 192px);
+  height: clamp(190px, 15.5vw, 230px);
   padding: 0;
   border-radius: var(--radius);
   box-shadow: 0 0 0 1px var(--border);
@@ -11628,4 +11688,41 @@ html.show-keys .home-block-head .kbd {
 }
 .burst-foot .btn.primary .kbd {
   margin-left: 6px;
+}
+
+/* The vault idle (src/idle.ts): the app stays as it is, its jobs running, and none of it shows; the lock alone does. */
+.covered body > :not(.lock-place) {
+  opacity: 0 !important;
+  pointer-events: none !important;
+}
+.covered .lock-place {
+  position: fixed;
+  inset: 0;
+  z-index: 10000;
+  background: var(--bg);
+  cursor: default;
+}
+.idle-lock {
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 14px;
+  padding: 24px;
+  text-align: center;
+}
+.idle-lock h1,
+.idle-lock p {
+  margin: 0;
+}
+.idle-lock form {
+  width: min(420px, 100%);
+}
+.idle-problem {
+  color: var(--danger);
+}
+.side-row .away-minutes {
+  flex: none;
+  width: 72px;
 }

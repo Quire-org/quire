@@ -444,19 +444,45 @@ describe("a character's facts", () => {
     expect(usePeople.getState().doc!.people[rin].from).toBeNull();
   });
 
-  it("change kind only while they have no face: a face is a photo's or a drawing's", () => {
-    const kai = usePeople.getState().addPresent("a.jpg", "Kai", "person")!;
-    usePeople.getState().setKind(kai, "character");
-    expect(usePeople.getState().doc!.people[kai].kind).toBe("character");
+  it("change kind at any time, keeping their faces, and are still who a face of theirs is by name", () => {
     const lena = usePeople.getState().name([1], "Lena")!;
     usePeople.getState().setKind(lena, "character");
+    expect(usePeople.getState().doc!.people[lena].kind).toBe("character");
+    expect(usePeople.getState().doc!.faces["1"]).toEqual({ p: lena });
+    // Another photo's face by her name is hers, not a second Lena's.
+    expect(usePeople.getState().name([2], "lena")).toBe(lena);
+    usePeople.getState().revert();
+    usePeople.getState().setKind(lena, "person");
     expect(usePeople.getState().doc!.people[lena].kind).toBe("person");
+  });
+
+  it("from a tag, are a person when its pictures are photos the tagger passed over, though a drawn face was found in them", async () => {
+    be.faces = [face(1, "a.jpg", "drawn"), face(2, "b.jpg", "drawn")];
+    await usePeople.getState().load(true);
+    be.tags = { version: 1, types: ["people"], tags: { "a.jpg": ["people/lena"], "b.jpg": ["people/lena"], "c.jpg": ["people/lena"] }, auto: { "a.jpg": [], "b.jpg": [], "c.jpg": [] }, indexed: {}, autoMap: {}, albums: {} };
+    const { useTags } = await import("../tagsStore");
+    useTags.setState({ data: null, loaded: false } as never);
+    await usePeople.getState().convert("people");
+    expect(Object.values(usePeople.getState().doc!.people).map((x) => [x.name, x.kind])).toEqual([["lena", "person"]]);
+  });
+
+  it("are shown by the face chosen, as it was framed, until that face isn't theirs", () => {
+    const lena = usePeople.getState().name([1, 2], "Lena")!;
+    usePeople.getState().setPortrait(lena, 2, [0.2, 0.2, 0.6, 0.5]);
+    expect(usePeople.getState().doc!.people[lena]).toMatchObject({ portrait: 2, crop: [0.2, 0.2, 0.6, 0.5] });
+    usePeople.getState().notThem([2], lena);
+    expect(usePeople.getState().doc!.people[lena].portrait).toBeNull();
+    expect("crop" in usePeople.getState().doc!.people[lena]).toBe(false);
+    // Another face chosen has its own framing.
+    usePeople.getState().setPortrait(lena, 1, [0, 0, 1, 1]);
+    usePeople.getState().setPortrait(lena, 1);
+    expect("crop" in usePeople.getState().doc!.people[lena]).toBe(false);
   });
 
   it("from a tag with no face found, are a character when its pictures are drawn ones", async () => {
     be.faces = [];
     await usePeople.getState().load(true);
-    be.tags = { version: 1, types: ["people"], tags: { "x.png": ["people/rin"], "y.png": ["people/rin"], "z.jpg": ["people/lena"] }, auto: { "x.png": [], "y.png": [] }, indexed: {}, autoMap: {}, albums: {} };
+    be.tags = { version: 1, types: ["people"], tags: { "x.png": ["people/rin"], "y.png": ["people/rin"], "z.jpg": ["people/lena"] }, auto: { "x.png": [[0, 0.9]], "y.png": [[0, 0.9]] }, indexed: {}, autoMap: {}, albums: {} };
     const { useTags } = await import("../tagsStore");
     useTags.setState({ data: null, loaded: false } as never);
     await usePeople.getState().convert("people");

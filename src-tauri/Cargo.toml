@@ -1,6 +1,6 @@
 [package]
 name = "quire"
-version = "1.2.0"
+version = "1.3.0"
 description = "Sort, rate and browse photos and videos on an external volume"
 authors = ["Kile"]
 edition = "2024"
@@ -27,6 +27,9 @@ rand = "0.8"
 zeroize = { version = "1", features = ["derive"] }
 hex = "0.4"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "gif", "webp", "bmp", "tiff"] }
+# Animations from Find made into GIFs: the encoder `image` uses, and its palette maker.
+gif = "0.14"
+color_quant = "1.1"
 # Disks (drive health) and this computer's memory and chip (which language model suits it).
 sysinfo = { version = "0.33", default-features = false, features = ["disk", "system"] }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "blocking", "json"] }
@@ -99,6 +102,12 @@ opt-level = 3
 
 # Pictures are decoded for every thumbnail: unoptimised, a phone takes many seconds over each one.
 [profile.dev.package.image]
+opt-level = 3
+[profile.dev.package.gif]
+opt-level = 3
+[profile.dev.package.weezl]
+opt-level = 3
+[profile.dev.package.color_quant]
 opt-level = 3
 [profile.dev.package.zune-jpeg]
 opt-level = 3

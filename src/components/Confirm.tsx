@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { create } from "zustand";
 import { Modal } from "./Modal";
+import { useStore } from "../store";
 
 /**
  * The app's own "are you sure?". The webview's window.confirm doesn't wait for the answer (the
@@ -28,6 +29,14 @@ function open(a: Ask): Promise<string | null> {
   useAsk.getState().open?.resolve(null);
   return new Promise((resolve) => useAsk.setState({ open: { ...a, resolve } }));
 }
+
+// A question about a library is answered "no" as that library closes.
+useStore.subscribe((s, prev) => {
+  if (!prev.root || s.root === prev.root) return;
+  const asked = useAsk.getState().open;
+  useAsk.setState({ open: null });
+  asked?.resolve(null);
+});
 
 export async function ask(a: Ask): Promise<boolean> {
   return (await open({ ...a, text: undefined })) !== null;

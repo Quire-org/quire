@@ -238,7 +238,7 @@ export const KINDS: Record<BlockType, Kind> = {
   dupes: { name: "Duplicates", about: "The groups the last duplicate check found.", group: "work", w: 4, h: 3, minW: 3, minH: 2 },
   series: { name: "Series to keep?", about: "Pictures waiting to sort that look like others: kept together, they are a series.", group: "work", w: 4, h: 3, minW: 3, minH: 2 },
   findnew: { name: "New on Find", about: "What your saved searches found since you last looked.", group: "work", w: 6, h: 3, minW: 3, minH: 2 },
-  artists: { name: "Artists suggested", about: "Who made pictures that came from a platform, waiting for a yes.", group: "work", w: 3, h: 3, minW: 2, minH: 2 },
+  artists: { name: "New artists", about: "The latest to come in with what you imported.", group: "work", w: 3, h: 3, minW: 2, minH: 2 },
   basket: { name: "In the basket", about: "Works you put in Find's basket, a row per platform under its logo.", group: "work", w: 6, h: 3, minW: 2, minH: 2 },
   shared: { name: "From extensions", about: "What extensions share on the Home: a panel they fill together, each in a row under its icon.", group: "work", w: 6, h: 3, minW: 2, minH: 2 },
   reading: { name: "Continue reading", about: "The albums you were reading, at the page you got to.", group: "pickup", w: 3, h: 4, minW: 2, minH: 3 },

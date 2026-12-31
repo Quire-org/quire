@@ -126,21 +126,6 @@ impl Write for Writer {
     }
 }
 
-/// A file sealed whole from `src` (one made in the clear for a moment, an animation's video): the
-/// clear one goes.
-pub fn seal_file(src: &Path, dest: &Path) -> Result<u64, String> {
-    let mut w = Writer::create(dest)?;
-    let copied = fs::File::open(src).and_then(|mut f| std::io::copy(&mut f, &mut w));
-    let _ = fs::remove_file(src);
-    match copied {
-        Ok(_) => w.finish(),
-        Err(e) => {
-            w.discard();
-            Err(e.to_string())
-        }
-    }
-}
-
 /// A staged file opened: its length in the clear, ready to read.
 pub struct Staged {
     f: fs::File,
@@ -281,15 +266,10 @@ mod tests {
         open(&p).unwrap().read_to_end(&mut back).unwrap();
         assert_eq!(back, plain);
         assert_eq!(Staged::open(&p).unwrap().read_range(CHUNK as u64 - 3, CHUNK as u64 + 5).unwrap(), plain[CHUNK - 3..CHUNK + 5]);
-        // An empty one, and one sealed from a file made in the clear for a moment.
+        // An empty one.
         let e = dir.join("empty.png");
         Writer::create(&e).unwrap().finish().unwrap();
         assert_eq!(read_all(&e).unwrap(), Vec::<u8>::new());
-        let clear = dir.join("anim.mp4.tmp");
-        fs::write(&clear, b"a video").unwrap();
-        seal_file(&clear, &dir.join("anim.mp4")).unwrap();
-        assert!(!clear.exists());
-        assert_eq!(read_all(&dir.join("anim.mp4")).unwrap(), b"a video");
         // One whose length was changed is refused, not read by it.
         let mut bytes = fs::read(&p).unwrap();
         bytes[24..32].copy_from_slice(&(1u64 << 40).to_le_bytes());

@@ -1,6 +1,7 @@
 import { create } from "zustand";
 import { debounced } from "./lib/pending";
 import { api } from "./lib/api";
+import { steppedJob } from "./lib/jobs";
 import { onLibrary } from "./lib/libraryEvents";
 import { has, rekeyRecord, type MovePair, type Mover } from "./lib/moves";
 import { albumPages as pagesOf, eachOnce, moveIntoBucket, originalOf, useStore } from "./store";
@@ -178,7 +179,8 @@ interface TagsStore {
   applySources(entries: [string, ItemSource][]): Promise<void>;
 
   /** Everything not indexed yet (or changed since), in a mode (the current one unless named). */
-  pending(mode?: TagMode): Promise<MediaItem[]>;
+  /** (Null: stopped in Activity, or the library closed.) */
+  pending(mode?: TagMode): Promise<MediaItem[] | null>;
   /** Index what isn't yet; `paused`: start held (a paused run carried on after a restart); `both`: pictures and albums, as when the anime tagger was just downloaded. */
   startIndex(opts?: { paused?: boolean; both?: boolean }): Promise<void>;
   cancelIndex(): void;
@@ -222,6 +224,10 @@ const EMPTY: TagData = {
   autoMap: {},
   albums: {},
 };
+/** Counts the libraries opened and closed: work begun for one, waited for, looks whether it is still open (reopened since is another time). */
+let opening = 0;
+/** The opening whose index is being got ready (its pictures looked for, its albums read). */
+let listing: number | null = null;
 /** The read under way, so screens asking together share it. */
 let loading: { root: string; p: Promise<void> } | null = null;
 const tagsSave = debounced("tags", 400, async (root) => {
@@ -237,8 +243,10 @@ const tagsSave = debounced("tags", 400, async (root) => {
 useStore.subscribe((s, prev) => {
   // Another library (or none): a run indexing the last one stops (it carries on when that one opens
   // again, from the note kept with its tags).
-  if (s.root !== prev.root && useTags.getState().indexing) useTags.getState().cancelIndex();
-  if (s.root !== prev.root && loadedFor !== null && loadedFor !== s.root) {
+  if (s.root === prev.root) return;
+  opening++;
+  if (useTags.getState().indexing) useTags.getState().cancelIndex();
+  if (loadedFor !== null && loadedFor !== s.root) {
     tagsSave.cancel();
     loadedFor = null;
     toldFor = null;
@@ -558,11 +566,11 @@ export function withPlaces(d: TagData, items: MediaItem[], targets: Target[] = [
 /** Whether the tags follow the item list yet (once, after the first load). */
 let watchingPlaces = false;
 
-/** The screen showing a tag (its page or its grid) follows the tag when it is renamed or goes. */
 /** The Home's filters, and its charts' tag folders, go by tag ids too: told what each is now. */
 const tellHome = (to: (id: string) => string | null, folder?: (type: string) => string | null) =>
   void import("./home/store").then(({ useHome }) => useHome.getState().refer("tags", to, folder)).catch(() => {});
 
+/** The screen showing a tag (its page or its grid) follows the tag when it is renamed or goes. */
 function followFilter(filter: string, f: (id: string) => string | null): string {
   if (filter.startsWith("tag:")) {
     const to = f(filter.slice(4));
@@ -1245,6 +1253,7 @@ export const useTags = create<TagsStore>((set, get) => ({
 
   async pending(mode = get().mode) {
     const s = useStore.getState();
+    const at = opening;
     const d = get().data;
     if (!d || !s.root) return [];
     const fresh = indexedFresh(d, get().target?.tagger);
@@ -1255,22 +1264,33 @@ export const useTags = create<TagsStore>((set, get) => ({
     // Albums: a spread of each album's pages (up to 12), remembered so the album's vector can be pooled.
     // A translated version is read through its original: indexing it too would only say it twice.
     const albums = eachOnce(s.albums.length ? s.albums : await s.loadAlbums());
+    if (opening !== at) return null;
+    if (!albums.length) return [];
     const out: MediaItem[] = [];
-    const albumPages = { ...(d.albums ?? {}) };
-    for (const a of albums) {
-      let pages: MediaItem[];
-      try {
-        pages = (await pagesOf(s.root, a)).filter((it) => it.kind === "image" || it.kind === "video");
-      } catch {
-        continue;
+    const spread: Record<string, string[]> = {};
+    const { job, gate } = steppedJob({ title: "Reading the albums to index", source: "Tags", total: albums.length });
+    try {
+      for (const [n, a] of albums.entries()) {
+        if (!(await gate.pass()) || opening !== at) return null;
+        job.update({ done: n, detail: a.name });
+        let pages: MediaItem[];
+        try {
+          pages = (await pagesOf(s.root, a)).filter((it) => it.kind === "image" || it.kind === "video");
+        } catch {
+          continue;
+        }
+        const step = Math.max(1, pages.length / 12);
+        const picked: MediaItem[] = [];
+        for (let i = 0; i < pages.length && picked.length < 12; i += step) picked.push(pages[Math.floor(i)]);
+        spread[a.key] = picked.map((p) => p.key);
+        for (const p of picked) if (!fresh(p)) out.push(p);
       }
-      const step = Math.max(1, pages.length / 12);
-      const picked: MediaItem[] = [];
-      for (let i = 0; i < pages.length && picked.length < 12; i += step) picked.push(pages[Math.floor(i)]);
-      albumPages[a.key] = picked.map((p) => p.key);
-      for (const p of picked) if (!fresh(p)) out.push(p);
+    } finally {
+      job.finish();
     }
-    set({ data: { ...get().data!, albums: albumPages } });
+    const now = get().data;
+    if (gate.stopped || opening !== at || !now) return null;
+    set({ data: { ...now, albums: { ...(now.albums ?? {}), ...spread } } });
     get().save();
     return out;
   },
@@ -1278,7 +1298,7 @@ export const useTags = create<TagsStore>((set, get) => ({
   async startIndex(opts) {
     const s = useStore.getState();
     const root = s.root;
-    if (!root || get().indexing) return;
+    if (!root || get().indexing || listing === opening) return;
     // Remembered with the tags while it goes: an app quit or restarted carries on with it (see below).
     const remember = (on: { paused?: boolean } | null) => {
       const d = get().data;
@@ -1291,22 +1311,32 @@ export const useTags = create<TagsStore>((set, get) => ({
     };
     // Another library opened while it was asked: indexing this one would go on in the background,
     // and its tags would land in the other's (the note to carry on with too).
-    const gone = () => useStore.getState().root !== root;
-    await get().refreshTarget();
-    if (gone()) return;
-    const target = get().target;
-    if (!target) {
-      s.toast("Download the picture and word matcher first (Settings → Local models).", "warn");
-      useEngine.getState().open(["siglip2"]);
-      return;
-    }
-    // The anime tagger just downloaded goes through pictures and albums both (`both`), what is indexed
-    // already among them: into the same index, the matcher's part kept.
+    const at = opening;
+    const gone = () => opening !== at;
     const runs: { mode: TagMode; items: MediaItem[] }[] = [];
-    for (const mode of opts?.both ? (["images", "albums"] as const) : [get().mode]) {
-      runs.push({ mode, items: await get().pending(mode) });
+    listing = at;
+    try {
+      await get().refreshTarget();
       if (gone()) return;
+      if (!get().target) {
+        s.toast("Download the picture and word matcher first (Settings → Local models).", "warn");
+        useEngine.getState().open(["siglip2"]);
+        return;
+      }
+      // The anime tagger just downloaded goes through pictures and albums both (`both`), what is indexed
+      // already among them: into the same index, the matcher's part kept.
+      for (const mode of opts?.both ? (["images", "albums"] as const) : [get().mode]) {
+        const items = await get().pending(mode);
+        if (gone()) return;
+        // Stopped while the albums were read: nothing to carry on with either.
+        if (!items) return remember(null);
+        runs.push({ mode, items });
+      }
+    } finally {
+      if (listing === at) listing = null;
     }
+    const target = get().target;
+    if (!target) return;
     if (get().indexing) return;
     const total = runs.reduce((a, r) => a + r.items.length, 0);
     if (!total) {
@@ -1327,7 +1357,7 @@ export const useTags = create<TagsStore>((set, get) => ({
     const commit = () => {
       // Another library opened meanwhile: the results are in its index (in the backend), and nothing
       // of them goes into the one open now.
-      if (useStore.getState().root !== root) batch = [];
+      if (gone()) batch = [];
       if (!batch.length) return;
       const stamp = (k: string) => ({
         s: byKey.get(k)?.size ?? 0,
@@ -1423,15 +1453,17 @@ export const useTags = create<TagsStore>((set, get) => ({
     } catch (e) {
       s.toast(`Indexing stopped: ${String(e)}`, "error");
     } finally {
-      // Stopped because another library opened: that one keeps its note to carry on with, and
-      // nothing of this run is put in the one open now.
-      const here = useStore.getState().root === root;
+      // Stopped because its library closed: it keeps its note to carry on with, and nothing of this
+      // run is put in the one open now.
+      const here = !gone();
       if (here) {
         commit();
         // Ended here (done, stopped, or it couldn't go on): nothing to carry on with.
         remember(null);
       }
       set({ indexing: null, indexPaused: false });
+      // The one opened meanwhile (the same one again, even) may have had one to carry on with, held up by this.
+      if (!here) void carryOn();
       if (failed && here) s.toast(`${failed} item${failed === 1 ? "" : "s"} could not be read: ${lastError}`, "warn");
     }
   },
@@ -1964,14 +1996,12 @@ onLibrary({
  * was, when its library opens again: without visiting Tags. What it had done is kept (the backend's
  * journal), so it goes on from where it was.
  */
-let resumedFor: string | null = null;
 async function carryOn() {
-  const root = useStore.getState().root;
-  if (!root || resumedFor === root) return;
-  resumedFor = root;
+  const at = opening;
+  if (!useStore.getState().root) return;
   await useTags.getState().load();
   const t = useTags.getState();
-  if (useStore.getState().root !== root || !t.data?.resumeIndex || t.indexing) return;
+  if (opening !== at || !t.data?.resumeIndex || t.indexing) return;
   void t.startIndex({ paused: !!t.data.resumeIndex.paused });
 }
 useStore.subscribe((s, p) => {

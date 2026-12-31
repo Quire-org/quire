@@ -119,7 +119,7 @@ export function MobileViewer({ over }: { over?: boolean }) {
       const st = useStore.getState();
       const cur = st.queue[st.index];
       const key = e.key.toLowerCase();
-      if ((e.metaKey || e.ctrlKey) && key === "z") return void st.undo();
+      if ((e.metaKey || e.ctrlKey) && key === "z") return void (!e.repeat && st.undo());
       if (e.metaKey || e.ctrlKey || e.altKey) return;
       if (key === "arrowright") forward();
       else if (key === "arrowleft") back();

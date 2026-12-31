@@ -40,6 +40,8 @@ import { People } from "./screens/People";
 import { Find } from "./screens/Find";
 import { Artists } from "./screens/Artists";
 import { FindLogin } from "./components/FindLogin";
+import { IdleLock } from "./components/IdleLock";
+import { goIdle, watchAway } from "./idle";
 import { Toasts } from "./components/Toasts";
 import { ConfirmHost } from "./components/Confirm";
 import { FolderBrowserHost } from "./components/FolderBrowser";
@@ -155,6 +157,22 @@ export default function App() {
     return () => window.removeEventListener("keydown", onKey, true);
   }, []);
 
+  // ⌘L: the vault goes idle, from anywhere, a text field or a dialog too; and by itself with nobody there, as Settings › Vault says.
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (!(e.metaKey || e.ctrlKey) || e.shiftKey || e.altKey || e.key.toLowerCase() !== "l" || !useStore.getState().vault?.unlocked) return;
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      void goIdle();
+    };
+    window.addEventListener("keydown", onKey, true);
+    const off = watchAway();
+    return () => {
+      window.removeEventListener("keydown", onKey, true);
+      off();
+    };
+  }, []);
+
   // This build's version, for Settings › Updates. Updates are looked for when a library that asks for
   // it opens (see lib/librarySettings).
   useEffect(() => void useUpdates.getState().loadBuild(), []);
@@ -234,6 +252,7 @@ export default function App() {
         </div>
       )}
       <Toasts />
+      <IdleLock />
     </IconContext.Provider>
   );
 }

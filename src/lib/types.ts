@@ -23,6 +23,8 @@ export interface MediaItem {
 export interface VaultStatus {
   exists: boolean;
   unlocked: boolean;
+  /** Open for what runs, and waiting for the passphrase (src/idle.ts). */
+  idle?: boolean;
   hasRecovery: boolean;
   plaintextFiles: number;
   plaintextBytes: number;
@@ -247,7 +249,17 @@ export type LibrarySettings = Omit<ShownSettings, "sounds" | "slideshow" | "onli
   sounds?: Partial<NonNullable<ShownSettings["sounds"]>>;
   slideshow?: Partial<NonNullable<ShownSettings["slideshow"]>>;
   online?: Partial<NonNullable<ShownSettings["online"]>>;
+  /** Its vault with nobody there: the library's own, whichever settings it follows. */
+  away?: AwaySetting | null;
 };
+
+/** What an open vault does after so many minutes with nobody there: go idle (what runs goes on), or lock and close. */
+export interface AwaySetting {
+  do: "idle" | "lock";
+  after: number;
+  /** The time doesn't count while a board is open in a window of its own (a reference beside another app). */
+  exceptBoards?: boolean;
+}
 
 /** Where a picture came from, kept with it through moves: a work on a platform Find searched. */
 export interface ItemSource {

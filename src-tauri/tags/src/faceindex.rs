@@ -261,7 +261,8 @@ impl FaceIndex {
         // A face found again where it was keeps its id, and so who it was said to be.
         let mut before: Vec<(u64, Kind, [f32; 4], Option<f32>)> = self.faces.iter().filter(|f| f.key == key).map(|f| (f.id, f.kind, f.bbox, f.at)).collect();
         self.faces.retain(|f| f.key != key);
-        for f in found {
+        let had = |f: &Found| before.iter().any(|(_, kind, bbox, at)| *kind == f.kind && overlap(bbox, &f.bbox) >= 0.5 && same_moment(*at, f.at));
+        for f in one_each(found, had) {
             let (q, scale) = quantize(&f.embedding);
             let again = before.iter().position(|(_, kind, bbox, at)| *kind == f.kind && overlap(bbox, &f.bbox) >= 0.5 && same_moment(*at, f.at));
             let id = match again {
@@ -276,6 +277,13 @@ impl FaceIndex {
         self.scanned.insert(key.to_string(), stamp);
         self.redo.remove(key);
         self.no_characters.remove(key);
+    }
+
+    /// These faces go (each the same face as another that stays). Whether there were any.
+    pub fn drop_faces(&mut self, ids: &[u64]) -> bool {
+        let were = self.faces.len();
+        self.faces.retain(|f| !ids.contains(&f.id));
+        were != self.faces.len()
     }
 
     /// The picture just looked at (`put`) was looked at without the character finder.
@@ -495,6 +503,22 @@ impl FaceIndex {
     }
 
     pub fn from_bytes(b: &[u8]) -> Result<FaceIndex, String> {
+        FaceIndex::read(b, false)
+    }
+
+    /// What can be read of a damaged one: the faces before the damage, with every picture to be looked at
+    /// again. A face found again where it was keeps its id, and so who it is; a new one's id is never one
+    /// given before, which may be somebody's still.
+    pub fn salvage(b: &[u8]) -> FaceIndex {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
+        let mut ix = FaceIndex::read(b, true).unwrap_or_default();
+        ix.scanned.clear();
+        ix.next_id = ix.next_id.max(now);
+        ix
+    }
+
+    /// `lenient`: a face that won't read ends the reading, rather than failing it.
+    fn read(b: &[u8], lenient: bool) -> Result<FaceIndex, String> {
         let bad = || "the face index is damaged".to_string();
         if b.len() < 8 || &b[..4] != b"MSF1" {
             return Err(bad());
@@ -515,20 +539,27 @@ impl FaceIndex {
             Ok(s)
         };
         let f32_at = |s: &[u8]| f32::from_le_bytes(s.try_into().expect("four bytes"));
-        while at < b.len() {
-            let id = u64::from_le_bytes(take(&mut at, 8)?.try_into().map_err(|_| bad())?);
-            let key = keys.get(u32::from_le_bytes(take(&mut at, 4)?.try_into().map_err(|_| bad())?) as usize).ok_or_else(bad)?.clone();
-            let kind = Kind::from_code(take(&mut at, 1)?[0]).ok_or_else(bad)?;
+        let face = |at: &mut usize| -> Result<Face, String> {
+            let id = u64::from_le_bytes(take(at, 8)?.try_into().map_err(|_| bad())?);
+            let key = keys.get(u32::from_le_bytes(take(at, 4)?.try_into().map_err(|_| bad())?) as usize).ok_or_else(bad)?.clone();
+            let kind = Kind::from_code(take(at, 1)?[0]).ok_or_else(bad)?;
             let mut bbox = [0f32; 4];
             for v in &mut bbox {
-                *v = f32_at(take(&mut at, 4)?);
+                *v = f32_at(take(at, 4)?);
             }
-            let score = f32_at(take(&mut at, 4)?);
-            let size = u32::from_le_bytes(take(&mut at, 4)?.try_into().map_err(|_| bad())?);
-            let scale = f32_at(take(&mut at, 4)?);
-            let dim = u16::from_le_bytes(take(&mut at, 2)?.try_into().map_err(|_| bad())?) as usize;
-            let q = take(&mut at, dim)?.iter().map(|&x| x as i8).collect();
-            ix.faces.push(Face { id, key, kind, bbox, score, size, q, scale, marked: marked.get(&id.to_string()).copied(), at: moments.get(&id.to_string()).copied() });
+            let score = f32_at(take(at, 4)?);
+            let size = u32::from_le_bytes(take(at, 4)?.try_into().map_err(|_| bad())?);
+            let scale = f32_at(take(at, 4)?);
+            let dim = u16::from_le_bytes(take(at, 2)?.try_into().map_err(|_| bad())?) as usize;
+            let q = take(at, dim)?.iter().map(|&x| x as i8).collect();
+            Ok(Face { id, key, kind, bbox, score, size, q, scale, marked: marked.get(&id.to_string()).copied(), at: moments.get(&id.to_string()).copied() })
+        };
+        while at < b.len() {
+            match face(&mut at) {
+                Ok(f) => ix.faces.push(f),
+                Err(_) if lenient => break,
+                Err(e) => return Err(e),
+            }
         }
         // Made with an older character model: its pictures with drawn faces are looked at again.
         if header["drawn"].as_u64().unwrap_or(1) < DRAWN_MODEL {
@@ -549,6 +580,45 @@ pub fn overlap(a: &[f32; 4], b: &[f32; 4]) -> f32 {
     let inter = w * h;
     let union = (a[2] - a[0]) * (a[3] - a[1]) + (b[2] - b[0]) * (b[3] - b[1]) - inter;
     if union <= 0.0 { 0.0 } else { inter / union }
+}
+
+/// Whether two boxes are around one face: mostly the same, or one mostly inside the other (a tight
+/// crop and a wider one) and not far smaller.
+fn one_face(a: &[f32; 4], b: &[f32; 4]) -> bool {
+    let area = |r: &[f32; 4]| (r[2] - r[0]).max(0.0) * (r[3] - r[1]).max(0.0);
+    let (small, large) = (area(a).min(area(b)), area(a).max(area(b)));
+    let both = (a[2].min(b[2]) - a[0].max(b[0])).max(0.0) * (a[3].min(b[3]) - a[1].max(b[1])).max(0.0);
+    overlap(a, b) >= 0.4 || (small > 0.0 && both >= 0.7 * small && small >= 0.2 * large)
+}
+
+/// What was found in a picture, each face once: a finder can see one face twice, and a picture not
+/// known to be a photo or a drawing is looked at by both. Of two, one the index `had` stays (and so who
+/// it is), else the surer. Those the reader marked all stay.
+fn one_each(mut found: Vec<Found>, had: impl Fn(&Found) -> bool) -> Vec<Found> {
+    found.sort_by(|a, b| (b.marked.is_some(), had(b)).cmp(&(a.marked.is_some(), had(a))).then(b.score.total_cmp(&a.score)));
+    let mut kept: Vec<Found> = Vec::new();
+    for f in found {
+        if f.marked.is_some() || !kept.iter().any(|k| same_moment(k.at, f.at) && one_face(&k.bbox, &f.bbox)) {
+            kept.push(f);
+        }
+    }
+    kept
+}
+
+/// A video's faces, frame by frame, of one kind when both finders saw the same face in it: it is filmed
+/// or drawn, as the finder surer of those faces says.
+pub fn one_kind(found: &mut Vec<Found>) {
+    let (mut photo, mut drawn) = (0.0, 0.0);
+    for p in found.iter().filter(|f| f.kind == Kind::Photo) {
+        for d in found.iter().filter(|f| f.kind == Kind::Drawn && same_moment(f.at, p.at) && one_face(&f.bbox, &p.bbox)) {
+            photo += p.score;
+            drawn += d.score;
+        }
+    }
+    if photo > 0.0 || drawn > 0.0 {
+        let is = if drawn > photo { Kind::Drawn } else { Kind::Photo };
+        found.retain(|f| f.kind == is);
+    }
 }
 
 /// Faces alike, best first: each joins the group whose middle it is closest to, if close enough,
@@ -614,15 +684,63 @@ mod tests {
     fn found(kind: Kind, v: Vec<f32>) -> Found {
         Found { kind, bbox: [0.1, 0.1, 0.3, 0.4], score: 0.9, size: 120, embedding: v, marked: None, at: None }
     }
+    /// Another face, beside `found`'s in the picture.
+    fn beside(kind: Kind, v: Vec<f32>) -> Found {
+        Found { bbox: [0.6, 0.1, 0.8, 0.4], ..found(kind, v) }
+    }
     fn stamp() -> Stamp {
         Stamp { s: 1, m: 2 }
+    }
+
+    #[test]
+    fn a_damaged_file_gives_the_faces_before_the_damage_and_looks_at_all_again() {
+        let mut ix = FaceIndex::default();
+        ix.put("a.jpg", stamp(), vec![found(Kind::Photo, vec_of(0, 1, 0.1))]);
+        ix.put("b.jpg", stamp(), vec![found(Kind::Photo, vec_of(5, 6, 0.1))]);
+        let bytes = ix.to_bytes();
+        let cut = &bytes[..bytes.len() - 3];
+        assert!(FaceIndex::from_bytes(cut).is_err());
+        let mut back = FaceIndex::salvage(cut);
+        assert_eq!(back.faces.iter().map(|f| f.id).collect::<Vec<_>>(), [1]);
+        assert!(back.scanned.is_empty());
+        // Found again, it is who it was; the one lost gets an id nobody had.
+        back.put("a.jpg", stamp(), vec![found(Kind::Photo, vec_of(0, 1, 0.1))]);
+        back.put("b.jpg", stamp(), vec![found(Kind::Photo, vec_of(5, 6, 0.1))]);
+        assert!(back.faces[0].id == 1 && back.faces[1].id > 1_000_000);
+        assert!(FaceIndex::salvage(b"junk").next_id > 1_000_000);
+    }
+
+    #[test]
+    fn a_face_found_twice_is_kept_once_and_stays_who_it_was() {
+        let at = |kind, bbox, score| Found { bbox, score, ..found(kind, vec_of(0, 1, 0.1)) };
+        let (tight, wide, beside) = ([0.3, 0.3, 0.5, 0.5], [0.25, 0.2, 0.55, 0.52], [0.48, 0.3, 0.68, 0.5]);
+        let mut ix = FaceIndex::default();
+        // Both finders saw it, and one of them twice; the face beside it, cheek to cheek, is another.
+        ix.put("a.jpg", stamp(), vec![at(Kind::Drawn, wide, 0.6), at(Kind::Photo, tight, 0.8), at(Kind::Drawn, tight, 0.4), at(Kind::Photo, beside, 0.7)]);
+        assert_eq!(ix.faces.iter().map(|f| (f.kind, f.bbox)).collect::<Vec<_>>(), [(Kind::Photo, tight), (Kind::Photo, beside)]);
+        let id = ix.faces[0].id;
+        // Looked at again, the other finder surer this time: still the face it was.
+        ix.put("a.jpg", stamp(), vec![at(Kind::Drawn, wide, 0.95), at(Kind::Photo, tight, 0.6)]);
+        assert_eq!(ix.faces.iter().map(|f| (f.id, f.kind)).collect::<Vec<_>>(), [(id, Kind::Photo)]);
+        // Two the reader marked both stay.
+        ix.put("b.jpg", stamp(), vec![Found { marked: Some(tight), ..at(Kind::Drawn, tight, 0.9) }, Found { marked: Some(wide), ..at(Kind::Drawn, wide, 0.9) }]);
+        assert_eq!(ix.faces.len(), 3);
+        assert!(ix.drop_faces(&[id]) && !ix.drop_faces(&[id]));
+        // A video: the same face by one finder in one frame, by both in the next.
+        let v = |kind, score, s| Found { at: Some(s), ..at(kind, tight, score) };
+        let mut film = vec![v(Kind::Drawn, 0.5, 1.0), v(Kind::Photo, 0.8, 9.0), v(Kind::Drawn, 0.4, 9.0)];
+        one_kind(&mut film);
+        assert_eq!(film.iter().map(|f| f.kind).collect::<Vec<_>>(), [Kind::Photo]);
+        let mut apart = vec![v(Kind::Drawn, 0.5, 1.0), v(Kind::Photo, 0.8, 9.0)];
+        one_kind(&mut apart);
+        assert_eq!(apart.len(), 2);
     }
 
     #[test]
     fn faces_alike_group_and_a_named_persons_join_them() {
         let mut ix = FaceIndex::default();
         ix.put("a.jpg", stamp(), vec![found(Kind::Photo, vec_of(0, 1, 0.1))]);
-        ix.put("b.jpg", stamp(), vec![found(Kind::Photo, vec_of(0, 2, 0.2)), found(Kind::Photo, vec_of(5, 6, 0.1))]);
+        ix.put("b.jpg", stamp(), vec![found(Kind::Photo, vec_of(0, 2, 0.2)), beside(Kind::Photo, vec_of(5, 6, 0.1))]);
         ix.put("c.jpg", stamp(), vec![found(Kind::Photo, vec_of(5, 7, 0.2))]);
         ix.put("d.jpg", stamp(), vec![found(Kind::Photo, vec_of(9, 1, 0.0))]);
         let sorted = ix.sort(&Labels::default());
@@ -658,14 +776,14 @@ mod tests {
     #[test]
     fn a_face_found_again_where_it_was_keeps_its_id() {
         let mut ix = FaceIndex::default();
-        ix.put("a.jpg", stamp(), vec![found(Kind::Drawn, vec_of(0, 1, 0.0)), found(Kind::Photo, vec_of(3, 1, 0.0))]);
+        ix.put("a.jpg", stamp(), vec![found(Kind::Drawn, vec_of(0, 1, 0.0)), beside(Kind::Photo, vec_of(3, 1, 0.0))]);
         let ids: Vec<u64> = ix.faces.iter().map(|f| f.id).collect();
         // Looked at again (a newer model): the same places, new numbers; and a face not there before.
         let mut moved = found(Kind::Drawn, vec_of(5, 1, 0.0));
         moved.bbox = [0.11, 0.1, 0.31, 0.41];
         let mut other = found(Kind::Drawn, vec_of(6, 1, 0.0));
         other.bbox = [0.6, 0.5, 0.9, 0.9];
-        ix.put("a.jpg", stamp(), vec![moved, found(Kind::Photo, vec_of(3, 2, 0.0)), other]);
+        ix.put("a.jpg", stamp(), vec![moved, beside(Kind::Photo, vec_of(3, 2, 0.0)), other]);
         let now: Vec<u64> = ix.faces.iter().map(|f| f.id).collect();
         assert_eq!(&now[..2], &ids[..], "the same faces keep their ids");
         assert!(now[2] > ids[1], "a new face gets a new one");
@@ -783,7 +901,7 @@ mod tests {
     #[test]
     fn keeps_its_faces_on_disk_and_follows_moves() {
         let mut ix = FaceIndex::default();
-        ix.put("Inbox/a.jpg", stamp(), vec![found(Kind::Photo, vec_of(0, 1, 0.3)), found(Kind::Drawn, vec_of(3, 4, 0.2))]);
+        ix.put("Inbox/a.jpg", stamp(), vec![found(Kind::Photo, vec_of(0, 1, 0.3)), beside(Kind::Drawn, vec_of(3, 4, 0.2))]);
         ix.put("Inbox/empty.jpg", stamp(), vec![]);
         let back = FaceIndex::from_bytes(&ix.to_bytes()).unwrap();
         assert_eq!(back.faces.len(), 2);

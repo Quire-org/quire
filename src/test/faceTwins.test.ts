@@ -10,12 +10,35 @@ vi.mock("../lib/api", () => ({
 }));
 vi.mock("@tauri-apps/api/core", () => ({ convertFileSrc: (p: string) => p, invoke: vi.fn(async () => null), Channel: class {} }));
 
-const { faceTwins, carriedToTwins, mirrored } = await import("../lib/faceTwins");
+const { faceTwins, carriedToTwins, doubled, mirrored } = await import("../lib/faceTwins");
 const { useStore } = await import("../store");
 const { usePeople } = await import("../peopleStore");
 
 const page = (album: string, name: string): MediaItem => ({ key: `${album}/${name}`, primary: `/vol/${album}/${name}`, files: [], name, kind: "image", dir: album, size: 1, modified: 0, hasRaw: false, hasVideo: false, albumKey: album });
 const face = (id: number, key: string, bbox: FaceView["bbox"], kind: FaceView["kind"] = "drawn"): FaceView => ({ id, key, kind, bbox, score: 0.9, size: 100 });
+
+describe("a face found twice in a picture", () => {
+  const tight: FaceView["bbox"] = [0.3, 0.3, 0.5, 0.5];
+  const wide: FaceView["bbox"] = [0.25, 0.2, 0.55, 0.52];
+  const nobody = { faces: {}, no: [], not: {}, people: {} };
+  const lena = { id: "lena", name: "Lena", kind: "person" as const, from: null, portrait: null, added: 1 };
+
+  it("is kept once: the surer, or the one something was said of; the face beside it stays", () => {
+    const two = [face(1, "a.jpg", tight, "photo"), { ...face(2, "a.jpg", wide), score: 0.5 }, face(3, "a.jpg", [0.48, 0.3, 0.68, 0.5], "photo"), face(4, "b.jpg", tight)];
+    expect(doubled(two, nobody)).toEqual([2]);
+    expect(doubled(two, { ...nobody, faces: { 2: { p: "lena" } } })).toEqual([1]);
+    expect(doubled(two, { ...nobody, no: [2] })).toEqual([1]);
+    // Both hers: the one that is her portrait stays.
+    expect(doubled(two, { ...nobody, faces: { 1: { p: "lena" }, 2: { p: "lena" } }, people: { lena: { ...lena, portrait: 2 } } })).toEqual([1]);
+  });
+
+  it("stays twice when said to be two people, marked by hand, or at another moment of a video", () => {
+    const two = [face(1, "a.jpg", tight), face(2, "a.jpg", wide)];
+    expect(doubled(two, { ...nobody, faces: { 1: { p: "lena" }, 2: { p: "mia" } } })).toEqual([]);
+    expect(doubled([{ ...two[0], marked: true }, { ...two[1], marked: true }], nobody)).toEqual([]);
+    expect(doubled([{ ...two[0], at: 1 }, { ...two[1], at: 9 }], nobody)).toEqual([]);
+  });
+});
 
 describe("a face on a translated page", () => {
   const items = [page("Manga/jp", "001.jpg"), page("Manga/jp", "002.jpg"), page("Manga/en", "credits.jpg"), page("Manga/en", "p001.jpg"), page("Manga/en", "p002.jpg")];

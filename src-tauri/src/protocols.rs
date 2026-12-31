@@ -5,7 +5,7 @@
 
 use crate::vault::{self, Vault};
 use crate::video::{video_frame_at, video_input, video_thumb};
-use crate::{library, media, pdf, thumbs, with_ctx_read, VaultState};
+use crate::{idle, library, media, pdf, thumbs, with_ctx_read, VaultState};
 use std::path::{Path, PathBuf};
 use tauri::Manager;
 
@@ -203,12 +203,17 @@ pub(crate) fn own_webview(label: &str) -> bool {
 /// The app's commands, answered only for its own pages (`own_webview`), refused before they run.
 /// Tauri already refuses them to a page on a remote address (no capability is for remote pages) and
 /// checks plugin commands against the capabilities, which name only these windows; this holds
-/// whatever address a site's window ends up on, and whatever the framework does next.
+/// whatever address a site's window ends up on, and whatever the framework does next. While the vault
+/// is idle, most are refused to its own pages too (see `idle`).
 pub(crate) fn own_pages_only<R: tauri::Runtime>(commands: impl Fn(tauri::ipc::Invoke<R>) -> bool + Send + Sync + 'static) -> impl Fn(tauri::ipc::Invoke<R>) -> bool + Send + Sync + 'static {
     move |invoke| {
         if !own_webview(invoke.message.webview_ref().label()) {
             let said = format!("{} is not for this window", invoke.message.command());
             invoke.resolver.reject(said);
+            return true;
+        }
+        if !idle::may(invoke.message.webview_ref().label(), invoke.message.command()) {
+            invoke.resolver.reject(idle::IS_IDLE);
             return true;
         }
         commands(invoke)

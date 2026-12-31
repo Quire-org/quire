@@ -1,5 +1,6 @@
 import { create } from "zustand";
 import { getCurrentWindow } from "@tauri-apps/api/window";
+import { isCovered, whenShown } from "./lib/covered";
 import { cancelAll, clearStale, debounced, flushAll, isStale, sayFailedSaves, whenStale } from "./lib/pending";
 import { api, setCurrentRoot, storedPath } from "./lib/api";
 import { stat, statsClosing } from "./lib/stats";
@@ -118,6 +119,8 @@ type UndoEntry =
       type: "move";
       label: string;
       moves: [string, string][];
+      /** The original a Revert put in the item's place (its undo brings the version back over it). */
+      original?: MediaItem;
       item: MediaItem;
       index: number;
       fromKey: string;
@@ -317,8 +320,7 @@ interface Actions {
   toggleImmersive(): void;
   toggleHud(): void;
   setBrowseFilters(patch: Partial<BrowseFilters>): void;
-  /** Re-attach ratings and history to files that were moved or renamed outside the app. */
-  /** `unread`: folders the scan couldn't read whole (`api.scanUnread`), where nothing is taken as missing. */
+  /** Re-attach ratings and history to files that were moved or renamed outside the app. `unread`: folders the scan couldn't read whole (`api.scanUnread`), where nothing is taken as missing. */
   reconcileKeys(items: MediaItem[], unread?: string[]): Promise<void>;
   navCollapsed: boolean;
   sideCollapsed: boolean;
@@ -363,11 +365,11 @@ interface Actions {
   /** Enter edit mode on these items (shows the first; a save applies to all). */
   openEdit(items: MediaItem[]): void;
   leaveEdit(): void;
-  /** Apply an edit to items in turn; updates queue, ratings and lists. */
   /** A file made from `item` (an edit, or a plugin's result) joins the lists; with `replace` it takes the item's place. */
   absorbEdit(item: MediaItem, made: MediaItem, replace: boolean): void;
   /** A version back to the original kept for it (the version to the trash); ⌘Z undoes it. `quiet`: one of many, said once by the caller. */
   revertItem(item: MediaItem, quiet?: boolean): Promise<boolean>;
+  /** Apply an edit to items in turn; updates queue, ratings and lists. */
   applyEdit(items: MediaItem[], op: Pipeline, replace: boolean, onProgress: (done: number, total: number, frac: number) => void): Promise<MediaItem[]>;
   undo(): Promise<void>;
   addTarget(absPath: string): void;
@@ -380,7 +382,8 @@ interface Actions {
   /** Back to the screen the viewer was opened from. */
   closeViewer(): void;
   openSortQueue(): void;
-  toast(text: string, tone?: Toast["tone"]): void;
+  /** `stay`: for this long, not as long as it takes to read, under an id to dismiss it by sooner. */
+  toast(text: string, tone?: Toast["tone"], stay?: { id: string; ms: number }): void;
   dismissToast(id: string): void;
   set(partial: Partial<State>): void;
   toggleFullscreen(): Promise<void>;
@@ -776,7 +779,8 @@ async function markVault(root: string) {
  * on the drive, it is left to finish. `saved`: whether everything the library had to write was.
  */
 async function letGoOfDrive(saved: boolean) {
-  if (useJobs.getState().jobs.length) return useStore.getState().toast("Closed, but something in Activity is still running: let it finish before unplugging the drive.", "warn");
+  const { runningNow } = await import("./lib/activity");
+  if (runningNow()) return useStore.getState().toast("Closed, but something in Activity is still running: let it finish before unplugging the drive.", "warn");
   await api.vaultLock();
   await api.iosCloseFolder();
   if (saved) useStore.getState().toast("Everything is saved. You can unplug the drive.", "ok");
@@ -805,6 +809,8 @@ function letGo(saved: boolean): Promise<void> {
     stale: false,
     vault: null,
     pendingRoot: null,
+    // Closed while it was still being read: the start card would wait for it for good.
+    loading: null,
     vaultOpen: false,
     root: null,
     library: null,
@@ -914,14 +920,15 @@ export const useStore = create<Store>((set, get) => ({
 
   set: (partial) => set(partial),
 
-  toast(said, tone = "info") {
+  toast(said, tone = "info", stay) {
     // A read of an encrypted file the vault refused as not its own (a picture opened, a copy made) said plainly.
     const text = readError(said);
     if (tone === "error") cue("error");
-    const id = uid();
-    set((s) => ({ toasts: [...s.toasts, { id, text, tone }] }));
+    const id = stay?.id ?? uid();
+    // Said while the vault is idle, it waits to be read until the app shows again: the latest few.
+    set((s) => ({ toasts: [...(isCovered() ? s.toasts.slice(-4) : s.toasts), { id, text, tone }] }));
     // Long enough to read: longer for a long one.
-    setTimeout(() => get().dismissToast(id), Math.max(tone === "error" ? 6000 : 2500, text.length * 50));
+    whenShown(() => setTimeout(() => get().dismissToast(id), stay?.ms ?? Math.max(tone === "error" ? 6000 : 2500, text.length * 50)));
   },
   dismissToast(id) {
     set((s) => ({ toasts: s.toasts.filter((t) => t.id !== id) }));
@@ -1234,7 +1241,10 @@ export const useStore = create<Store>((set, get) => ({
     set({ busy: true });
     try {
       const dest = bucket ? await roomIn(root, filedFolder(base, new Date()), item.files.length) : target.path;
+      if (get().root !== root) return false;
       const res = await api.moveItem(root, item, dest);
+      // Another library opened meanwhile: this one finds the file where it is now when it opens again.
+      if (get().root !== root) return false;
       // The target it is in now: the deepest one holding it (a folder of yours may have a key of its own).
       applyMove(res.moved, item, { ...res.item, targetId: targetFor(res.item.key, library.targets)?.id ?? targetId }, `Moved to ${name}`, false, batch);
       if (!quiet) get().toast(`→ ${name}`, "ok");
@@ -1255,6 +1265,7 @@ export const useStore = create<Store>((set, get) => ({
     set({ busy: true });
     try {
       const res = await api.trashItem(root, library, item);
+      if (get().root !== root) return false;
       applyMove(res.moved, item, res.item, "Deleted", true, batch);
       set({ albumsLoaded: false });
       if (!quiet) get().toast("Moved to trash", "warn");
@@ -1398,6 +1409,7 @@ export const useStore = create<Store>((set, get) => ({
     if (!root || plan.length === 0) return 0;
     try {
       const done = await api.albumRenameApply(plan);
+      if (get().root !== root) return done.length;
       set({ albumsLoaded: false, allStale: true });
       // The albums and everything kept below them.
       followMoves(done.map((r) => [r.fromKey, r.toKey] as MovePair), false, true);
@@ -1702,7 +1714,7 @@ export const useStore = create<Store>((set, get) => ({
     const st = get();
     if (st.screen !== "viewer" || !st.queue.some((q) => q.key === items[0].key)) {
       // From a list screen: view the selection, first item up front.
-      set({ screen: "viewer", queue: items, index: 0, source: { kind: "browse" }, shuffle: false });
+      set({ screen: "viewer", queue: items, index: 0, source: { kind: "browse" }, shuffle: false, viewerBack: backTo(st) });
     } else {
       set({ index: st.queue.findIndex((q) => q.key === items[0].key) });
     }
@@ -1744,6 +1756,7 @@ export const useStore = create<Store>((set, get) => ({
       index: replace ? s.index : Math.min(s.index, queue.length - 1),
       unsorted: !item.targetId && !item.albumKey ? withSorted(drop(s.unsorted), made) : drop(s.unsorted),
       allItems: withSorted(drop(s.allItems), made),
+      ...(replace ? { undoStack: undoFollows(s.undoStack, item, made) } : {}),
     });
     get().saveLibrary();
     if (replace) followMoves([[item.key, made.key]], true, true);
@@ -1754,9 +1767,10 @@ export const useStore = create<Store>((set, get) => ({
     if (!root || !library) return false;
     try {
       const r = await api.versionRevert(root, library, item);
+      if (get().root !== root) return false;
       const at = get().queue.findIndex((q) => q.key === item.key);
       get().absorbEdit(item, r.item, true);
-      set({ undoStack: [...get().undoStack.slice(-49), { type: "move", label: `Back to ${r.item.name}`, moves: r.moves, item, index: at >= 0 ? at : get().index, fromKey: item.key, toKey: r.item.key }] });
+      set({ undoStack: [...get().undoStack.slice(-49), { type: "move", label: `Back to ${r.item.name}`, moves: r.moves, original: r.item, item, index: at >= 0 ? at : get().index, fromKey: item.key, toKey: r.item.key }] });
       if (quiet) return true;
       void import("./versionsStore").then(({ useVersions }) => useVersions.getState().load(true));
       get().toast(`Back to ${r.item.name}; ⌘Z undoes it`, "ok");
@@ -1786,7 +1800,9 @@ export const useStore = create<Store>((set, get) => ({
       for (let k = 0; k < items.length; k++) {
         if (!(await gate.pass())) break;
         const item = items[k];
-        const library = get().library!;
+        const library = get().library;
+        // Another library opened: the rest aren't its pictures, nor is one just made.
+        if (get().root !== root || !library) break;
         job.update({ done: k, detail: `${k + 1} of ${items.length}: ${item.name}`, items: [{ key: item.key, name: item.name }] });
         try {
           const r = await api.editApply(
@@ -1801,6 +1817,7 @@ export const useStore = create<Store>((set, get) => ({
             },
             backend,
           );
+          if (get().root !== root) break;
           get().absorbEdit(item, r.item, replace);
           results.push(r.item);
           void import("./versionsStore").then(({ useVersions }) => useVersions.getState().load(true));
@@ -2248,7 +2265,6 @@ let reconciling: Promise<void> = Promise.resolve();
 /** How long a file deleted outside the app stays known (its rating waiting for it to come back). */
 const FORGET_AFTER_MS = 30 * 24 * 60 * 60 * 1000;
 
-/** Everything kept by these files' keys let go: the library's, the history's, the tags', faces', artists'. */
 /** Things gone for good: items by key, and folders (an album's too) with everything under them. */
 export interface Gone {
   keys: string[];
@@ -2751,6 +2767,60 @@ async function fingerprintRated(items: MediaItem[]) {
   void useStore.getState().saveLibrary();
 }
 
+/**
+ * The undo steps after a file took another's place (an edit saved over it, a version brought back):
+ * those of the one replaced are the new one's now, back through every place it was in, or undoing them
+ * would miss it once its name changed.
+ */
+function undoFollows(stack: UndoEntry[], was: MediaItem, made: MediaItem): UndoEntry[] {
+  const parts = (path: string) => /^(.*?)([^/\\]*?)(\.[^./\\]+)?$/.exec(path)!;
+  const [, , stem, ext = ""] = parts(made.primary);
+  const sameStem = parts(was.primary)[2] === stem;
+  /** What the new file is called in a place the old one was in, under a name of its own there. */
+  const as = (path: string) => {
+    const [, dir, name] = parts(path);
+    return `${dir}${sameStem ? name : stem}${ext}`;
+  };
+  let key = was.key;
+  let path = was.primary;
+  // The last step first: before it, the file was where that step took it from.
+  const out = stack.slice();
+  for (let i = out.length - 1; i >= 0; i--) {
+    const e = out[i];
+    if (e.type === "rating" && e.prev.some(([k]) => k === key)) {
+      const now = key === was.key ? made.key : as(key);
+      out[i] = {
+        ...e,
+        prev: e.prev.map(([k, rating, id]) => (k === key ? [now, rating, id && { ...identityOf(made), f: undefined }] : [k, rating, id])),
+        items: e.items.map((it) => (it.key === key ? { ...made, key: now } : it)),
+      };
+    } else if (e.type === "files") {
+      const m = e.moves.find((x) => !x.dir && x.to === path);
+      if (!m) continue;
+      out[i] = { ...e, moves: e.moves.map((x) => (x === m ? { ...x, from: as(m.from), to: path === was.primary ? made.primary : as(path) } : x)) };
+      key = keyAt(useStore.getState().root!, m.from);
+      path = m.from;
+    } else if (e.type === "move" && e.toKey === key) {
+      // A Revert's own files are the version's and the original's: it, and what was before it, stay.
+      if (e.original) break;
+      const now = path === was.primary ? made.primary : as(path);
+      const from = e.moves.find(([, to]) => to === path)?.[0];
+      if (!from) break;
+      out[i] = {
+        ...e,
+        // Files that went with the one replaced (a pair's other half) aren't there to go back.
+        moves: e.moves.filter(([, to]) => to === path || !e.item.files.some((f) => splitPath(f).name === splitPath(to).name)).map(([a, b]) => (b === path ? [as(a), now] : [a, b])),
+        item: { ...made, key: as(e.fromKey), primary: as(from), files: [as(from)], dir: e.item.dir, targetId: e.item.targetId, albumKey: e.item.albumKey },
+        fromKey: as(e.fromKey),
+        toKey: key === was.key ? made.key : as(key),
+      };
+      key = e.fromKey;
+      path = from;
+    }
+  }
+  return out;
+}
+
 const isBatch = (e: UndoEntry | undefined, batch: string) => e?.type === "move" && e.batch === batch;
 
 /** The step Undo is on now: off the list if it fails, wherever it is on it by then. */
@@ -2811,7 +2881,7 @@ async function undoTop() {
     const queue = get().queue.filter((q) => q.key !== entry.toKey);
     const at = Math.min(entry.index, queue.length);
     queue.splice(at, 0, entry.item);
-    const unsorted = !entry.item.targetId ? sortItems([...get().unsorted.filter((u) => u.key !== entry.toKey), entry.item]) : get().unsorted;
+    const unsorted = !entry.item.targetId && !entry.item.albumKey ? sortItems([...get().unsorted.filter((u) => u.key !== entry.toKey), entry.item]) : get().unsorted;
     const allItems = sortItems([...get().allItems.filter((i) => i.key !== entry.toKey), entry.item]);
     // Out of the trash again: the note of where it came from goes.
     const trashFrom = library.trashFrom && entry.toKey in library.trashFrom ? Object.fromEntries(Object.entries(library.trashFrom).filter(([k]) => k !== entry.toKey)) : library.trashFrom;
@@ -2822,7 +2892,7 @@ async function undoTop() {
       index: at,
       unsorted,
       allItems,
-      undoStack: get().undoStack.filter((e) => e !== entry),
+      undoStack: entry.original ? undoFollows(get().undoStack.filter((e) => e !== entry), entry.original, entry.item) : get().undoStack.filter((e) => e !== entry),
     });
     get().saveLibrary();
     // Back where it was: its tags and fingerprints too (a trashed one kept them there).

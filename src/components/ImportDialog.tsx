@@ -108,7 +108,10 @@ export function ImportDialog() {
   // only after they are in.
   const busy = useRef(false);
   const hidden = useRef(false);
+  const told = useRef(false);
   const over = (back: boolean) => {
+    if (told.current) return;
+    told.current = true;
     if (ran.current) req?.done?.(back);
     req?.closed?.();
   };
@@ -117,6 +120,16 @@ export function ImportDialog() {
     if (busy.current) hidden.current = true;
     else over(back);
   };
+  // Closed from outside (its library closed): what asked hears all the same.
+  useEffect(
+    () => () => {
+      if (useStore.getState().importOpen === req) return;
+      if (busy.current) hidden.current = true;
+      else over(false);
+    },
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [],
+  );
   /** The dialog's work done: if it was closed meanwhile, what asked hears now. */
   const settle = () => {
     busy.current = false;

@@ -3,7 +3,14 @@ import { CaretDown, Check, CircleNotch, Plus } from "@phosphor-icons/react";
 import { Popover } from "./Popover";
 import { finder, useFinders } from "../plugins/find";
 import { useStore } from "../store";
+import { useArtists } from "../artistsStore";
 import { useMayGoOnline } from "../lib/online";
+
+/** Known by the library's artists too, whose lists go by it. */
+const note = (pluginId: string, artistId: string, followed: boolean) => {
+  const platform = useFinders.getState().finders[pluginId]?.platform;
+  if (platform) useArtists.getState().noteFollowed(platform, artistId, followed);
+};
 
 /**
  * Follow an artist on their platform, or stop: Follow follows publicly, its menu privately (only you
@@ -21,12 +28,12 @@ export function FollowButton({ pluginId, artistId, name, followed, onChange, sit
   useEffect(() => {
     // Another artist or platform: what was known of the last is dropped.
     setMenu(false);
-    if (followed !== undefined) return setNow(followed);
+    if (followed !== undefined) return (note(pluginId, artistId, followed), setNow(followed));
     setNow(null);
     if (!can || !may) return;
     let live = true;
     finder.artist(pluginId, { id: artistId, ...(site ? { site } : {}) }).then(
-      (a) => live && setNow(a.followed),
+      (a) => live && (note(pluginId, artistId, a.followed), setNow(a.followed)),
       () => {},
     );
     return () => {
@@ -44,6 +51,7 @@ export function FollowButton({ pluginId, artistId, name, followed, onChange, sit
     setBusy(true);
     try {
       const is = await finder.follow(pluginId, { id: artistId, follow, private: only, ...(site ? { site } : {}) });
+      note(pluginId, artistId, is);
       if (who.current === asked) setNow(is);
       onChange?.(is);
       useStore.getState().toast(is ? `Following ${name}${only ? " privately" : ""}` : `Not following ${name} any more`, "ok");

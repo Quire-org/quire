@@ -123,7 +123,8 @@ export function StickerBanner({ target, banner, tape, photo, name, line }: { tar
   /** A sticker put on: where it was dropped, else somewhere in the room right of the name, a little askew. */
   const add = (src: StickerSource, aspect: number, custom: boolean, where?: { cx: number; cy: number }) => {
     if (!W || !H) return;
-    const w = Math.round((H * 0.55) / Math.max(1, aspect));
+    // One taller than wide (someone standing) nearly as tall as the banner, so it can be seen.
+    const w = Math.round(aspect > 1 ? (H * 0.85) / aspect : H * 0.55);
     const from = words.current ? words.current.offsetLeft + words.current.offsetWidth + 24 + w / 2 : W / 2;
     const lo = Math.min(from, W - w / 2 - 12);
     const hi = Math.max(lo, W - w / 2 - 12);

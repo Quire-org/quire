@@ -1,5 +1,6 @@
 mod albumcmds;
 mod albums;
+mod animation;
 mod assets;
 mod backup;
 mod capture;
@@ -20,6 +21,7 @@ mod files;
 mod formerly;
 mod fsx;
 mod github;
+mod idle;
 mod importing;
 #[cfg(target_os = "ios")]
 mod ios;
@@ -236,10 +238,14 @@ pub fn run() {
         .manage(update::UpdateState::default())
         .manage(engine::EngineState::default())
         .manage(IndexState::default())
-        // The app's own pages, where plugins' frames run, without WebRTC (see `no_peer_connections`).
+        // The app's own pages, where plugins' frames run, without WebRTC (see `no_peer_connections`);
+        // and a vault that is idle is locked to a page loaded since (see `idle`).
         .on_page_load(|webview, payload| {
             if payload.event() == tauri::webview::PageLoadEvent::Started && own_webview(webview.label()) {
                 plugins::no_peer_connections(webview);
+                if webview.label() == "main" {
+                    idle::page_loads();
+                }
             }
         })
         .setup(|app| {
@@ -286,7 +292,7 @@ pub fn run() {
         // vault://localhost/<id>  (http://vault.localhost/<id> on Windows): decrypts on demand with Range support.
         // thumb://localhost/<path>?w=<width>&root=<root>: a small copy of a picture for the grids.
         .register_asynchronous_uri_scheme_protocol("thumb", |ctx, request, responder| {
-            if !own_webview(ctx.webview_label()) || !own_window_asked(request.headers()) {
+            if !own_webview(ctx.webview_label()) || !own_window_asked(request.headers()) || idle::shut_out(ctx.webview_label()) {
                 return responder.respond(refused());
             }
             let app = ctx.app_handle().clone();
@@ -311,7 +317,7 @@ pub fn run() {
         // media://localhost/<path> (http://media.localhost/<path> on Windows): a picture or video as it is
         // on the drive, in ranges (a video seeks), from the places the library lets in (assets.rs).
         .register_asynchronous_uri_scheme_protocol("media", |ctx, request, responder| {
-            if !own_webview(ctx.webview_label()) || !own_window_asked(request.headers()) {
+            if !own_webview(ctx.webview_label()) || !own_window_asked(request.headers()) || idle::shut_out(ctx.webview_label()) {
                 return responder.respond(refused());
             }
             let path = PathBuf::from(percent_encoding::percent_decode_str(request.uri().path().trim_start_matches('/')).decode_utf8_lossy().into_owned());
@@ -322,7 +328,7 @@ pub fn run() {
         })
         // A download waiting for Import, shown in its review: read through its key (see staged.rs).
         .register_asynchronous_uri_scheme_protocol("staged", |ctx, request, responder| {
-            if !own_webview(ctx.webview_label()) || !own_window_asked(request.headers()) {
+            if !own_webview(ctx.webview_label()) || !own_window_asked(request.headers()) || idle::shut_out(ctx.webview_label()) {
                 return responder.respond(refused());
             }
             let path = PathBuf::from(percent_encoding::percent_decode_str(request.uri().path().trim_start_matches('/')).decode_utf8_lossy().into_owned());
@@ -340,7 +346,7 @@ pub fn run() {
             });
         })
         .register_asynchronous_uri_scheme_protocol("vault", |ctx, request, responder| {
-            if !own_webview(ctx.webview_label()) || !own_window_asked(request.headers()) {
+            if !own_webview(ctx.webview_label()) || !own_window_asked(request.headers()) || idle::shut_out(ctx.webview_label()) {
                 return responder.respond(refused());
             }
             let app = ctx.app_handle().clone();
@@ -409,6 +415,7 @@ pub fn run() {
             vaultcmds::vault_remember,
             vaultcmds::vault_forget,
             vaultcmds::vault_lock,
+            vaultcmds::vault_idle,
             vaultcmds::vault_change_passphrase,
             vaultcmds::vault_new_recovery_code,
             vaultcmds::vault_unlocks,
@@ -455,6 +462,7 @@ pub fn run() {
             plugincmds::plugin_sites_set,
             pluginweb::plugin_login_close,
             downloads::find_image,
+            downloads::find_frames,
             downloads::find_image_hash,
             documents::find_state_load,
             documents::find_state_save,
@@ -467,6 +475,7 @@ pub fn run() {
             faces::faces_like,
             faces::faces_rename,
             faces::faces_forget,
+            faces::faces_drop,
             documents::people_load,
             documents::people_save,
             documents::home_load,

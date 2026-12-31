@@ -1,6 +1,8 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { ArrowLeft, Cards, MagnifyingGlass, PencilSimple } from "@phosphor-icons/react";
+import { ArrowLeft, Cards, DotsThree, MagnifyingGlass } from "@phosphor-icons/react";
 import { askText } from "../components/Confirm";
+import { ContextMenu } from "../components/ContextMenu";
+import { PortraitChooser } from "../components/PortraitChooser";
 import { picturesOf, usePeople, type Person } from "../peopleStore";
 import { FaceCrop, portraitOf, useFacesOf, useItems } from "../components/faces";
 import { useDoubts, useSuggestions } from "../screens/People";
@@ -126,6 +128,9 @@ function PersonPage({ person }: { person: Person }) {
   const suggested = useSuggestions().get(person.id);
   const doubted = useDoubts().get(person.id);
   const [reviewing, setReviewing] = useState<SwipeCard[] | null>(null);
+  const [menu, setMenu] = useState<{ x: number; y: number } | null>(null);
+  const [choosing, setChoosing] = useState(false);
+  const drawn = person.kind === "character";
   // Each answer would set the whole matching going again: once, when the deck closes.
   const going = !!reviewing;
   useEffect(() => {
@@ -175,17 +180,31 @@ function PersonPage({ person }: { person: Person }) {
         <button className="m-icon" aria-label="Everyone" onClick={() => p.setOpen(null)}>
           <ArrowLeft />
         </button>
-        {face && <FaceCrop face={face} size={40} className="round" />}
+        {face && (
+          <button className="m-page-face" aria-label="Choose their portrait" onClick={() => setChoosing(true)}>
+            <FaceCrop face={face} size={40} className="round" />
+          </button>
+        )}
         <div className="m-page-name">
           <b className="ellipsis">{person.name}</b>
           <span className="mono faint small">
             {theirs.length.toLocaleString("en-GB")} picture{theirs.length === 1 ? "" : "s"}
           </span>
         </div>
-        <button className="m-icon" aria-label="Rename" onClick={() => void rename()}>
-          <PencilSimple />
+        <button className="m-icon" aria-label="More" onClick={(e) => setMenu({ x: e.clientX, y: e.clientY })}>
+          <DotsThree weight="bold" />
         </button>
       </div>
+      <ContextMenu
+        at={menu}
+        items={[
+          { label: "Rename…", onClick: () => void rename() },
+          ...(face ? [{ label: "Choose their portrait…", onClick: () => setChoosing(true) }] : []),
+          { label: drawn ? "Make a person" : "Make a character", onClick: () => (p.setKind(person.id, drawn ? "person" : "character"), useStore.getState().toast(`${person.name} is a ${drawn ? "person" : "character"} now`, "ok")) },
+        ]}
+        onClose={() => setMenu(null)}
+      />
+      {choosing && <PortraitChooser person={person} faces={mine ?? []} now={face} onClose={() => setChoosing(false)} />}
       <TileGrid
         items={theirs}
         memory={`m-person-${person.id}`}

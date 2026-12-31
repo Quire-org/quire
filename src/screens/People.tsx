@@ -1,5 +1,5 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { ArrowCounterClockwise, ArrowLeft, ArrowRight, Check, FolderMinus, GitMerge, Image as ImageIcon, MagnifyingGlass, PencilSimple, Scissors, SortAscending, SortDescending, UserMinus, Users, X } from "@phosphor-icons/react";
+import { ArrowCounterClockwise, ArrowLeft, ArrowRight, Camera, Check, FolderMinus, GitMerge, Image as ImageIcon, MagnifyingGlass, PencilSimple, Scissors, SortAscending, SortDescending, UserMinus, UserSwitch, Users, X } from "@phosphor-icons/react";
 import { TopNav } from "../components/TopNav";
 import { ContextMenu, type MenuItem } from "../components/ContextMenu";
 import { Modal } from "../components/Modal";
@@ -7,10 +7,11 @@ import { OnePicture } from "../components/ComparePair";
 import { FolderPicker } from "../components/FolderPicker";
 import { StickerBanner } from "../components/StickerBanner";
 import { Popover } from "../components/Popover";
-import { FaceCrop, NameField, atItsMoment, bestFace, portraitOf, put, shared, useFacesOf, useItems } from "../components/faces";
+import { PORTRAIT_AROUND, PortraitChooser } from "../components/PortraitChooser";
+import { FaceCrop, NameField, atItsMoment, portraitOf, put, shared, useFacesOf, useItems } from "../components/faces";
 import { loadPref, savePref, useStore } from "../store";
 import { useTags } from "../tagsStore";
-import { asTag, characterGuess, characterTagOf, niceTag, picturesOf, scanSoon, seenIn, seriesOfTag, useFaceMode, usePeople, type PeopleDoc, type Person, type PersonKind } from "../peopleStore";
+import { asTag, characterGuess, characterTagOf, kindOfFace, niceTag, picturesOf, scanSoon, seenIn, seriesOfTag, useFaceMode, usePeople, type PeopleDoc, type Person, type PersonKind } from "../peopleStore";
 import { canThumb, mediaUrl, thumbUrl } from "../lib/api";
 import { dialogOpen, isEnter, isTypingTarget } from "../lib/hotkeys";
 import { allSources } from "../lib/sources";
@@ -989,10 +990,15 @@ function PersonPage({ person }: { person: Person }) {
     }
     return [...count.entries()].sort((a, b) => b[1] - a[1]).slice(0, 6).map(([id]) => p.doc!.people[id]).filter(Boolean);
   }, [mine, p.doc, p.byId, person.id]);
-  const others = Object.values(p.doc!.people).filter((x) => x.kind === person.kind && x.id !== person.id).sort((a, b) => a.name.localeCompare(b.name));
-  // One picture picked: its best face of theirs can be their portrait.
+  // Of their own kind first: what someone is can be changed, so the other kind too.
+  const others = Object.values(p.doc!.people).filter((x) => x.id !== person.id).sort((a, b) => Number(b.kind === person.kind) - Number(a.kind === person.kind) || a.name.localeCompare(b.name));
+  // One picture picked: a face of theirs in it can be their portrait.
   const pickedFaces = mine.filter((f) => picked.has(f.id));
-  const one = pickedFaces.length && pickedFaces.every((f) => f.key === pickedFaces[0].key) ? bestFace(pickedFaces)!.id : null;
+  const one = pickedFaces.length > 0 && pickedFaces.every((f) => f.key === pickedFaces[0].key) ? pickedFaces : null;
+  // The portrait being chosen: of every face of theirs, or (`of`) of those in one picture.
+  const [choosing, setChoosing] = useState<{ of?: FaceView[] } | null>(null);
+  /** A picture's face as their portrait; one they are in several times asks which. */
+  const portraitFrom = useCallback((faces: FaceView[]) => (faces.length > 1 ? setChoosing({ of: faces }) : usePeople.getState().setPortrait(person.id, faces[0].id)), [person.id]);
   const face = portraitOf(person, mine);
   // Pictures they are in with no face known to be theirs (said so, or from a tag): counted with the rest.
   const noFace = useMemo(() => Object.entries(p.doc!.present ?? {}).filter(([k, ids]) => ids.includes(person.id) && items.get(k)).map(([k]) => k), [p.doc, person.id, items]);
@@ -1008,7 +1014,7 @@ function PersonPage({ person }: { person: Person }) {
       else if (part !== "people" || !picked.size) return;
       else if (e.key === "x" || e.key === "X") (p.notThem([...picked], person.id), setPicked(new Set()));
       else if (e.key === "s" || e.key === "S") setSplitting(true);
-      else if ((e.key === "u" || e.key === "U") && one !== null) (p.setPortrait(person.id, one), setPicked(new Set()));
+      else if ((e.key === "u" || e.key === "U") && one) (portraitFrom(one), setPicked(new Set()));
       else return;
       e.preventDefault();
     };
@@ -1039,14 +1045,14 @@ function PersonPage({ person }: { person: Person }) {
         at: { x: e.clientX, y: e.clientY },
         items: [
           { label: "Open", onClick: () => openPictures(f) },
-          ...(ids === mineHere ? [{ label: "Use as portrait", onClick: () => usePeople.getState().setPortrait(person.id, bestFace(faces)!.id) }] : []),
+          ...(ids === mineHere ? [{ label: faces.length > 1 ? "Use as portrait…" : "Use as portrait", onClick: () => portraitFrom(faces) }] : []),
           { label: `Someone else${these}…`, onClick: () => (setPicked(new Set(ids)), setSplitting(true)) },
           { separator: true },
           { label: `Remove${these} from ${person.name}`, danger: true, onClick: () => (usePeople.getState().notThem(ids, person.id), setPicked(new Set())) },
         ],
       });
     },
-    [picked, openPictures, person.id, person.name],
+    [picked, openPictures, portraitFrom, person.id, person.name],
   );
 
   return (
@@ -1069,12 +1075,9 @@ function PersonPage({ person }: { person: Person }) {
           />
         )}
         <span className="grow" />
-        {/* With no face yet, which kind they are can still change (a face is a photo's or a drawing's). */}
-        {!mine.length && (
-          <button className="btn sm ghost" onClick={() => p.setKind(person.id, drawn ? "person" : "character")} title={drawn ? "A real person, in photos" : "A character, in drawings"}>
-            {drawn ? "Make a person" : "Make a character"}
-          </button>
-        )}
+        <button className="btn sm ghost" onClick={() => p.setKind(person.id, drawn ? "person" : "character")} title={drawn ? "They are a real person: listed with the people. Their pictures and faces stay theirs" : "They are a character: listed with the characters. Their pictures and faces stay theirs"}>
+          <UserSwitch /> {drawn ? "Make a person" : "Make a character"}
+        </button>
         <button className="btn sm ghost" onClick={() => setRenaming(true)}>
           <PencilSimple /> Rename
         </button>
@@ -1092,6 +1095,7 @@ function PersonPage({ person }: { person: Person }) {
           {others.map((x) => (
             <button key={x.id} className="btn sm ghost" onClick={() => (setMerging(false), p.merge(person.id, x.id))}>
               {x.name}
+              {x.kind !== person.kind && <span className="faint"> · {x.kind}</span>}
             </button>
           ))}
         </Popover>
@@ -1102,7 +1106,16 @@ function PersonPage({ person }: { person: Person }) {
         target={{ kind: "person", id: person.id }}
         banner={person.banner}
         tape={drawn ? (person.from ?? "Characters") : "People"}
-        photo={face && <FaceCrop face={face} size={150} around={2.2} />}
+        photo={
+          face && (
+            <button className="banner-photo" onClick={() => setChoosing({})} title="Choose their portrait">
+              <FaceCrop face={face} size={150} around={PORTRAIT_AROUND} />
+              <span className="banner-photo-edit">
+                <Camera />
+              </span>
+            </button>
+          )
+        }
         name={person.name}
         line={
           <>
@@ -1177,8 +1190,8 @@ function PersonPage({ person }: { person: Person }) {
         {picked.size > 0 && (
           <>
             <span className="mono">{picked.size} picked</span>
-            {one !== null && (
-              <button className="btn sm" onClick={() => (p.setPortrait(person.id, one), setPicked(new Set()))}>
+            {one && (
+              <button className="btn sm" onClick={() => (portraitFrom(one), setPicked(new Set()))}>
                 <ImageIcon /> Use as portrait <kbd className="kbd">U</kbd>
               </button>
             )}
@@ -1197,7 +1210,7 @@ function PersonPage({ person }: { person: Person }) {
           <NameDialog
             title={`Who ${picked.size === 1 ? "is this" : `are these ${picked.size}`}, if not ${person.name}?`}
             faces={pickedFaces}
-            kind={person.kind}
+            kind={pickedFaces.length ? kindOfFace(pickedFaces[0]) : person.kind}
             onDone={(name) => {
               setSplitting(false);
               if (!name) return;
@@ -1225,6 +1238,7 @@ function PersonPage({ person }: { person: Person }) {
       )}
         </>
       )}
+      {choosing && <PortraitChooser person={person} faces={mine} of={choosing.of} now={face} onClose={() => setChoosing(null)} />}
       <ContextMenu at={menu?.at ?? null} items={menu?.items ?? []} onClose={() => setMenu(null)} />
     </div>
   );
@@ -1588,7 +1602,7 @@ function CheckFaces({ person, doubted, named }: { person: Person; doubted: numbe
           </button>
         )}
       </div>
-      {naming && <NameDialog title={`Who is this, if not ${person.name}?`} faces={[naming]} kind={person.kind} onDone={(name) => someoneElse(naming, name)} />}
+      {naming && <NameDialog title={`Who is this, if not ${person.name}?`} faces={[naming]} kind={kindOfFace(naming)} onDone={(name) => someoneElse(naming, name)} />}
       {doubts.length > 0 && (
         <>
           <div className="small dim">Given them (by a tag, or with a group) but like none of their other faces: perhaps someone else in the picture. They don't count for them until you say yes.</div>

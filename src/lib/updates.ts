@@ -8,10 +8,11 @@
 import { create } from "zustand";
 import { keptByApp, settingChanged } from "./settingsHome";
 import { api } from "./api";
-import { steppedJob, useJobs } from "./jobs";
+import { runningNow } from "./activity";
+import { steppedJob } from "./jobs";
 import { flushAll } from "./pending";
 import { usePlugins } from "../plugins/store";
-import { useStore } from "../store";
+import { docWords, useStore } from "../store";
 import type { AppBuild, AppUpdate } from "./types";
 
 const KEY = "quire.updates";
@@ -117,10 +118,11 @@ export const useUpdates = create<UpdatesState>((set, get) => ({
   },
 
   async install() {
-    const running = useJobs.getState().jobs.length;
+    const running = runningNow();
     if (running) return toast(`Waiting for ${running} job${running === 1 ? "" : "s"} in Activity to finish first.`, "warn");
     // What is still waiting to be written goes first: the restart can't wait for it.
-    await flushAll();
+    const failed = await flushAll();
+    if (failed.length) return toast(`Not restarted, as this couldn't be saved: ${docWords(failed).join(", ")}.`, "error");
     try {
       await api.appUpdateInstall();
     } catch (e) {

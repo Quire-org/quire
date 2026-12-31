@@ -1,12 +1,14 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { FLOAT_EDGE, usePlaceAt } from "../components/floating";
 import { ConnectGate } from "../components/ConnectGate";
+import { isCovered } from "../lib/covered";
 import { useMayGoOnline } from "../lib/online";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { ArrowLeft, ArrowSquareOut, Basket, BookOpen, Check, Checks, CornersOut, DownloadSimple, FilmStrip, Heart, LinkSimple, MagnifyingGlass, PaintBrush, Plus, Prohibit, PuzzlePiece, SignOut, Sparkle, SquaresFour, Stack, Star, UserCircle, X } from "@phosphor-icons/react";
 import { useJobs } from "../lib/jobs";
 import { useShallow } from "zustand/react/shallow";
-import { TopNav } from "../components/TopNav";
+import { TopNav, SideToggle } from "../components/TopNav";
+import { AnimationPlayer } from "../components/AnimationPlayer";
 import { Select } from "../components/Select";
 import { Thumb } from "../components/Thumb";
 import { ContextMenu, type MenuItem } from "../components/ContextMenu";
@@ -29,7 +31,7 @@ import { PlatformIcon } from "../components/PlatformIcon";
 import { Leaf } from "../components/PageTurn";
 import { bookOf } from "../components/StickerBook";
 import { bare, flipped, isLeftOut, queryOf, termsOf, withTerms } from "../lib/queryTerms";
-import { countsOf, linkedArtist, useArtists, type LocalArtist } from "../artistsStore";
+import { linkedArtist, useArtists, worksOf, type LocalArtist } from "../artistsStore";
 import { ArtistLinkPicker } from "../components/ArtistLinkPicker";
 import { ArtistIcon } from "../components/ArtistIcon";
 import { IS_MOBILE, useShell } from "../lib/platform";
@@ -40,9 +42,12 @@ import { swipeOf, TURN_ZONE } from "../mobile/gestures";
 const STACKED_BELOW = "(max-width: 699px)";
 const GAP = 8;
 
-/** Works looked at closer, one on top of another: a related work opened from a work goes on top, Back returns. */
-/** A closer look at a work of a list; `pinned`: asked for from elsewhere, it stays while the view behind it changes. */
-type Look = { list: FindItem[]; index: number; pinned?: boolean };
+/**
+ * A closer look at a work of a list (one opened from another goes on top, Back returns). `pinned`:
+ * asked for from elsewhere, it stays while the view behind it changes; `series`: opened to choose
+ * which of its pages make a series.
+ */
+type Look = { list: FindItem[]; index: number; pinned?: boolean; series?: boolean };
 type Menu = { at: { x: number; y: number }; items: MenuItem[] };
 type CheckAt = { item: FindItem; x: number; y: number };
 type OnContext = (e: React.MouseEvent, item: FindItem, list: FindItem[], index: number) => void;
@@ -179,7 +184,7 @@ function FindBody() {
   }, [shown, f.view.section]);
   const openRelated = (list: FindItem[], index: number) => setLooks((l) => [...l, { list, index }]);
   const moveLook = (index: number) => {
-    setLooks((l) => [...l.slice(0, -1), { ...l[l.length - 1], index }]);
+    setLooks((l) => [...l.slice(0, -1), { ...l[l.length - 1], index, series: false }]);
     if (looks.length === 1 && looks[0].list === shown) setFocus(index);
   };
   /** XX where it was asked: the menu, or the focused tile. */
@@ -209,6 +214,7 @@ function FindBody() {
       { label: <MenuLabel text="Do I have this?" keyName="C" />, onClick: () => checkNear(item, at.x, at.y) },
       // How its pages come in (and so into the basket): an album, a series, or single pictures.
       ...(item.pages > 1 && item.kind !== "animation" ? IMPORT_AS.map((x) => ({ label: `${x === as ? "✓ " : ""}Import as ${AS_WORDS[x]}`, onClick: () => s.setImportAs(item, x) })) : []),
+      ...(item.pages > 1 && item.kind !== "animation" ? [{ label: "Make a series…", onClick: () => setLooks((l) => [...l, { list, index, series: true }]) }] : []),
       { separator: true },
       {
         label: `${item.author.name}'s works`,
@@ -243,7 +249,7 @@ function FindBody() {
         // An album platform's arrows turn its pages (the reader's own): with ⇧, another work.
         else if (key === "arrowright" && look.index < look.list.length - 1 && (e.shiftKey || !finder.albums)) moveLook(look.index + 1);
         else if (key === "arrowleft" && look.index > 0 && (e.shiftKey || !finder.albums)) moveLook(look.index - 1);
-        else if ((key === " " || key === "x") && it) (s.view.section === BASKET && looks.length === 1 ? s.togglePick(it) : s.toggleBasket(it));
+        else if ((key === " " || key === "x") && it) (s.view.section === BASKET && looks.length === 1 && !look.pinned ? s.togglePick(it) : s.toggleBasket(it));
         else if (key === "s" && it) s.toggleBasket(it);
         else if (key === "c" && it) void s.check(it);
         else if (key === "o" && it?.url) void openUrl(it.url);
@@ -302,6 +308,7 @@ function FindBody() {
   return (
     <div className={`find-layout ${sideHidden ? "side-hidden" : ""}`}>
       <FindSide />
+      {!IS_MOBILE && <SideToggle />}
       {phone && !sideHidden && <div className="m-scrim" onClick={() => useStore.setState({ sideCollapsed: true })} />}
       <main className={`find-main ${look ? "previewing" : ""}`}>
         {f.account === null ? (
@@ -323,7 +330,8 @@ function FindBody() {
                 onMove={moveLook}
                 onRelated={openRelated}
                 onContext={onContext}
-                choosing={f.view.section === BASKET && looks.length === 1}
+                choosing={f.view.section === BASKET && looks.length === 1 && !look.pinned}
+                series={!!look.series}
               />
             )}
           </>
@@ -628,7 +636,7 @@ const TAG_GROUPS: [TagKind, string][] = [
 
 /* ---------- results ---------- */
 
-type Marks = { picked: Set<string>; kept: Set<string>; album: Set<string>; series: Set<string>; have: Set<string>; fresh: Set<string>; since: Set<string>; out: Record<string, number> };
+type Marks = { picked: Set<string>; kept: Set<string>; as: Map<string, ImportAs>; mixed: Map<string, number>; have: Set<string>; fresh: Set<string>; since: Set<string>; out: Record<string, number> };
 
 /** The ways a work of several pages comes in, in the order offered, and in words. */
 const IMPORT_AS: ImportAs[] = ["album", "series", "singles"];
@@ -643,7 +651,7 @@ const AS_LABEL: Record<ImportAs, string> = { album: "Album", series: "Series", s
  */
 type PageMarks = { keep: boolean; onToggle: () => void; onOnly: () => void; onMenu: (e: React.MouseEvent) => void; series: number; onSeries: () => void; picking: boolean; chosen: boolean; onChoose: () => void; picked: boolean; onPick: () => void };
 
-/** Marks for tiles: picked, in the basket (and to come in as an album), in the library (brought in, or found by a check), and checked and not in it. */
+/** Marks for tiles: picked, in the basket (how each comes in, and how many series are among its single pictures), in the library (brought in, or found by a check), and checked and not in it. */
 function useMarks(): Marks {
   const f = useFind(useShallow((s) => ({ picks: s.picks, baskets: s.baskets, pluginId: s.pluginId, checks: s.checks, visit: s.visit, items: s.items, seenBefore: s.seenBefore, takenOut: s.takenOut })));
   const finder = useFinders((s) => s.finders[f.pluginId!]);
@@ -657,8 +665,7 @@ function useMarks(): Marks {
     for (const [id, c] of Object.entries(f.checks)) if (c.state === "done") (c.matches.length ? have : fresh).add(id);
     for (const id of have) fresh.delete(id);
     const basket = (f.baskets[f.pluginId!] ?? []) as BasketItem[];
-    const asOf = (b: BasketItem) => importAsOf(b, finder.albums);
-    return { picked: new Set(f.picks.map((p) => p.id)), kept: new Set(basket.map((b) => b.id)), album: new Set(basket.filter((b) => asOf(b) === "album").map((b) => b.id)), series: new Set(basket.filter((b) => asOf(b) === "series").map((b) => b.id)), have, fresh, since, out: f.takenOut[finder.platform] ?? {} };
+    return { picked: new Set(f.picks.map((p) => p.id)), kept: new Set(basket.map((b) => b.id)), as: new Map(basket.map((b) => [b.id, importAsOf(b, finder.albums)])), mixed: new Map(basket.map((b) => [b.id, b.series?.length ?? 0])), have, fresh, since, out: f.takenOut[finder.platform] ?? {} };
   }, [f.picks, f.baskets, f.pluginId, f.checks, imported, f.visit, f.items, f.seenBefore, f.takenOut, finder.albums, finder.platform]);
 }
 
@@ -732,6 +739,7 @@ function Results({ shown, focus, setFocus, keyed, setKeyed, onOpen, onContext, s
   const onlyNew = useFind((s) => s.onlyNew);
   const hideTakenOut = useFind((s) => s.hideTakenOut);
   const cameFrom = useFind((s) => s.cameFrom);
+  const sideHidden = useStore((s) => s.sideCollapsed);
   const heading = basket ? "Basket" : f.view.section === "artist" ? (f.artist?.name ?? f.title ?? f.view.author?.name ?? "Artist") : (finder.sections.find((s) => s.id === f.view.section)?.label ?? "");
   const count = kind === "artists" ? f.artists.length : shown.length;
 
@@ -752,6 +760,12 @@ function Results({ shown, focus, setFocus, keyed, setKeyed, onOpen, onContext, s
         {marks.since.size > 0 && <span className="find-new-note small">{marks.since.size}{f.next ? "+" : ""} new since you last looked</span>}
         <span className="grow" />
         {f.loading && <span className="dim small">Loading…</span>}
+        {/* The basket's own button is in the side panel: here while that is hidden. */}
+        {sideHidden && !IS_MOBILE && f.view.section !== "artist" && (
+          <button className="btn sm ghost" onClick={() => f.open({ section: basket ? finder.sections[0].id : BASKET })} title={basket ? "Out of the basket's view" : "Works you put in the basket to look at later"}>
+            {basket ? <ArrowLeft /> : <Basket />} {basket ? finder.sections[0].label : "Basket"} {!basket && <span className="faint mono">{marks.kept.size}</span>}
+          </button>
+        )}
         {basket && <BasketCheck shown={shown} marks={marks} />}
         {basket && shown.length > 0 && <ChooseAll shown={shown} />}
         {!basket && kind === "works" && (
@@ -911,7 +925,12 @@ function WorkGrid({ items, rows, focus, showFocus = false, marks, root, corner, 
 function Tile({ item, index, width, focused, marks, corner, onCorner, onOpen, onContext, root }: { item: FindItem; index: number | null; width: number; focused: boolean; marks: Marks; corner: Corner; onCorner: () => void; onOpen: () => void; onContext: (e: React.MouseEvent) => void; root: React.RefObject<HTMLElement | null> }) {
   const pluginId = useFind((s) => s.pluginId);
   // Its badge goes round the ways it can come in: an album, a series, single pictures.
-  const as: ImportAs = marks.album.has(item.id) ? "album" : marks.series.has(item.id) ? "series" : !marks.kept.has(item.id) && item.comic && item.pages > 1 ? "album" : "singles";
+  const albums = useFinders((s) => !!s.finders[pluginId!]?.albums);
+  const as = marks.as.get(item.id) ?? importAsOf(item, albums);
+  const mixed = as === "singles" ? (marks.mixed.get(item.id) ?? 0) : 0;
+  const asWords = mixed ? `single pictures, ${mixed} series among them` : AS_WORDS[as];
+  // Not on every tile of a platform of albums: there it goes without saying until it is kept.
+  const asLabel = as === "album" ? (albums && !marks.kept.has(item.id) ? "" : " · Album") : as === "series" ? " · Series" : mixed ? ` · ${mixed} series` : "";
   const onAlbum = () => useFind.getState().setImportAs(item, IMPORT_AS[(IMPORT_AS.indexOf(as) + 1) % IMPORT_AS.length]);
   const ref = useRef<HTMLDivElement>(null);
   const [seen, setSeen] = useState(false);
@@ -932,7 +951,7 @@ function Tile({ item, index, width, focused, marks, corner, onCorner, onOpen, on
     const io = new IntersectionObserver(
       (es) => {
         const on = es.some((e) => e.isIntersecting);
-        if (on && !timer) timer = setTimeout(() => queueSeen(platform, item.id), 500);
+        if (on && !timer) timer = setTimeout(() => !isCovered() && queueSeen(platform, item.id), 500);
         if (!on && timer) (clearTimeout(timer), (timer = null));
       },
       { root: root.current, threshold: 0.6 },
@@ -999,20 +1018,20 @@ function Tile({ item, index, width, focused, marks, corner, onCorner, onOpen, on
         {item.adult && <span className="find-badge alarm">18+</span>}
         {item.ai && <span className="find-badge">AI</span>}
         {item.kind === "animation" && (
-          <span className="find-badge" title="Animation: comes in as a video">
+          <span className="find-badge" title="An animation: plays in the closer look, comes in as a GIF">
             <FilmStrip />
           </span>
         )}
         {item.pages > 1 &&
           (corner === "choose" ? (
-            <button className={`find-badge find-album ${as !== "singles" ? "on" : ""}`} onClick={(e) => (e.stopPropagation(), onAlbum())} title={`Comes in as ${AS_WORDS[as]}: click for ${AS_WORDS[IMPORT_AS[(IMPORT_AS.indexOf(as) + 1) % IMPORT_AS.length]]}`}>
+            <button className={`find-badge find-album ${as !== "singles" || mixed ? "on" : ""}`} onClick={(e) => (e.stopPropagation(), onAlbum())} title={`Comes in as ${asWords}: click for ${AS_WORDS[IMPORT_AS[(IMPORT_AS.indexOf(as) + 1) % IMPORT_AS.length]]}`}>
               <Stack /> {item.pages}
-              {as === "album" ? " · Album" : as === "series" ? " · Series" : ""}
+              {asLabel}
             </button>
           ) : (
-            <span className="find-badge" title={`${item.pages} pages, to come in as ${AS_WORDS[as]}`}>
+            <span className="find-badge" title={`${item.pages} pages, to come in as ${asWords}`}>
               <Stack /> {item.pages}
-              {as === "album" ? " · Album" : as === "series" ? " · Series" : ""}
+              {asLabel}
             </span>
           ))}
       </span>
@@ -1141,7 +1160,7 @@ function ArtistHeader({ artist }: { artist: FindArtist }) {
     void artists.load();
   }, [artists]);
   const mine = linkedArtist(artists.doc, finder.platform, artist.id);
-  const count = mine ? (countsOf(artists.doc)[mine.id] ?? 0) : 0;
+  const count = mine ? (worksOf(artists.doc)[mine.id] ?? 0) : 0;
   const [linking, setLinking] = useState(false);
   // One of the library's artists already, met on another platform: this account is theirs too.
   const linkTo = async (to: LocalArtist) => {
@@ -1153,10 +1172,12 @@ function ArtistHeader({ artist }: { artist: FindArtist }) {
       useStore.getState().toast(String(e).replace(/^Error: /, ""), "error");
     }
   };
-  // One of the library's artists from now on, filled in from here; their pictures are only suggested to them.
+  // One of yours from now on, filled in from here, with what came in from them.
   const add = async () => {
     const id = artists.create(artist.name, { platform: finder.platform, id: artist.id, account: artist.account, url: artist.url });
     if (!id) return;
+    artists.setList(id, "yours");
+    artists.adopt();
     await artists.refresh(id).catch((e) => useStore.getState().toast(String(e).replace(/^Error: /, ""), "warn"));
     useStore.getState().toast(`${artist.name} is one of your artists now`, "ok");
   };
@@ -1175,7 +1196,7 @@ function ArtistHeader({ artist }: { artist: FindArtist }) {
       <FollowButton pluginId={pluginId!} artistId={artist.id} name={artist.name} followed={artist.followed} onChange={(followed) => useFind.setState((s) => ({ artist: s.artist?.id === artist.id ? { ...s.artist, followed } : s.artist }))} />
       {mine ? (
         <button className="btn sm" onClick={() => useStore.getState().openArtists(mine.id)} title="Their page in Artists (W)">
-          <Check /> In your artists{count ? `: ${count} picture${count === 1 ? "" : "s"}` : ""}
+          <Check /> In your artists{count ? `: ${count} work${count === 1 ? "" : "s"}` : ""}
         </button>
       ) : (
         <>
@@ -1201,7 +1222,6 @@ function ArtistHeader({ artist }: { artist: FindArtist }) {
 
 /* ---------- looking closer ---------- */
 
-/** Looking closer at a work: every page (a tick on each, for the pages to keep), what is known of it, works related to it. `choosing`: opened in the basket, where importing is chosen. */
 /** Whether a closer look is one column: a phone, or a tablet beside another app (as mobile.css has it). */
 function useStacked(): boolean {
   const [stacked, setStacked] = useState(() => IS_MOBILE && matchMedia(STACKED_BELOW).matches);
@@ -1215,7 +1235,8 @@ function useStacked(): boolean {
   return stacked;
 }
 
-function Preview({ item: listed, index, count, depth, onClose, onBack, onMove, onRelated, onContext, choosing }: { item: FindItem; index: number; count: number; depth: number; onClose: () => void; onBack: () => void; onMove: (i: number) => void; onRelated: (list: FindItem[], index: number) => void; onContext: OnContext; choosing: boolean }) {
+/** Looking closer at a work: every page (a tick on each, for the pages to keep), what is known of it, works related to it. `choosing`: opened in the basket, where importing is chosen; `series`: opened to choose the pages of one. */
+function Preview({ item: listed, index, count, depth, onClose, onBack, onMove, onRelated, onContext, choosing, series }: { item: FindItem; index: number; count: number; depth: number; onClose: () => void; onBack: () => void; onMove: (i: number) => void; onRelated: (list: FindItem[], index: number) => void; onContext: OnContext; choosing: boolean; series: boolean }) {
   const f = useFind(useShallow((s) => ({ pluginId: s.pluginId, picks: s.picks, baskets: s.baskets, togglePick: s.togglePick, toggleBasket: s.toggleBasket, setPages: s.setPages, pickPage: s.pickPage, setImportAs: s.setImportAs, setSeries: s.setSeries, check: s.check, open: s.open })));
   const finder = useFinders((s) => s.finders[f.pluginId!]);
   const [work, setWork] = useState<{ view: FindWorkView | null; error: string | null }>({ view: null, error: null });
@@ -1279,8 +1300,7 @@ function Preview({ item: listed, index, count, depth, onClose, onBack, onMove, o
   // takes it out again.
   const pageSeries = as === "singles" ? (entry?.series ?? []) : [];
   const seriesNo = (i: number) => pageSeries.findIndex((g) => g.includes(i)) + 1;
-  const [picking, setPicking] = useState<number[] | null>(null);
-  useEffect(() => setPicking(null), [item.id]);
+  const [picking, setPicking] = useState<number[] | null>(series ? [] : null);
   // Only a page that is kept: one left out comes in with nothing.
   const choose = (i: number) => keeps(i) && setPicking((p) => (p ? (p.includes(i) ? p.filter((k) => k !== i) : [...p, i]) : p));
   const makeSeries = () => {
@@ -1315,12 +1335,16 @@ function Preview({ item: listed, index, count, depth, onClose, onBack, onMove, o
           <Related item={item} root={pagesRef} marks={marks} onOpen={onRelated} onContext={onContext} />
         </AlbumPages>
       ) : (
-        <div className="find-preview-pages" ref={stacked ? undefined : pagesRef}>
-          {pages.map((p, i) => (
-            <PreviewPage key={`${item.id}-${i}`} url={p.preview} thumb={p.thumb ?? (i === 0 ? item.thumb : null)} page={pages.length > 1 ? { index: i, ...pageMarks(i) } : null} />
-          ))}
+        <div className={`find-preview-pages ${picking ? "choosing" : ""}`} ref={stacked ? undefined : pagesRef}>
+          {item.kind === "animation" ? (
+            <AnimationPlayer key={item.id} pluginId={f.pluginId!} id={item.id} title={item.title || "an animation"}>
+              <PreviewPage url={pages[0].preview} thumb={pages[0].thumb ?? item.thumb} page={null} />
+            </AnimationPlayer>
+          ) : (
+            pages.map((p, i) => <PreviewPage key={`${item.id}-${i}`} url={p.preview} thumb={p.thumb ?? (i === 0 ? item.thumb : null)} page={pages.length > 1 ? { index: i, ...pageMarks(i) } : null} />)
+          )}
           {work.error && <div className="find-note find-error">{work.error}</div>}
-          {!stacked && <Related item={item} root={pagesRef} marks={marks} onOpen={onRelated} onContext={onContext} />}
+          {!stacked && !picking && <Related item={item} root={pagesRef} marks={marks} onOpen={onRelated} onContext={onContext} />}
         </div>
       )}
       <aside className="find-preview-side panel">
@@ -1358,8 +1382,8 @@ function Preview({ item: listed, index, count, depth, onClose, onBack, onMove, o
         </button>
         <div className="small dim find-facts">
           {date && !Number.isNaN(date.getTime()) && <span>{date.toLocaleDateString("en-GB", { day: "numeric", month: "short", year: "numeric" })}</span>}
-          {item.pages > 1 && <span>{item.pages} pages: an album</span>}
-          {item.kind === "animation" && <span>Animation: a video</span>}
+          {item.pages > 1 && <span>{item.pages} pages</span>}
+          {item.kind === "animation" && <span>Animation: comes in as a GIF</span>}
           <span>
             <Heart /> {item.likes.toLocaleString("en-GB")}
           </span>
@@ -1417,8 +1441,7 @@ function Preview({ item: listed, index, count, depth, onClose, onBack, onMove, o
                       ? "Each kept page comes in as a single picture; the series marked among them become series."
                       : "Each kept page comes in as a single picture."}
             </span>
-            {as !== "album" &&
-              (picking ? (
+            {picking ? (
                 <div className="row find-series-picking">
                   <span>
                     {picking.length} chosen: {IS_MOBILE ? "tap" : "click"} the pages of the series
@@ -1433,12 +1456,12 @@ function Preview({ item: listed, index, count, depth, onClose, onBack, onMove, o
                 </div>
               ) : (
                 <div className="row">
-                  <button className="btn sm ghost" disabled={keptCount < 2} onClick={() => setPicking([])} title="Choose some of its pages to come in as a series of their own (several series can be made)">
-                    <Stack /> Make a series…
+                  <button className="btn sm" disabled={keptCount < 2} onClick={() => setPicking([])} title="Choose the pages that belong together: they come in as a series, the others as single pictures (several series can be made)">
+                    <Stack /> {pageSeries.length ? "Another series…" : "Make a series…"}
                   </button>
                   {pageSeries.length > 0 && <span className="dim">{pageSeries.map((g, k) => `Series ${k + 1}: ${g.length}`).join(" · ")}</span>}
                 </div>
-              ))}
+              )}
           </div>
         )}
         <div className="row find-preview-actions">
@@ -1462,6 +1485,7 @@ function Preview({ item: listed, index, count, depth, onClose, onBack, onMove, o
                   { label: `All but page ${pageMenu.page + 1}`, onClick: () => allBut(pageMenu.page) },
                   { separator: true },
                   { label: keeps(pageMenu.page) ? `Leave page ${pageMenu.page + 1} out` : `Keep page ${pageMenu.page + 1}`, onClick: () => togglePage(pageMenu.page) },
+                  ...(keeps(pageMenu.page) && keptCount > 1 ? [{ label: "Make a series with this page…", onClick: () => setPicking([pageMenu.page]) }] : []),
                   ...(keptCount < total ? [{ label: "Tick all", onClick: () => f.setPages(item, null) }] : []),
                 ]
               : []

@@ -4,6 +4,8 @@ import type { MediaItem } from "../lib/types";
 // The backend, as far as sorting, undoing and looking at the library go.
 const be = vi.hoisted(() => ({
   restoreFails: false,
+  editing: null as (() => void) | null,
+  restored: [] as [string, string][][],
   scans: [] as ((items: MediaItem[]) => void)[],
   snapshot: null as unknown,
   fingerprints: 0,
@@ -20,13 +22,19 @@ vi.mock("../lib/api", () => ({
         const primary = `/vol/_deleted/${it.primary.split("/").pop()}`;
         return { moved: [[it.primary, primary]], item: { ...it, key: primary.slice(5), primary, files: [primary], dir: "_deleted" } };
       },
-      restoreFiles: async () => {
+      restoreFiles: async (moves: [string, string][]) => {
+        be.restored.push(moves);
         if (be.restoreFails) throw new Error("a file is in the way");
       },
       scanAll: () => new Promise<MediaItem[]>((r) => be.scans.push(r)),
       snapshotLoad: async () => be.snapshot,
       snapshotSave: async (_r: string, snap: unknown) => void (be.snapshot = snap),
       tagsIndexLoad: async () => ({ auto: {}, indexed: {} }),
+      editApply: async (_r: string, _l: unknown, it: MediaItem) => {
+        be.editing?.();
+        const png = (p: string) => p.replace(/\.jpg$/, ".png");
+        return { item: { ...it, key: png(it.key), primary: png(it.primary), files: [png(it.primary)] } };
+      },
       fileFingerprint: async () => {
         be.fingerprints++;
         return "fp";
@@ -66,6 +74,8 @@ const settle = async () => {
 
 beforeEach(() => {
   be.restoreFails = false;
+  be.editing = null;
+  be.restored = [];
   be.scans = [];
   be.snapshot = null;
   be.fingerprints = 0;
@@ -90,6 +100,38 @@ describe("an edit that keeps the picture's name", () => {
     const lib = useStore.getState().library!;
     expect(lib.ratings).toEqual({ "in/a.png": 8 });
     expect(Object.keys(lib.ids!)).toEqual(["in/a.png"]);
+  });
+});
+
+describe("an edit", () => {
+  const edit = (it: MediaItem) => useStore.getState().applyEdit([it], {} as never, true, () => {});
+
+  it("that changes the name is followed by the steps before it: the rating and the moves undo", async () => {
+    useStore.getState().setRating(pic("in/a.jpg"), 7);
+    await useStore.getState().moveItem(pic("in/a.jpg"), "t1");
+    await edit(pic("Family/a.jpg"));
+    expect(useStore.getState().library!.ratings).toEqual({ "Family/a.png": 7 });
+    await useStore.getState().undo();
+    expect(be.restored).toEqual([[["/vol/in/a.png", "/vol/Family/a.png"]]]);
+    expect(useStore.getState().allItems.map((i) => i.key).sort()).toEqual(["in/a.png", "in/b.jpg"]);
+    expect(useStore.getState().library!.ratings).toEqual({ "in/a.png": 7 });
+    await useStore.getState().undo();
+    expect(useStore.getState().library!.ratings).toEqual({});
+    expect(useStore.getState().undoStack).toEqual([]);
+  });
+
+  it("that ends after its library closed changes nothing in the one open now", async () => {
+    be.editing = () => useStore.setState({ root: "/other", library: library({ ratings: { "in/a.jpg": 9 } }) });
+    expect(await edit(pic("in/a.jpg"))).toEqual([]);
+    expect(useStore.getState().library!.ratings).toEqual({ "in/a.jpg": 9 });
+    expect(useStore.getState().allItems.map((i) => i.key)).toEqual(["in/a.jpg", "in/b.jpg"]);
+  });
+
+  it("from a list goes back to that list", () => {
+    useStore.setState({ screen: "browse", viewerBack: "albums" } as never);
+    useStore.getState().openEdit([pic("in/a.jpg")]);
+    expect(useStore.getState()).toMatchObject({ screen: "viewer", viewerBack: "browse" });
+    useStore.getState().leaveEdit();
   });
 });
 
@@ -121,6 +163,13 @@ describe("keys pressed while sorting", () => {
 });
 
 describe("undo", () => {
+  it("brings an album's page back to its album, not to Sort", async () => {
+    await useStore.getState().trashItem({ ...pic("Albums/x/1.jpg"), albumKey: "Albums/x" });
+    await useStore.getState().undo();
+    expect(useStore.getState().allItems.map((i) => i.key)).toContain("Albums/x/1.jpg");
+    expect(useStore.getState().unsorted.map((i) => i.key)).toEqual(["in/a.jpg", "in/b.jpg"]);
+  });
+
   it("a step that can't be undone is said and taken off, and the one before it can still be undone", async () => {
     await useStore.getState().moveItem(pic("in/a.jpg"), "t1");
     await useStore.getState().moveItem(pic("in/b.jpg"), "t1");

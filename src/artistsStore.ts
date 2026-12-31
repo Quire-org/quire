@@ -2,7 +2,7 @@
  * The library's artists: who made its pictures. Kept with the library (in its vault when it has one):
  * each artist, the platform accounts they're linked to and what those say (an icon, a description,
  * their other pages), and the pictures given them, by key, following moves. Pictures brought in
- * through Find suggest their artist; none is given one without the user saying so.
+ * through Find are given their maker by themselves (`adopt`), who is made an artist if they aren't one.
  */
 import { debounced } from "./lib/pending";
 import { useEffect, useState } from "react";
@@ -27,6 +27,8 @@ export interface ArtistLink {
   id: string;
   account: string;
   url: string | null;
+  /** Whether the reader follows them there, as the platform last said; unset while it hasn't been asked. */
+  followed?: boolean;
 }
 
 export interface LocalArtist {
@@ -49,6 +51,8 @@ export interface LocalArtist {
   /** When the platform was last asked about them. */
   fetched: number | null;
   added: number;
+  /** The list they were put in by hand; unset, `listOf` says. */
+  list?: ArtistList;
 }
 
 export interface ArtistsDoc {
@@ -57,7 +61,11 @@ export interface ArtistsDoc {
   artists: Record<string, LocalArtist>;
   /** Item key → its artist (one: a list for older docs); `album:<album key>` → an album's (`albumArtistKey`). */
   items: Record<string, string[]>;
-  /** Suggestions turned down: "platform:id" of the platform account. */
+  /** What an album's pages were given before the album was, by page: theirs again once one leaves it. */
+  pageItems?: Record<string, string[]>;
+  /** Albums given their artist by themselves (`adopt`): taken back once other makers' pages join them. */
+  auto?: string[];
+  /** Platform accounts ("platform:id") whose artist was removed: not made one again by what comes in. */
   dismissed: string[];
   /** Their works on platforms looked for in the library, by artist: when, and which (a later look only does new ones). */
   looked?: Record<string, { at: number; works: string[] }>;
@@ -105,8 +113,8 @@ export function foundOnce(found: FoundWork[]): FoundWork[] {
   return [...by.values()];
 }
 
-/** Pictures brought in from one platform account, with no artist yet: who to make (or give them to). */
-export interface ArtistSuggestion {
+/** What came in from one platform account, with no artist yet: who to make (or give it to). */
+export interface Unclaimed {
   key: string;
   platform: string;
   authorId: string;
@@ -114,6 +122,7 @@ export interface ArtistSuggestion {
   account: string;
   /** Their page there, when the platform is another than the work's (see ItemSource's author). */
   url: string | null;
+  /** As artists are kept: a picture's key, an album's `albumArtistKey`. */
   items: string[];
   /** The library's artist linked to that account already, if one is. */
   artist: LocalArtist | null;
@@ -193,24 +202,131 @@ export function sameArtists(doc: ArtistsDoc | null, id: string): { artist: Local
   return out;
 }
 
-/** What pictures from platforms suggest: grouped by account, most pictures first. Only pictures that are here. */
-export function suggestionsFor(doc: ArtistsDoc, sources: Record<string, ItemSource>, present: Set<string> | null, albumOf: (key: string) => string | undefined = () => undefined): ArtistSuggestion[] {
-  const groups = new Map<string, ArtistSuggestion>();
-  const dismissed = new Set(doc.dismissed);
-  for (const [k, s] of Object.entries(sources)) {
-    // A page of an album given an artist (a work of several pages) is theirs already.
-    const album = albumOf(k);
-    if (!s.author?.id || doc.items[k]?.length || (album && doc.items[albumArtistKey(album)]?.length) || (present && !present.has(k))) continue;
+/** Who made a picture, by where it came from (`who`: the artist linked to that account, or the account). */
+function makers(doc: ArtistsDoc, sources: Record<string, ItemSource>) {
+  const linked = new Map<string, LocalArtist>(Object.values(doc.artists).flatMap((a) => a.links.map((l) => [`${l.platform}:${l.id}`, a])));
+  return (key: string) => {
+    const s = sources[key];
+    if (!s?.author?.id) return null;
     // On the platform they are on: the work's, or another its maker is known by.
     const platform = s.author.platform ?? s.platform;
-    const key = `${platform}:${s.author.id}`;
-    if (dismissed.has(key)) continue;
-    let g = groups.get(key);
-    if (!g) groups.set(key, (g = { key, platform, authorId: s.author.id, name: s.author.name, account: s.author.account ?? "", url: s.author.url ?? null, items: [], artist: linkedArtist(doc, platform, s.author.id) }));
-    g.items.push(k);
+    const account = `${platform}:${s.author.id}`;
+    const artist = linked.get(account) ?? null;
+    return { account, platform, author: s.author, artist, who: artist?.id ?? account };
+  };
+}
+
+/**
+ * The pictures and albums whose maker is known from the platform they came from, with no artist yet:
+ * grouped by account, most first. An album is one maker's when they made every page that says who
+ * made it, and those are at least half of it (one put together from several makers' isn't anyone's).
+ * Left out: what was said not to be theirs, and accounts whose artist was removed.
+ */
+export function unclaimed(doc: ArtistsDoc, sources: Record<string, ItemSource>, items: Pick<MediaItem, "key" | "albumKey">[]): Unclaimed[] {
+  const removed = new Set(doc.dismissed);
+  const not = new Set(doc.notTheirs ?? []);
+  const groups = new Map<string, Unclaimed>();
+  const makerOf = makers(doc, sources);
+  const claim = (m: NonNullable<ReturnType<typeof makerOf>>, key: string) => {
+    if (m.artist ? not.has(`${m.artist.id}|${key}`) : removed.has(m.account)) return;
+    let g = groups.get(m.account);
+    if (!g) groups.set(m.account, (g = { key: m.account, platform: m.platform, authorId: m.author.id, name: m.author.name, account: m.author.account ?? "", url: m.author.url ?? null, items: [], artist: m.artist }));
+    g.items.push(key);
+  };
+  const pages = new Map<string, string[]>();
+  for (const it of items) {
+    if (it.albumKey) pages.set(it.albumKey, [...(pages.get(it.albumKey) ?? []), it.key]);
+    else if (!doc.items[it.key]?.length) {
+      const m = makerOf(it.key);
+      if (m) claim(m, it.key);
+    }
+  }
+  // An album kept in two languages is one: its original says whose it is, if it does.
+  const taken = new Set<string>();
+  for (const [album, keys] of [...pages].sort(([x], [y]) => Number(originalOf(x) !== x) - Number(originalOf(y) !== y))) {
+    const key = albumArtistKey(album);
+    if (doc.items[key]?.length || taken.has(key)) continue;
+    const made = keys.map(makerOf).filter((m) => m !== null);
+    if (!made.length || made.length * 2 < keys.length || made.some((m) => m.who !== made[0].who)) continue;
+    taken.add(key);
+    claim(made[0], key);
   }
   return [...groups.values()].sort((a, b) => b.items.length - a.items.length || a.name.localeCompare(b.name));
 }
+
+/**
+ * Pages of an album given an artist each, as the album's (as whose an album's pages are is kept):
+ * when those are at least half of it and agree, and the album says no other. What a page had is
+ * remembered, and is its own again once it is out of the album (moved there and back).
+ */
+function pagesAsAlbums(doc: ArtistsDoc, items: Pick<MediaItem, "key" | "albumKey">[]): ArtistsDoc {
+  const next = { ...doc.items };
+  const pageItems = { ...doc.pageItems };
+  const albums = new Map<string, string[]>();
+  let changed = false;
+  for (const it of items) {
+    if (it.albumKey) albums.set(it.albumKey, [...(albums.get(it.albumKey) ?? []), it.key]);
+    else if (pageItems[it.key]) {
+      if (!next[it.key]?.length) next[it.key] = pageItems[it.key];
+      delete pageItems[it.key];
+      changed = true;
+    }
+  }
+  for (const [album, pages] of albums) {
+    const given = pages.filter((k) => next[k]?.length);
+    const key = albumArtistKey(album);
+    const who = new Set([...given, key].flatMap((k) => next[k] ?? []));
+    if (!given.length || given.length * 2 < pages.length || who.size !== 1) continue;
+    for (const k of given) {
+      pageItems[k] = next[k];
+      delete next[k];
+    }
+    next[key] = [...who];
+    changed = true;
+  }
+  return changed ? { ...doc, items: next, pageItems } : doc;
+}
+
+/** Albums that were given their artist by themselves, whose pages are several makers' by now: nobody's again. */
+function mixedLetGo(doc: ArtistsDoc, sources: Record<string, ItemSource>, items: Pick<MediaItem, "key" | "albumKey">[]): ArtistsDoc {
+  if (!doc.auto?.length) return doc;
+  const makerOf = makers(doc, sources);
+  const by = new Map<string, Set<string>>();
+  for (const it of items) {
+    const who = it.albumKey && makerOf(it.key)?.who;
+    if (who) by.set(it.albumKey!, (by.get(it.albumKey!) ?? new Set()).add(who));
+  }
+  // An album kept in two languages is one: it stays theirs while one of the two is one maker's.
+  const mixed = new Map<string, boolean>();
+  for (const [album, who] of by) mixed.set(albumArtistKey(album), who.size > 1 && mixed.get(albumArtistKey(album)) !== false);
+  const gone = new Set(doc.auto.filter((k) => mixed.get(k)));
+  if (!gone.size) return doc;
+  return { ...doc, items: Object.fromEntries(Object.entries(doc.items).filter(([k]) => !gone.has(k))), auto: doc.auto.filter((k) => !gone.has(k)) };
+}
+
+/** What is remembered of these albums' pages, and of how the albums were given, dropped: the reader said whose they are. */
+function saidByHand(doc: ArtistsDoc, keys: Set<string>): Pick<ArtistsDoc, "pageItems" | "auto"> {
+  const albums = [...keys].filter(isAlbumArtistKey);
+  if (!albums.length || (!doc.pageItems && !doc.auto)) return {};
+  const albumOf = new Map(useStore.getState().allItems.map((i) => [i.key, i.albumKey]));
+  const pages = Object.entries(doc.pageItems ?? {}).filter(([k]) => !(albumOf.get(k) && keys.has(albumArtistKey(albumOf.get(k)!))));
+  return { pageItems: Object.fromEntries(pages), auto: doc.auto?.filter((k) => !keys.has(k)) };
+}
+
+/**
+ * Whether they are followed, by what a platform says now. One with several sites speaks for the
+ * site shown only: not followed there says nothing of the others, so "followed" stays.
+ */
+const followedNow = (platform: string, was: boolean | undefined, says: boolean | undefined) => (was && Object.values(useFinders.getState().finders).some((f) => f.platform === platform && f.sites) ? true : says);
+
+/** Which of the two lists an artist is in: those the reader keeps, or those who only came in with what was imported. */
+export type ArtistList = "yours" | "imported";
+
+/**
+ * Yours: put there, followed on a platform they are linked on, on none, or named by hand. Else they
+ * are only known from what was brought in.
+ */
+export const listOf = (a: LocalArtist): ArtistList => a.list ?? (a.renamed || !a.links.length || a.links.some((l) => l.followed) ? "yours" : "imported");
 
 /** How many of the library's pictures each artist has (`albums`: how many albums). */
 export function countsOf(doc: ArtistsDoc | null, albums = false): Record<string, number> {
@@ -264,14 +380,27 @@ interface ArtistsState {
   refresh(id: string): Promise<void>;
   /** Their icon cut from their art (a square picture, shown round); null: their platform's again, or none. */
   setIcon(id: string, picture: Blob | null): Promise<void>;
-  /** A suggestion said yes to: its pictures given to its account's artist, made now (or, `into`, linked to one of the library's). */
-  accept(s: ArtistSuggestion, into?: string): Promise<string | null>;
-  dismiss(s: ArtistSuggestion): void;
-  /** Every one of these turned down at once. */
-  dismissAll(list: ArtistSuggestion[]): void;
+  /** These given to their account's artist, made now if there is none (and filled in from the platform). */
+  accept(s: Unclaimed): Promise<string | null>;
+  /**
+   * Everything that came in from a platform given to who made it (`unclaimed`): to the artist linked to
+   * that account, else to one made now, who are then asked about (`askAbout`). By itself, when what is
+   * in the library changes.
+   */
+  adopt(): void;
+  /**
+   * Artists not asked about yet, asked about on their platforms: filled in, and whether they are
+   * followed there. In Activity, paced; once each while the app runs.
+   */
+  askAbout(ids: string[]): Promise<void>;
+  /** Being asked about now (one round at a time). */
+  asking: boolean;
+  /** Followed on a platform, or not any more, as it says. */
+  noteFollowed(platform: string, id: string, followed: boolean): void;
+  /** Put in a list by hand (see `listOf`). */
+  setList(id: string, list: ArtistList): void;
   /** Pictures moved: their artists go with them. */
   follow(move: Mover): void;
-  /** Pictures gone for good (the trash emptied). */
   /** What is known of pictures and albums gone for good: `gone` says, of an item's or album's key, whether it is one. */
   forget(gone: (key: string) => boolean): void;
   /** A look for works running. */
@@ -312,6 +441,8 @@ const artistsSave = debounced("artists", 300, async (root) => {
 /** Between pages of an artist's works asked of their platform, and between pictures fetched from it (ms). */
 export const PACE = { list: 1000, fetch: 200 };
 const pace = (ms: number) => new Promise((r) => setTimeout(r, ms));
+/** The artists asked about while the app runs: one a platform can't tell about isn't asked for over and over. */
+const asked = new Set<string>();
 
 export const useArtists = create<ArtistsState>((set, get) => {
   /**
@@ -337,7 +468,7 @@ export const useArtists = create<ArtistsState>((set, get) => {
       change((d) => {
         const now = d.artists[id];
         if (!now) return d;
-        const links = now.links.map((l) => (l.platform === link.platform && l.id === link.id ? { ...l, account: prof.account || l.account, url: prof.url ?? l.url } : l));
+        const links = now.links.map((l) => (l.platform === link.platform && l.id === link.id ? { ...l, account: prof.account || l.account, url: prof.url ?? l.url, followed: followedNow(l.platform, l.followed, prof.followed) } : l));
         const pages = [...now.pages, ...prof.links.filter((p) => !now.pages.some((q) => addressKey(q.url) === addressKey(p.url)))];
         return { ...d, artists: { ...d.artists, [id]: { ...now, links, avatar, avatarAt, bio: now.bio || prof.bio, region: now.region || prof.region, pages } } };
       });
@@ -351,6 +482,8 @@ export const useArtists = create<ArtistsState>((set, get) => {
     set({ doc: fn(d) });
     artistsSave.schedule(get().docRoot!);
   };
+  /** Artists to ask about once those being asked about are done. */
+  let waiting: string[] = [];
   const busy = (id: string, what: string | null) => set({ busy: Object.fromEntries([...Object.entries(get().busy).filter(([k]) => k !== id), ...(what ? [[id, what]] : [])]) });
 
   let toldFor: string | null = null;
@@ -360,6 +493,7 @@ export const useArtists = create<ArtistsState>((set, get) => {
     open: null,
     busy: {},
     looking: false,
+    asking: false,
 
     async load() {
       const root = useStore.getState().root;
@@ -417,18 +551,23 @@ export const useArtists = create<ArtistsState>((set, get) => {
     remove(id) {
       const a = get().doc?.artists[id];
       const root = useStore.getState().root;
-      if (a?.avatar && root) void api.scrapbookBlobDelete(root, a.avatar).catch(() => {});
+      // (Unless the one they were joined to took their icon.)
+      const others = Object.values(get().doc?.artists ?? {}).filter((x) => x.id !== id);
+      if (a?.avatar && root && !others.some((x) => x.avatar === a.avatar)) void api.scrapbookBlobDelete(root, a.avatar).catch(() => {});
+      // Their accounts make no artist again, unless they are another's now.
+      const accounts = (a?.links ?? []).filter((l) => !others.some((x) => x.links.some((m) => m.platform === l.platform && m.id === l.id))).map((l) => `${l.platform}:${l.id}`);
       tellHome((x) => (x === id ? null : x));
       change((d) => {
         const { [id]: _gone, ...artists } = d.artists;
         void _gone;
         const items = Object.fromEntries(Object.entries(d.items).map(([k, ids]) => [k, ids.filter((x) => x !== id)] as const).filter(([, ids]) => ids.length));
+        const pageItems = Object.fromEntries(Object.entries(d.pageItems ?? {}).filter(([, ids]) => !ids.includes(id)));
         const { [id]: _looked, ...looked } = d.looked ?? {};
         void _looked;
         // What was said of them goes too: found ones turned down, and pairs said not to be the same.
         const notTheirs = (d.notTheirs ?? []).filter((n) => !n.startsWith(`${id}|`));
         const notSame = (d.notSame ?? []).filter((n) => !n.split("|").includes(id));
-        return { ...d, artists, items, looked, found: (d.found ?? []).filter((f) => f.artist !== id), notTheirs, notSame };
+        return { ...d, artists, items, pageItems, auto: d.auto?.filter((k) => items[k]), dismissed: [...new Set([...d.dismissed, ...accounts])], looked, found: (d.found ?? []).filter((f) => f.artist !== id), notTheirs, notSame };
       });
       if (get().open === id) set({ open: null });
       // Their banner's stickers, unless the one they were joined to took it.
@@ -442,9 +581,14 @@ export const useArtists = create<ArtistsState>((set, get) => {
       const links = [...d.artists[into].links, ...d.artists[from].links.filter((l) => !d.artists[into].links.some((m) => m.platform === l.platform && m.id === l.id))];
       const pages = [...d.artists[into].pages, ...d.artists[from].pages.filter((p) => !d.artists[into].pages.some((q) => addressKey(q.url) === addressKey(p.url)))];
       // Their banner goes with them, unless the one they are has their own.
-      const banner = d.artists[into].banner ?? d.artists[from].banner;
+      const { [from]: gone, [into]: kept } = d.artists;
+      const banner = kept.banner ?? gone.banner;
+      // What the one they are lacks comes from them: an icon, a description, where they are.
+      const icon = !kept.avatar && gone.avatar ? { avatar: gone.avatar, avatarAt: gone.avatarAt, avatarChosen: gone.avatarChosen } : {};
+      // One of yours joined to one who only came in is yours, whichever is kept.
+      const list = listOf(gone) === "yours" || listOf(kept) === "yours" ? "yours" : kept.list;
       tellHome((x) => (x === from ? into : x));
-      change((doc) => ({ ...doc, artists: { ...doc.artists, [into]: { ...doc.artists[into], links, pages, ...(banner ? { banner } : {}) } }, items: Object.fromEntries(Object.entries(doc.items).map(([k, ids]) => [k, [...new Set(ids.map((x) => (x === from ? into : x)))]])), found: (doc.found ?? []).map((f) => (f.artist === from ? { ...f, artist: into } : f)), ...moveSaid(doc, from, into) }));
+      change((doc) => ({ ...doc, artists: { ...doc.artists, [into]: { ...doc.artists[into], links, pages, ...icon, bio: kept.bio || gone.bio, fetched: kept.fetched ?? gone.fetched, region: kept.region || gone.region, ...(banner ? { banner } : {}), ...(list ? { list } : {}) } }, items: Object.fromEntries(Object.entries(doc.items).map(([k, ids]) => [k, [...new Set(ids.map((x) => (x === from ? into : x)))]])), pageItems: Object.fromEntries(Object.entries(doc.pageItems ?? {}).map(([k, ids]) => [k, ids.map((x) => (x === from ? into : x))])), found: (doc.found ?? []).map((f) => (f.artist === from ? { ...f, artist: into } : f)), ...moveSaid(doc, from, into) }));
       get().remove(from);
       if (get().open === from) set({ open: into });
     },
@@ -458,8 +602,11 @@ export const useArtists = create<ArtistsState>((set, get) => {
         if (!d.artists[id]) return d;
         // One artist a picture: this one in place of any other.
         const items = { ...d.items };
-        for (const k of keys) items[keptKey(k)] = [id];
-        return { ...d, items };
+        const theirs = new Set(keys.map(keptKey));
+        for (const k of theirs) items[k] = [id];
+        // Said to be theirs: no longer said not to be.
+        const notTheirs = d.notTheirs?.filter((n) => !(n.startsWith(`${id}|`) && theirs.has(n.slice(id.length + 1))));
+        return { ...d, items, ...saidByHand(d, theirs), ...(notTheirs ? { notTheirs } : {}) };
       });
     },
 
@@ -471,7 +618,8 @@ export const useArtists = create<ArtistsState>((set, get) => {
           if (left.length) items[k] = left;
           else delete items[k];
         }
-        return { ...d, items };
+        // Remembered, so what came in from their account isn't given them again.
+        return { ...d, items, ...saidByHand(d, new Set(keys.map(keptKey))), notTheirs: [...new Set([...(d.notTheirs ?? []), ...keys.map((k) => `${id}|${keptKey(k)}`)])] };
       });
     },
 
@@ -508,6 +656,8 @@ export const useArtists = create<ArtistsState>((set, get) => {
       if (other && other.id !== id) throw new Error(`That account is ${other.name}'s already.`);
       const first = !get().doc?.artists[id]?.links.length;
       change((d) => (d.artists[id] ? { ...d, artists: { ...d.artists, [id]: { ...d.artists[id], links: [...d.artists[id].links.filter((l) => !(l.platform === link.platform && l.id === link.id)), link] } } } : d));
+      // What came in from there is theirs now.
+      get().adopt();
       // Their only platform: filled in from it in full; another one: only with what they lack.
       if (first) await get().refresh(id);
       else await fillFrom(id, link);
@@ -538,7 +688,7 @@ export const useArtists = create<ArtistsState>((set, get) => {
         change((d) => {
           const now = d.artists[id];
           if (!now) return d;
-          const links = now.links.map((l) => (l.platform === link.platform && l.id === link.id ? { ...l, account: prof.account || l.account, url: prof.url ?? l.url } : l));
+          const links = now.links.map((l) => (l.platform === link.platform && l.id === link.id ? { ...l, account: prof.account || l.account, url: prof.url ?? l.url, followed: followedNow(l.platform, l.followed, prof.followed) } : l));
           return { ...d, artists: { ...d.artists, [id]: { ...now, name: now.renamed || !prof.name ? now.name : prof.name, links, avatar, avatarAt, bio: prof.bio, region: prof.region, pages: prof.links, fetched: Date.now() } } };
         });
       } finally {
@@ -562,18 +712,14 @@ export const useArtists = create<ArtistsState>((set, get) => {
       change((d) => (d.artists[id] ? { ...d, artists: { ...d.artists, [id]: { ...d.artists[id], avatar: null, avatarAt: Date.now() } } } : d));
     },
 
-    async accept(s, into) {
+    async accept(s) {
       await get().load();
-      const link = { platform: s.platform, id: s.authorId, account: s.account, url: s.url };
-      if (into) await get().linkTo(into, link);
-      const id = into ?? s.artist?.id ?? get().create(s.name || s.account || s.authorId, link);
+      const id = s.artist?.id ?? get().create(s.name || s.account || s.authorId, { platform: s.platform, id: s.authorId, account: s.account, url: s.url });
       if (!id) return null;
-      // An album's pages (a work of several pages): the album is theirs.
-      const byKey = new Map(useStore.getState().allItems.map((i) => [i.key, i]));
-      get().assign([...new Set(s.items.map((k) => { const it = byKey.get(k); return it ? artistKeyOf(it) : k; }))], id);
+      get().assign(s.items, id);
       // A new artist is filled in from the platform, when a plugin offers it: their icon, description
       // and pages; a page in common with an artist from another platform says they may be one.
-      if (!s.artist && !into && Object.values(useFinders.getState().finders).some((f) => f.platform === s.platform))
+      if (!s.artist && Object.values(useFinders.getState().finders).some((f) => f.platform === s.platform))
         void get()
           .refresh(id)
           .then(() => {
@@ -584,12 +730,82 @@ export const useArtists = create<ArtistsState>((set, get) => {
       return id;
     },
 
-    dismiss(s) {
-      get().dismissAll([s]);
+    adopt() {
+      const { root, allItems, allLoaded, library } = useStore.getState();
+      const doc = get().doc;
+      if (!doc || !root || get().docRoot !== root || !allLoaded || !library) return;
+      const tidy = mixedLetGo(pagesAsAlbums(doc, allItems), library.sources ?? {}, allItems);
+      const found = unclaimed(tidy, library.sources ?? {}, allItems);
+      if (tidy === doc && !found.length) return;
+      if (tidy !== doc) change(() => tidy);
+      const made: string[] = [];
+      for (const s of found) {
+        const id = s.artist?.id ?? get().create(s.name || s.account || s.authorId, { platform: s.platform, id: s.authorId, account: s.account, url: s.url });
+        if (!id) continue;
+        get().assign(s.items, id);
+        if (!s.artist) made.push(id);
+      }
+      const albums = found.flatMap((s) => s.items).filter(isAlbumArtistKey);
+      if (albums.length) change((d) => ({ ...d, auto: [...new Set([...(d.auto ?? []), ...albums])] }));
+      if (made.length) void get().askAbout(made);
     },
 
-    dismissAll(list) {
-      change((d) => ({ ...d, dismissed: [...new Set([...d.dismissed, ...list.map((s) => s.key)])] }));
+    async askAbout(ids) {
+      const { root } = useStore.getState();
+      const finders = Object.values(useFinders.getState().finders);
+      /** Their platforms still to be asked: those whose plugin is on and that may be gone online to. */
+      const open = (a: LocalArtist) =>
+        a.links.flatMap((l, i) => {
+          const fill = i === 0 && !a.fetched;
+          const f = fill || l.followed === undefined ? finders.find((x) => x.platform === l.platform) : undefined;
+          return f && mayGoOnline(f.pluginId) ? [{ l, f, fill }] : [];
+        });
+      const list = ids.filter((id) => !asked.has(id) && get().doc?.artists[id] && open(get().doc!.artists[id]).length);
+      if (!root || !list.length) return;
+      if (get().asking) return void waiting.push(...list);
+      set({ asking: true });
+      const { job, gate } = steppedJob({ title: `Asking about ${list.length === 1 ? get().doc!.artists[list[0]].name : `${list.length} artists`} on their platforms`, source: "Artists", total: list.length });
+      let failed = 0;
+      try {
+        for (const [i, id] of list.entries()) {
+          if (!(await gate.pass()) || useStore.getState().root !== root) break;
+          const a = get().doc?.artists[id];
+          if (!a) continue;
+          job.update({ done: i, detail: a.name });
+          asked.add(id);
+          try {
+            for (const { l, f, fill } of open(a)) {
+              if (fill) await get().refresh(id);
+              else get().noteFollowed(l.platform, l.id, (await finder.artist(f.pluginId, { id: l.id })).followed);
+              await pace(PACE.list);
+            }
+            failed = 0;
+          } catch (e) {
+            // One gone from their platform is passed over; several in a row is the platform not answering.
+            if (++failed < 3) continue;
+            useStore.getState().toast(`Asking about artists stopped: ${String(e).replace(/^Error: /, "")}`, "warn");
+            break;
+          }
+        }
+      } finally {
+        job.finish();
+        set({ asking: false });
+        const next = waiting;
+        waiting = [];
+        if (next.length && !gate.stopped) void get().askAbout(next);
+      }
+    },
+
+    noteFollowed(platform, id, followed) {
+      const a = linkedArtist(get().doc, platform, id);
+      const is = (l: ArtistLink) => l.platform === platform && l.id === id;
+      const now = followedNow(platform, a?.links.find(is)?.followed, followed);
+      if (!a || a.links.find(is)?.followed === now) return;
+      change((d) => ({ ...d, artists: { ...d.artists, [a.id]: { ...d.artists[a.id], links: d.artists[a.id].links.map((l) => (is(l) ? { ...l, followed: now } : l)) } } }));
+    },
+
+    setList(id, list) {
+      change((d) => (d.artists[id] ? { ...d, artists: { ...d.artists, [id]: { ...d.artists[id], list } } } : d));
     },
 
     follow(move) {
@@ -604,14 +820,18 @@ export const useArtists = create<ArtistsState>((set, get) => {
         },
         { made: move.made },
       );
-      const items = rekeyRecord(d.items, moveKey, (here, moved) => [...new Set([...moved, ...here])]);
+      const items = rekeyRecord(d.items, moveKey, (here, moved) => (moved.length ? moved : here));
+      const pageItems = d.pageItems && rekeyRecord(d.pageItems, moveKey);
+      const auto = d.auto?.some((k) => moveKey(k) != null) ? d.auto.map((k) => moveKey(k) ?? k) : null;
       const foundMoved = (d.found ?? []).some((f) => moveKey(f.key) != null || move(f.item) != null);
       // "Not theirs" ("<artist>|<picture>") goes with the picture, so a match turned down isn't offered again.
       const noMoved = (d.notTheirs ?? []).some((n) => moveKey(n.slice(n.indexOf("|") + 1)) != null);
-      if (items || foundMoved || noMoved)
+      if (items || pageItems || auto || foundMoved || noMoved)
         change((doc) => ({
           ...doc,
           items: items ?? doc.items,
+          ...(pageItems ? { pageItems } : {}),
+          ...(auto ? { auto } : {}),
           found: (doc.found ?? []).map((f) => ({ ...f, key: moveKey(f.key) ?? f.key, item: move(f.item) ?? f.item })),
           ...(noMoved ? { notTheirs: (doc.notTheirs ?? []).map((n) => { const at = n.indexOf("|"); const to = moveKey(n.slice(at + 1)); return to == null ? n : `${n.slice(0, at)}|${to}`; }) } : {}),
         }));
@@ -621,8 +841,8 @@ export const useArtists = create<ArtistsState>((set, get) => {
       const d = get().doc;
       const key = (k: string) => (isAlbumArtistKey(k) ? k.slice("album:".length) : k);
       const noGone = (n: string) => gone(key(n.slice(n.indexOf("|") + 1)));
-      if (!d || (!Object.keys(d.items).some((k) => gone(key(k))) && !(d.found ?? []).some((f) => gone(f.item)) && !(d.notTheirs ?? []).some(noGone))) return;
-      change((doc) => ({ ...doc, items: Object.fromEntries(Object.entries(doc.items).filter(([k]) => !gone(key(k)))), found: (doc.found ?? []).filter((f) => !gone(f.item)), notTheirs: (doc.notTheirs ?? []).filter((n) => !noGone(n)) }));
+      if (!d || (![...Object.keys(d.items), ...Object.keys(d.pageItems ?? {})].some((k) => gone(key(k))) && !(d.found ?? []).some((f) => gone(f.item)) && !(d.notTheirs ?? []).some(noGone))) return;
+      change((doc) => ({ ...doc, items: Object.fromEntries(Object.entries(doc.items).filter(([k]) => !gone(key(k)))), ...(doc.pageItems ? { pageItems: Object.fromEntries(Object.entries(doc.pageItems).filter(([k]) => !gone(k))) } : {}), ...(doc.auto ? { auto: doc.auto.filter((k) => !gone(key(k))) } : {}), found: (doc.found ?? []).filter((f) => !gone(f.item)), notTheirs: (doc.notTheirs ?? []).filter((n) => !noGone(n)) }));
     },
 
     async lookForWorks(ids) {
@@ -824,7 +1044,18 @@ useStore.subscribe((st, prev) => {
     return;
   }
   if (st.library?.albumTranslations !== prev.library?.albumTranslations) useArtists.getState().joinVersions();
+  if (st.allItems !== prev.allItems || st.library?.sources !== prev.library?.sources) adoptSoon();
 });
+useArtists.subscribe((st, prev) => {
+  if (st.docRoot !== prev.docRoot) adoptSoon();
+});
+
+/** What came in is given to its makers a moment after the library's list or its sources change, once for many changes. */
+let adopting: ReturnType<typeof setTimeout> | null = null;
+function adoptSoon() {
+  if (adopting) clearTimeout(adopting);
+  adopting = setTimeout(() => ((adopting = null), useArtists.getState().adopt()), 300);
+}
 
 // A picture's artists go with it, and let go of it when it is gone for good.
 onLibrary({

@@ -167,7 +167,6 @@ export function versionHints(): VersionHint[] {
   });
 }
 
-/** The items that are versions linked to their pictures, by what they are called, as hints for their badge. */
 let looking = false;
 
 /**
@@ -189,7 +188,11 @@ export async function lookAt(items: MediaItem[], what: { title: string; source: 
   if (!todo.length && !uncoloured(items, cache).length) return true;
   looking = true;
   const bump = () => useDupes.setState({ looked: useDupes.getState().looked + 1 });
-  const save = () => api.saveCache(root, { version: CACHE_VERSION, sigs: cache, ignored: useDupes.getState().ignored, matched: useDupes.getState().matched }).catch(() => {});
+  // Not once the library closed (its cache is let go of then, and what was ignored in it): that would be saved over what it has.
+  const save = async () => {
+    const { cache: now, ignored, matched } = useDupes.getState();
+    if (now === cache) await api.saveCache(root, { version: CACHE_VERSION, sigs: cache, ignored, matched }).catch(() => {});
+  };
   /** `work` done on each of `list`, a job of its own; true when it got through all of them. */
   const run = async (list: MediaItem[], work: (item: MediaItem, cache: SigCache) => Promise<void>, title: string) => {
     if (!list.length) return true;
@@ -255,6 +258,7 @@ async function colourItem(item: MediaItem, cache: SigCache): Promise<void> {
   c.image = { ...c.image, colour };
 }
 
+/** The items that are versions linked to their pictures, by what they are called, as hints for their badge. */
 export function linkedHints(links: Record<string, VersionLink>, cache: SigCache): VersionHint[] {
   if (!Object.keys(links).length) return [];
   const byNote = new Map<string, string[]>();
@@ -743,8 +747,8 @@ export const useDupes = create<DupesState>((set, get) => ({
       job.finish();
       if (sameSig(underWay, sig)) underWay = null;
     }
-    // Shown if these are still the files wanted (not stopped, nothing changed, no scan started).
-    if (!sameSig(wanted, sig) || get().running) return;
+    // Shown if these are still the files wanted (not stopped, nothing changed, no scan started, the library still open).
+    if (!sameSig(wanted, sig) || get().running || get().cache !== cache) return;
     set({ matched: toMatched(sig, groups) });
     done(groups);
     void api.saveCache(cacheRoot, { version: CACHE_VERSION, sigs: get().cache, ignored: get().ignored, matched: get().matched }).catch(() => {});
@@ -874,7 +878,7 @@ export const useDupes = create<DupesState>((set, get) => ({
       let lastSave = Date.now();
       // Saved only into the library it set out on: another opened since gets nothing of this one.
       const persist = async () => {
-        if (!dirty || useStore.getState().root !== root) return;
+        if (!dirty || get().cache !== cache) return;
         dirty = 0;
         lastSave = Date.now();
         await api.saveCache(root, { version: CACHE_VERSION, sigs: cache, ignored: get().ignored, matched: get().matched }).catch(() => {});
@@ -1026,9 +1030,15 @@ export const useDupes = create<DupesState>((set, get) => ({
       gen++; // a live match still running must not overwrite the final answer
       // Another library opened meanwhile (the scan was stopped as it did): nothing of this one shown
       // or saved there.
-      if (useStore.getState().root !== root) return;
+      const left = () => {
+        if (get().cache === cache) return false;
+        set({ progress: { stage: "idle", done: 0, total: 0, eta: null } });
+        return true;
+      };
+      if (left()) return;
       const finalEntries = alive(entries);
       const found = await matchGroups(finalEntries, matchOpts(sensitivity), (f) => set({ progress: { stage: "matching", done: Math.round(f * 100), total: 100, eta: null } }));
+      if (left()) return;
       const groups = inScopeNow(withoutIgnored(found, get().ignored, (k) => cache[k]?.fp));
       // Kept, so opening the screen again (or the app) shows these without matching again.
       if (!cancelled()) {
@@ -1068,6 +1078,7 @@ useStore.subscribe((s, p) => {
   if (s.root === p.root) return;
   const d = useDupes.getState();
   if (d.running) d.cancel();
+  wanted = null;
   useDupes.setState({ groups: [], entries: [], candidates: [], estimate: emptyEstimate, scanned: 0, cache: {}, cacheRoot: null, ignored: [], matched: null, matchingCache: null });
 });
 

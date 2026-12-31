@@ -376,7 +376,7 @@ mod document_safety_tests {
     use crate::files::restore;
     use crate::tagging::{read_tags, tag_index_lock};
     use crate::unlocks::{By, What};
-    use crate::vaultcmds::{catch_up, change_passphrase, free_place, new_recovery_code, remove_vault, settle, unlocked, Encrypted, Proof, VaultJob};
+    use crate::vaultcmds::{back_from_idle, catch_up, change_passphrase, free_place, new_recovery_code, open_goes_idle, remove_vault, settle, unlocked, Encrypted, Proof, VaultJob};
 
     fn tmp(name: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("ms-docsafety-{name}-{}", std::process::id()));
@@ -500,19 +500,26 @@ mod document_safety_tests {
         let root = tmp("settle");
         let vs: VaultLock = RwLock::new(Some(Vault::create(&root, "a long enough passphrase").unwrap()));
         let mut batch = vec![];
-        for name in ["kept.jpg", "lost.jpg"] {
+        for name in ["kept.jpg", "lost.jpg", "changed.jpg", "moved.jpg"] {
             let path = root.join(name);
             fs::write(&path, name.as_bytes()).unwrap();
+            let stamp = crate::vaultcmds::stamp_of(&path);
             let g = vs.read().unwrap();
             let v = g.as_ref().unwrap();
             let sealed = v.seal(&path).unwrap();
-            v.note_pending(sealed.id()).unwrap();
-            batch.push(Encrypted { sealed, rel: name.into(), path, size: 8 });
+            batch.push(Encrypted { sealed, rel: name.into(), path, size: 8, stamp });
         }
         // Swept away before it was named (the vault opened a second time, say).
         let lost = batch[1].sealed.id().to_string();
         fs::remove_file(vs.read().unwrap().as_ref().unwrap().object_path(&lost)).unwrap();
-        let e = settle(&vs, &root, &mut batch).unwrap_err();
+        // Written to, or moved, after it was read: it stays, and what was encrypted of it goes.
+        fs::write(root.join("changed.jpg"), b"longer than it was").unwrap();
+        fs::rename(root.join("moved.jpg"), root.join("elsewhere.jpg")).unwrap();
+        let mut left = Vec::new();
+        let e = settle(&vs, &root, &mut batch, &mut left).unwrap_err();
+        assert_eq!(left, ["changed.jpg", "moved.jpg"]);
+        assert!(root.join("changed.jpg").is_file() && root.join("elsewhere.jpg").is_file());
+        assert_eq!(vs.read().unwrap().as_ref().unwrap().entries().len(), 1);
         assert!(e.contains("went missing"), "{e}");
         assert!(!root.join("kept.jpg").exists() && root.join("lost.jpg").is_file(), "only the original whose copy is there goes");
         let g = vs.read().unwrap();
@@ -531,7 +538,6 @@ mod document_safety_tests {
             let g = vs.read().unwrap();
             let v = g.as_ref().unwrap();
             let s = v.keys().seal_stream(&mut &b"waiting"[..], 1).unwrap();
-            v.note_pending(s.id()).unwrap();
             v.object_path(s.id())
         };
         let encrypting = VaultJob::Encrypt.start(&root).unwrap();
@@ -576,6 +582,55 @@ mod document_safety_tests {
         assert!(Vault::unlock_with_recovery(&root, &code).is_err() && Vault::unlock_with_recovery(&root, &fresh).is_ok());
         let seen: Vec<_> = log().iter().map(|e| (e.what, e.by)).collect();
         assert_eq!(seen, [(What::RecoveryCode, By::Recovery), (What::Passphrase, By::Recovery), (What::Unlock, By::Recovery), (What::Passphrase, By::Recovery)]);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // One test for all of it: what is idle is the whole app's, and tests run beside each other.
+    #[test]
+    fn an_idle_vault_works_on_and_opens_only_to_its_owner() {
+        use crate::idle;
+        let root = tmp("vault-idle");
+        let pass = "a long enough passphrase";
+        let v = Vault::create(&root, pass).unwrap();
+        let code = v.set_recovery_code().unwrap();
+        let vs: VaultLock = RwLock::new(Some(v));
+        assert!(idle::may("main", "vault_export") && idle::may("board-1", "scrapbook_load") && !idle::shut_out("board-1"));
+        assert!(!back_from_idle(&vs, &root, |_| panic!("not idle")).unwrap(), "unlocked as any other");
+
+        unlocked(&vs, &root, By::Recovery);
+        open_goes_idle(&vs).unwrap();
+        assert!(change_passphrase(&vs, Proof::Recovered, "second passphrase").is_err(), "a recovery unlock before it no longer counts");
+        // The page that went idle works on, but takes nothing out; a board's window gets nothing.
+        assert!(idle::may("main", "import_files") && idle::may("main", "save_library") && !idle::shut_out("main") && !idle::hidden(&root));
+        assert!(!idle::may("main", "vault_export") && !idle::may("main", "vault_change_passphrase"));
+        assert!(!idle::may("board-1", "scrapbook_load") && !idle::may("board-1", "vault_status") && idle::shut_out("board-1"));
+
+        // What runs goes on writing into the vault, an Encrypt too, and through it all it opens again.
+        let encrypting = VaultJob::Encrypt.start(&root).unwrap();
+        with_ctx(&vs, &root, |ctx| ctx.save_meta("tags", "{}")).unwrap();
+        assert!(back_from_idle(&vs, &root, |v| v.check_passphrase("not the passphrase", crate::vault::WRONG_PASSPHRASE)).is_err());
+        assert!(idle::is(&root), "a wrong passphrase leaves it idle");
+        assert!(back_from_idle(&vs, &root, |v| v.check_recovery_code(&code, crate::vault::WRONG_CODE)).unwrap());
+        assert!(!idle::is(&root) && idle::may("main", "vault_export"));
+        drop(encrypting);
+
+        // The page loaded again: locked to it, but for unlocking and what runs.
+        open_goes_idle(&vs).unwrap();
+        idle::page_loads();
+        assert!(idle::hidden(&root) && idle::shut_out("main"));
+        assert!(!idle::may("main", "load_library") && !idle::may("main", "scan_all") && !idle::may("main", "vault_unlocks"));
+        assert!(idle::may("main", "vault_status") && idle::may("main", "vault_unlock") && idle::may("main", "job_list"));
+        assert!(back_from_idle(&vs, &tmp("vault-idle-other"), |_| Ok(())).is_err(), "no other vault takes its place");
+        assert!(back_from_idle(&vs, &root, |v| v.check_passphrase(pass, crate::vault::WRONG_PASSPHRASE)).unwrap());
+        assert!(idle::may("main", "load_library") && !idle::hidden(&root));
+
+        // Locked while idle (what ran is done): unlocked as any other after.
+        open_goes_idle(&vs).unwrap();
+        *vs.write().unwrap() = None;
+        idle::end(&root);
+        assert!(!idle::is(&root) && vs.read().unwrap().is_none());
+        assert!(!back_from_idle(&vs, &root, |_| panic!("not open")).unwrap());
+        assert!(open_goes_idle(&vs).is_err());
         let _ = fs::remove_dir_all(&root);
     }
 

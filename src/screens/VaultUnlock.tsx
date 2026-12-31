@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { useStore } from "../store";
+import { slashed } from "../lib/moves";
 import { Modal } from "../components/Modal";
 import { IS_MOBILE } from "../lib/platform";
 import { Fingerprint, Key, LockKey } from "@phosphor-icons/react";
@@ -41,7 +42,7 @@ export function VaultUnlock() {
   return (
     <Modal title="Locked folder" onClose={() => s.set({ pendingRoot: null, vault: null })}>
       <p className="dim small">
-        <LockKey /> <span className="mono">{root.split("/").filter(Boolean).slice(-2).join("/")}</span> is encrypted.
+        <LockKey /> <span className="mono">{slashed(root).split("/").filter(Boolean).slice(-2).join("/")}</span> is encrypted.
       </p>
       {quick && (
         <button className="btn primary" disabled={busy} onClick={() => void quickUnlock()}>

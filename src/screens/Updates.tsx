@@ -2,7 +2,7 @@ import { useEffect } from "react";
 import { useStore } from "../store";
 import { OptionRow } from "../components/OptionRow";
 import { pluginUpdates, useUpdates } from "../lib/updates";
-import { useJobs } from "../lib/jobs";
+import { useActivity } from "../lib/activity";
 import { usePlugins } from "../plugins/store";
 import { formatAgo } from "../lib/format";
 
@@ -15,7 +15,7 @@ export function Updates() {
   const u = useUpdates();
   const updates = usePlugins((p) => p.updates);
   const plugins = usePlugins((p) => p.list);
-  const running = useJobs((j) => j.jobs.length);
+  const running = useActivity().length;
   useEffect(() => void useUpdates.getState().loadBuild(), []);
 
   const found = pluginUpdates(updates);

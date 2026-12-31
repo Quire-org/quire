@@ -106,6 +106,8 @@ export const api = {
   vaultUnlock: (root: string, passphrase: string) => invoke<number>("vault_unlock", { root, passphrase }),
   vaultUnlockRecovery: (root: string, code: string) => invoke<number>("vault_unlock_recovery", { root, code }),
   vaultLock: () => invoke<void>("vault_lock"),
+  /** The open vault shut to all but what runs, until it is unlocked again (src/idle.ts). */
+  vaultIdle: () => invoke<void>("vault_idle"),
   vaultUnlockQuick: (root: string) => invoke<number>("vault_unlock_quick", { root }),
   vaultRemember: () => invoke<void>("vault_remember"),
   vaultForget: (root: string) => invoke<void>("vault_forget", { root }),
@@ -209,10 +211,22 @@ export const api = {
   pluginLoginClose: (id: string) => invoke<void>("plugin_login_close", { id }),
   /** An image for Find, fetched with the headers its platform wants. */
   findImage: (id: string, url: string, headers: Record<string, string>) => invoke<ArrayBuffer>("find_image", { id, url, headers }),
+  /** An animation's frames to play in Find, packed in one piece (see `unpackFrames`), as an Activity job that also ends when `gone` says. */
+  findFrames: (id: string, url: string, files: string[], headers: Record<string, string>, title: string, gone?: AbortSignal) => {
+    const { job, id: jobId } = backendJob({ title: `Loading ${title}`, source: "Find", total: { unknown: "The platform doesn't always say how large it is" } });
+    const ch = new Channel<number>();
+    ch.onmessage = (bytes) => job.update({ detail: formatMB(bytes) });
+    const stop = () => void invoke("job_stop", { id: jobId }).catch(() => {});
+    gone?.addEventListener("abort", stop);
+    return invoke<ArrayBuffer>("find_frames", { id, url, files, headers, job: jobId, onProgress: ch }).finally(() => {
+      gone?.removeEventListener("abort", stop);
+      job.finish();
+    });
+  },
   /** Picks downloaded for Import, as an Activity job: per pick, its files (in this computer's cache) or what went wrong. */
   findDownload: (id: string, platform: string, works: FindDownload[], headers: Record<string, string>) => {
     const files = works.reduce((n, w) => n + w.files.length + (w.animation ? 1 : 0), 0);
-    const { job, id: jobId } = backendJob({ title: `Downloading ${works.length} from ${platform}`, source: "Find", total: files, ...(works.some((w) => w.animation) ? childPause() : {}) });
+    const { job, id: jobId } = backendJob({ title: `Downloading ${works.length} from ${platform}`, source: "Find", total: files });
     const ch = new Channel<{ done: number; total: number; bytes: number; current: string }>();
     ch.onmessage = (p) => job.update({ done: p.done, total: p.total, detail: formatMB(p.bytes), items: p.current ? [{ key: `find:${p.current}`, name: p.current }] : [] });
     return invoke<{ key: string; files: string[]; error: string | null }[]>("find_download", { id, works, headers, job: jobId, onProgress: ch }).finally(job.finish);
@@ -242,6 +256,8 @@ export const api = {
   facesLike: (root: string, labels: { assigned: [number, string, boolean][]; no: number[]; not: [number, string][] }, faces: number[]) => invoke<FacesSorted["matches"]>("faces_like", { root, labels, faces }),
   facesRename: (root: string, pairs: [string, string][]) => invoke<void>("faces_rename", { root, pairs }),
   facesForget: (root: string, prefix: string) => invoke<void>("faces_forget", { root, prefix }),
+  /** Faces that are another one found twice: they go (lib/faceTwins `doubled`). */
+  facesDrop: (root: string, faces: number[]) => invoke<void>("faces_drop", { root, faces }),
   /** People: who they are and which faces are whose, kept with the library. */
   peopleLoad: (root: string) => invoke<unknown>("people_load", { root }),
   peopleSave: (root: string, data: unknown) => invoke<void>("people_save", { root, data }),
