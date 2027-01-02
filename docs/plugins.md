@@ -61,7 +61,7 @@ Plugins are added by pasting a GitHub link or a folder path in Settings → Plug
 | `find` | Adding a platform to Find (below). |
 | `sites` | Asking the reader to allow sites they add (a platform of the reader's own sites, below): each one, when allowed, is the plugin's to contact with its subdomains (`network:*.<site>`) and to open in a window of its own (`login:*.<site>`). They are the library's: kept with it (in its vault when it has one), never on this computer, and another library has its own. Settings → Plugins lists the open library's, to remove. |
 
-Encrypted folders are off limits to every plugin until the user turns on "Allow on encrypted folders" for it. Until then, media calls fail while an encrypted folder is unlocked. Plugin storage and settings are not encrypted.
+Encrypted folders are off limits to every plugin until the user turns on "Allow on encrypted folders" for it. A plugin with the same id installed from another repository or folder starts without it. Until then, media calls fail while an encrypted folder is unlocked. Plugin storage and settings are not encrypted.
 
 When an update asks for more permissions, the user is asked again. If they decline, the update is not installed.
 
@@ -166,7 +166,7 @@ Find searches and browses platforms, one plugin each (each a tab of its own in t
 | `list` | `{ section, query, option, author, tag, cursor, site }` | `{ items, next, title, total }`: `site`, for a platform of several sites, asks for one of them other than the one shown (a saved search of it, checked for what is new); `next` comes back as `cursor` for the next page; `total`, how many there are in all when the platform says (shown in place of a count of the ones loaded); `tag`, on an artist's page, only their works with it. A search's `query` is its terms separated by spaces, each one needed, and a word starting with `-` left out (`flower -sketch`), as the search box's chips make it. A section of `kind: "artists"` answers `artists` in place of `items`; an artist's page (`section: "artist"`) may add `artist`, who they are |
 | `related` | `{ id, cursor }` | `{ items, next }`: works like this one, shown under it when looking closer |
 | `artist` | `{ id }` or `{ url }` (the address of their page), and `site` for a platform of several sites (that site's, not the one shown) | an artist in full, with `bio`, `region` and `links: [{ label, url }]` (their other pages), for the library's Artists: its icon is downloaded and kept with the library |
-| `work` | `{ id }` | `{ item, pages: [{ preview }], caption }`, for looking closer |
+| `work` | `{ id }` | `{ item, pages: [{ preview }], caption, followed }`, for looking closer; `followed`, whether the reader follows its artist, where the platform says so with the work (left out, Find asks `artist`) |
 | `files` | `{ id }` | `{ source, folder, files: [{ url, name }] }`, or `animation: { zip, name, frames: [{ file, delay }] }` in place of `files` (`delay` in milliseconds). Asked when a pick is imported, and when an animation is looked at closer, to play it (a zip of up to 100 MB) |
 | `suggest` | `{ query }` | `[{ value, label }]` as the reader types |
 | `artistTags` | `{ id }` | `[{ name, translated, count }]`: the artist's tags, most used first, shown on their page to pick one |

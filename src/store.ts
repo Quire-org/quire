@@ -417,11 +417,12 @@ export async function moveIntoBucket(items: MediaItem[], targetId: string): Prom
   if (!todo.length) return 0;
   if (todo.length === 1) return (await s.moveItem(todo[0], targetId)) ? 1 : 0;
   const { job, gate } = steppedJob({ title: `Into ${target.name}`, source: "Buckets", total: todo.length });
+  const batch = uid();
   let n = 0;
   try {
     for (const it of todo) {
       if (!(await gate.pass())) break;
-      if (await useStore.getState().moveItem(it, targetId, true)) n++;
+      if (await useStore.getState().moveItem(it, targetId, true, batch)) n++;
       job.update({ done: n, items: [{ key: it.key, name: it.name }] });
     }
   } finally {
@@ -491,6 +492,17 @@ function noteDriveKind(root: string) {
       }
     })
     .catch(() => {});
+}
+
+/** The recent list emptied. The folders themselves, and what is kept in them, stay as they are. */
+export function clearRecent() {
+  useStore.setState({ recentRoots: [], recentKinds: {} });
+  try {
+    localStorage.removeItem(RECENT_KEY);
+    localStorage.removeItem(RECENT_KINDS_KEY);
+  } catch {
+    /* ignore */
+  }
 }
 
 const itemOrder = (a: MediaItem, b: MediaItem) => plainCompare(a.dir, b.dir) || naturalCompare(a.name, b.name);
@@ -2115,6 +2127,7 @@ export const useStore = create<Store>((set, get) => ({
 
   async undo() {
     const top = get().undoStack[get().undoStack.length - 1];
+    const root = get().root;
     if (!top || !get().library || get().busy) return;
     set({ busy: true });
     try {
@@ -2125,7 +2138,7 @@ export const useStore = create<Store>((set, get) => ({
         undoing = get().undoStack[get().undoStack.length - 1];
         await undoTop();
         n++;
-      } while (batch && isBatch(get().undoStack[get().undoStack.length - 1], batch));
+      } while (batch && get().root === root && isBatch(get().undoStack[get().undoStack.length - 1], batch));
       if (top.type === "move") get().toast(`Undid: ${top.label}${n > 1 ? ` (${n} pictures)` : ""}`, "ok");
       if (top.type === "files") get().toast(`Undid: ${top.label}`, "ok");
     } catch (e) {
@@ -2828,7 +2841,7 @@ let undoing: UndoEntry | undefined;
 
 /** The last thing done, undone (the store's undo, one entry at a time). */
 async function undoTop() {
-  const { undoStack, library } = useStore.getState();
+  const { undoStack, library, root } = useStore.getState();
   const get = useStore.getState;
   const set = useStore.setState;
   const entry = undoStack[undoStack.length - 1];
@@ -2860,7 +2873,8 @@ async function undoTop() {
     await api.restoreFiles(entry.moves);
     // The library as it is now: a rating given or an import made while the files went back stays.
     const library = get().library;
-    if (!library) return;
+    // Another library opened meanwhile: the files went back, and the last one finds them when it is next opened.
+    if (!library || get().root !== root) return;
     const ratings = { ...library.ratings };
     if (entry.toKey in ratings) {
       ratings[entry.fromKey] = ratings[entry.toKey];
@@ -2925,7 +2939,7 @@ async function undoFiles(entry: Extract<UndoEntry, { type: "files" }>) {
       back.push([m.to, at]);
     }
   } finally {
-    if (back.length) {
+    if (back.length && useStore.getState().root === root) {
       useStore.getState().relocatePaths(back);
       // Out of the trash again (put there in Files): the note of where each came from goes.
       const lib = useStore.getState().library;

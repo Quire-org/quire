@@ -4,7 +4,7 @@ import { nameMatches } from "../peopleStore";
 import { artistNamed } from "../artistsStore";
 import { exactTag } from "../lib/tagPick";
 import { shownOnHome } from "../home/board";
-import { restoreTags, snapshotTags, useTags } from "../tagsStore";
+import { restoreTags, sayYes, useTags } from "../tagsStore";
 import type { TagData } from "../lib/types";
 
 // "Café" as typed (one character) and as macOS writes a folder's name (e + a combining mark).
@@ -44,8 +44,7 @@ describe("taking back a yes restores the tags as they were", () => {
       loaded: true,
     });
     const before = structuredClone(state());
-    const snap = snapshotTags(["a.jpg"], "motives/cat");
-    useTags.getState().setTag(["a.jpg"], "motives/cat", true);
+    const snap = sayYes(["a.jpg"], "motives/cat");
     expect(state().tags["a.jpg"]).toContain("motives/animal");
     expect(state().denied!["motives/cat"]).toEqual(["z.jpg"]);
     restoreTags(snap);
@@ -54,13 +53,21 @@ describe("taking back a yes restores the tags as they were", () => {
   });
   it("brings back a tag a one-of folder displaced, and a picture that had nothing", () => {
     useTags.setState({ data: data({ exclusive: ["where"], tags: { "a.jpg": ["where/home", "motives/sea"] } }), loaded: true });
-    const snap = snapshotTags(["a.jpg", "b.jpg"], "where/work");
-    useTags.getState().setTag(["a.jpg", "b.jpg"], "where/work", true);
+    const snap = sayYes(["a.jpg", "b.jpg"], "where/work");
     expect(state().tags["a.jpg"]).toEqual(["motives/sea", "where/work"]);
     expect(state().tags["b.jpg"]).toEqual(["where/work"]);
     restoreTags(snap);
     expect(state().tags["a.jpg"]).toEqual(["where/home", "motives/sea"]);
     expect(state().tags["b.jpg"]).toBeUndefined();
+  });
+  it("leaves what was tagged since as it is", () => {
+    useTags.setState({ data: data({ tags: { "a.jpg": ["motives/sea"] } }), loaded: true });
+    const snap = sayYes(["a.jpg", "b.jpg"], "motives/cat");
+    useTags.getState().setTag(["b.jpg"], "motives/sky", true);
+    useTags.getState().setTag(["a.jpg"], "motives/sea", false);
+    restoreTags(snap);
+    expect(state().tags["a.jpg"]).toBeUndefined();
+    expect(state().tags["b.jpg"]).toEqual(["motives/sky"]);
   });
   it("keeps a tag taken off the last thing as an empty tag, as before", () => {
     useTags.setState({ data: data({ tags: { "a.jpg": ["motives/sea"], "b.jpg": ["motives/sky"] } }), loaded: true });

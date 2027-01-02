@@ -8,7 +8,7 @@ import { ORIGINAL } from "../scrapbook/looks";
 import { STICKERS } from "../scrapbook/stickers";
 import { filterPictures, useFilterData } from "../components/PictureFilters";
 import { HOME_DEVICE } from "../lib/platform";
-import { MINE, mayShowOnHome, pick, type HomeSticker } from "./board";
+import { MINE, keptToFolders, mayShowOnHome, pick, type HomeSticker } from "./board";
 import { useHome } from "./store";
 
 /** Where the board's rows are: its padding, and a row with its gap (Home.tsx lays the grid out so). */
@@ -48,11 +48,12 @@ type Art = { src: StickerSource; aspect: number };
 /**
  * The reader's cut-outs a random sticker may take: those cut from a picture the Home may show (a
  * cut-out keeps the picture it was cut from), and from those its own filter lets through (`ok`,
- * null without one). A filter whose choice is gone allows none.
+ * null without one). A filter whose choice is gone allows none. With the Home kept to some folders
+ * (`kept`), one whose picture is gone for good stays off it: it may have come from a folder left out.
  */
-export function cutoutsFor<T extends { source?: string }>(cutouts: T[], may: (key: string) => boolean, gone: boolean, ok: Set<string> | null): T[] {
+export function cutoutsFor<T extends { source?: string; sourceGone?: true }>(cutouts: T[], may: (key: string) => boolean, gone: boolean, ok: Set<string> | null, kept = false): T[] {
   if (gone) return [];
-  const shown = cutouts.filter((s) => !s.source || may(s.source));
+  const shown = cutouts.filter((s) => (s.source ? may(s.source) : !(kept && s.sourceGone)));
   return ok ? shown.filter((s) => s.source && ok.has(s.source)) : shown;
 }
 
@@ -82,11 +83,11 @@ function useRandomPools(stickers: HomeSticker[]): Map<string, Art[]> {
         const base = filter.album ? all.filter((i) => i.albumKey === filter.album) : all;
         ok = new Set(filterPictures(base, filter, data).map((i) => i.key));
       }
-      const own = cutoutsFor(mine ?? [], may, !!filter?.gone, ok);
+      const own = cutoutsFor(mine ?? [], may, !!filter?.gone, ok, keptToFolders(folders));
       pools.set(st.id, [...builtins, ...own.map((s) => ({ src: { blob: s.blob } as StickerSource, aspect: s.h / Math.max(1, s.w) }))]);
     }
     return pools;
-  }, [stickers, mine, all, data, may]);
+  }, [stickers, mine, all, data, may, folders]);
 }
 
 /** One sticker's picture, as a key: the same sticker (built-in or cut-out) twice has the same one. */

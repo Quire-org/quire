@@ -12,6 +12,7 @@ import { GitHubRepos } from "../components/GitHubRepos";
 import { afterGitHubError, GitHubSignIn } from "../components/GitHubSignIn";
 import { isSource } from "../lib/githubRepos";
 import { IS_MOBILE } from "../lib/platform";
+import { wasStopped } from "../lib/jobs";
 import type {
   Inspected,
   PluginInfo,
@@ -88,13 +89,13 @@ export function PluginsDialog() {
     }
   };
 
-  const confirm = async () => {
+  const confirm = async (dropData: boolean) => {
     if (!pending) return;
     setBusy(true);
     try {
       if (pending.kind === "update") {
         // What the reader saw is what is installed and granted: the update may have changed since.
-        await api.pluginUpdate(pending.info.id, pending.info.commit, pending.info.newPermissions);
+        await api.pluginUpdate(pending.info.id, pending.info.commit, pending.info.newPermissions, `Updating ${pending.info.manifest.name}`);
         s.toast(
           `${pending.info.manifest.name} updated to ${pending.info.latest}`,
           "ok",
@@ -108,17 +109,17 @@ export function PluginsDialog() {
         plugins.reload(pending.p.id);
         return;
       } else {
-        const m = await api.pluginInstall(
-          pending.source,
-          pending.found.manifest.permissions,
-        );
+        const was = plugins.list.find((p) => p.id === pending.found.manifest.id);
+        const m = await api.pluginInstall(pending.source, pending.found, dropData);
+        if (dropData && was) await forgetPluginData(was, false);
         s.toast(`${m.name} ${m.version} installed`, "ok");
         setSource("");
       }
       setPending(null);
       await plugins.refresh();
     } catch (e) {
-      if (pending.kind === "update" && /changed/i.test(String(e))) {
+      if (wasStopped(e)) setPending(null);
+      else if (pending.kind === "update" && /changed/i.test(String(e))) {
         s.toast("It changed again: look once more", "warn");
         await lookAgain(pending.info.id);
       } else {
@@ -266,7 +267,7 @@ export function PluginsDialog() {
           pending={pending}
           busy={busy}
           onCancel={() => setPending(null)}
-          onConfirm={() => void confirm()}
+          onConfirm={(dropData) => void confirm(dropData)}
         />
       )}
     </>
@@ -282,8 +283,11 @@ function Consent({
   pending: Pending;
   busy: boolean;
   onCancel: () => void;
-  onConfirm: () => void;
+  /** `dropData`: without what the plugin it takes the place of kept. */
+  onConfirm: (dropData: boolean) => void;
 }) {
+  const [keep, setKeep] = useState(true);
+  const replaces = pending.kind === "install" ? pending.found.replaces : null;
   const m =
     pending.kind === "update" ? pending.info.manifest : pending.kind === "grant" ? pending.p.manifest! : pending.found.manifest;
   const perms =
@@ -342,6 +346,14 @@ function Consent({
             : "Used in place from this folder. Edits show up after Reload."}
         </p>
       )}
+      {replaces && (
+        <div className="small">
+          <Warning style={{ color: "var(--warn)" }} /> It takes the place of the one from <span className="mono">{replaces}</span>.
+          <label className="check side-row" title="Off: this one starts afresh">
+            <input type="checkbox" checked={keep} onChange={(e) => setKeep(e.target.checked)} /> Give it that one&apos;s settings, data and sign-ins
+          </label>
+        </div>
+      )}
       <p className="dim small">
         <LockKey /> Encrypted folders stay off-limits until you allow it for
         this plugin.
@@ -351,7 +363,7 @@ function Consent({
           Cancel
         </button>
         <span className="grow" />
-        <button className="btn primary" onClick={onConfirm} disabled={busy}>
+        <button className="btn primary" onClick={() => onConfirm(!!replaces && !keep)} disabled={busy}>
           {isUpdate
             ? perms.length
               ? "Update and allow"
@@ -743,9 +755,9 @@ function SettingsForm({ p, specs }: { p: PluginInfo; specs: SettingSpec[] }) {
  * What it kept with the library open (its sign-ins, the sites allowed it), its part of Find there
  * (basket, saved searches), the models it brought (while the engine still knows them; one another
  * plugin uses stays), and what this computer remembers of it. Other libraries keep what it kept with
- * them until it is removed while they are open.
+ * them until it is removed while they are open. Without `models`, those stay (another copy of the plugin takes its place).
  */
-async function forgetPluginData(p: PluginInfo) {
+async function forgetPluginData(p: PluginInfo, models = true) {
   const root = useStore.getState().root;
   const { useFinders } = await import("../plugins/find");
   const platform = useFinders.getState().finders[p.id]?.platform ?? null;
@@ -754,7 +766,7 @@ async function forgetPluginData(p: PluginInfo) {
     const { useFind } = await import("../findStore");
     useFind.getState().forgetPlugin(p.id, platform);
   }
-  const own = ((p.manifest as { ownModels?: { id?: unknown }[] } | null)?.ownModels ?? []).map((m) => m.id).filter((id): id is string => typeof id === "string");
+  const own = (!models ? [] : (p.manifest as { ownModels?: { id?: unknown }[] } | null)?.ownModels ?? []).map((m) => m.id).filter((id): id is string => typeof id === "string");
   const others = usePlugins.getState().list.filter((x) => x.id !== p.id).flatMap((x) => x.manifest?.models ?? []);
   for (const id of own) if (!others.includes(id)) await api.engineRemove(id).catch(() => {});
   const { useOnline } = await import("../lib/online");

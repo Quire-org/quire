@@ -195,3 +195,45 @@ describe("subtags", () => {
     root.unmount();
   });
 });
+
+describe("answers to a tag's suggestions", () => {
+  it("takes back a yes or a no to all of them, and to one, with ⌘Z, the last first", async () => {
+    (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+    reset({ tags: { [key(1)]: ["motives/cat"], [key(2)]: ["weather/sun"] } });
+    rank.cands = [2, 3, 4].map((n) => ({ key: key(n), p: 0.9, examples: true }));
+    useTags.setState({ filter: "motives/cat" });
+    const host = document.createElement("div");
+    document.body.appendChild(host);
+    const root = createRoot(host);
+    await act(async () => root.render(createElement(Tags)));
+    const settle = () => act(async () => void (await new Promise((r) => setTimeout(r, 30))));
+    await settle();
+    const press = async (title: string) => {
+      await act(async () => (host.querySelector(`button[title^="${title}"]`) as HTMLButtonElement).click());
+      await settle();
+    };
+    const undo = async () => {
+      await act(async () => void window.dispatchEvent(new KeyboardEvent("keydown", { key: "z", metaKey: true, cancelable: true })));
+      await settle();
+    };
+    const denied = () => useTags.getState().data!.denied?.["motives/cat"] ?? [];
+    await press("Confirm every suggestion");
+    expect([2, 3, 4].every((n) => tags()[key(n)].includes("motives/cat"))).toBe(true);
+    await undo();
+    expect(tags()).toEqual({ [key(1)]: ["motives/cat"], [key(2)]: ["weather/sun"] });
+    await press("No, it doesn't");
+    expect(denied()).toHaveLength(1);
+    await press("Turn every suggestion down");
+    expect(denied()).toHaveLength(3);
+    expect(host.querySelector(".tags-seen-bar")?.textContent).toContain("2 turned down.");
+    await undo();
+    expect(denied()).toHaveLength(1);
+    await undo();
+    expect(denied()).toEqual([]);
+    await undo(); // nothing left to take back
+    expect(tags()[key(1)]).toEqual(["motives/cat"]);
+    await act(async () => root.unmount());
+    host.remove();
+    rank.cands = [];
+  });
+});

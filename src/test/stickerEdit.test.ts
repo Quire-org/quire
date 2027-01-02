@@ -10,6 +10,7 @@ vi.mock("../lib/api", () => ({
     scrapbookBlob: vi.fn(async () => new ArrayBuffer(4)),
     scrapbookBlobPut: vi.fn(async (_r: string, name: string, data: string) => void be.blobs.set(name, data)),
     scrapbookBlobDelete: vi.fn(async (_r: string, name: string) => void (be.blobs.delete(name), be.deleted.push(name))),
+    homeLoad: vi.fn(async () => null),
     saveLibrary: vi.fn(async () => {}),
     loadTags: vi.fn(async () => null),
     saveTags: vi.fn(async () => {}),

@@ -422,8 +422,10 @@ export async function sameBytes(keep: MediaItem, copies: MediaItem[]): Promise<M
  * where a file is). What was carried, for the line that says so.
  */
 export async function carryOnto(keeper: MediaItem, copies: MediaItem[]): Promise<string[]> {
-  const lib = useStore.getState().library;
+  const { library: lib, root } = useStore.getState();
   if (!lib || !copies.length) return [];
+  /** Another library opened while something was read: nothing of this one is said of its files. */
+  const gone = () => useStore.getState().root !== root;
   const keys = copies.map((c) => c.key);
   const carried: string[] = [];
   const rated = [keeper, ...copies].map((i) => lib.ratings[i.key]).filter((r): r is number => r != null);
@@ -451,15 +453,17 @@ export async function carryOnto(keeper: MediaItem, copies: MediaItem[]): Promise
   }
   const [{ useArtists }, { usePeople }, { useTags, tagKeysFor, typeOf }] = await Promise.all([import("./artistsStore"), import("./peopleStore"), import("./tagsStore")]);
   const doc = await useArtists.getState().load().catch(() => null);
+  if (gone()) return carried;
   const artist = doc && !doc.items[keeper.key]?.length ? keys.map((k) => doc.items[k]?.[0]).find((x) => x != null) : undefined;
   if (artist) {
     useArtists.getState().assign([keeper.key], artist);
     carried.push("artist");
   }
   await usePeople.getState().load().catch(() => null);
+  if (gone()) return carried;
   if (usePeople.getState().carryPeople(keys, keeper.key)) carried.push("people");
   await useTags.getState().load();
-  const d = useTags.getState().data;
+  const d = gone() ? null : useTags.getState().data;
   if (d) {
     const places = new Set(d.places ?? []);
     const tagsOf = (k: string) => d.tags[tagKeysFor([k])[0]] ?? [];

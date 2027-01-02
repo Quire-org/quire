@@ -42,7 +42,9 @@ interface HomeState {
   setOpensOn(on: HomeDoc["opensOn"]): void;
   /** Fit the board to the window (see HomeDoc.fit). */
   setFit(on: boolean): void;
-  /** The screen left, remembered for "Where you were". */
+  /** A sticker of the shelf fine-tuned: wherever it is on a Home, its new picture. */
+  replaceArt(blob: string, src: { blob: string }, aspect: number): Promise<void>;
+  /** The screen gone to or left just now, remembered for "Where you were". */
   leftFor(screen: string): void;
   /** A block's next pick (its Shuffle). */
   shuffle(id: string): void;
@@ -106,6 +108,20 @@ export async function homeFilterFolders(root: string): Promise<string[]> {
   return out;
 }
 
+/** The pictures of the sticker shelf on the Homes of every device (and what ⌘Z brings back on this one). Throws when one can't be read. */
+export async function homeStickerFiles(root: string): Promise<Set<string>> {
+  await othersBusy;
+  const used = new Set<string>();
+  const add = (doc: Partial<HomeDoc> | null) => {
+    for (const s of doc?.stickers ?? []) if (s.src && "blob" in s.src) used.add(s.src.blob);
+  };
+  const { doc, docRoot, history } = useHome.getState();
+  const mine = docRoot === root && doc;
+  if (mine) [doc, ...history].forEach(add);
+  for (const device of DEVICES) if (device !== HOME_DEVICE || !mine) add((await api.homeLoad(root, device)) as Partial<HomeDoc> | null);
+  return used;
+}
+
 /** The library whose Home could not be read was already said so. */
 let toldFor: string | null = null;
 
@@ -121,6 +137,14 @@ export const useHome = create<HomeState>((set, get) => {
     if (!d || get().docRoot !== useStore.getState().root) return;
     set({ doc: fn(d), fresh: false, history: undoable && get().arranging ? [...get().history.slice(-49), d] : get().history });
     homeSave.schedule(get().docRoot!);
+  };
+  /** What the Home refers to changed (a folder renamed, a person gone): on the board, and on what ⌘Z brings back. */
+  const throughout = (fn: (d: HomeDoc) => HomeDoc) => {
+    const d = get().doc;
+    if (!d) return;
+    if (get().history.length) set({ history: get().history.map(fn) });
+    const next = fn(d);
+    if (JSON.stringify(next) !== JSON.stringify(d)) change(() => next, false);
   };
   const blocks = (fn: (b: Block[]) => Block[]) => change((d) => ({ ...d, blocks: fn(d.blocks) }));
 
@@ -253,7 +277,6 @@ export const useHome = create<HomeState>((set, get) => {
     },
 
     leftFor(screen) {
-      if (get().doc?.last?.screen === screen) return;
       change((d) => ({ ...d, last: { screen, at: Date.now() } }), false);
     },
 
@@ -265,36 +288,37 @@ export const useHome = create<HomeState>((set, get) => {
     follow(pairs) {
       const root = useStore.getState().root;
       if (root) void changeOtherHomes(root, (o) => followMoves(o, pairs));
-      const d = get().doc;
-      if (!d) return;
-      const next = followMoves(d, pairs);
-      if (JSON.stringify(next) !== JSON.stringify(d)) change(() => next, false);
+      throughout((d) => followMoves(d, pairs));
     },
 
     forget(gone) {
       const root = useStore.getState().root;
       if (root) void changeOtherHomes(root, (o) => forgetGone(o, gone));
-      const d = get().doc;
-      if (!d) return;
-      const next = forgetGone(d, gone);
-      if (JSON.stringify(next) !== JSON.stringify(d)) change(() => next, false);
+      throughout((d) => forgetGone(d, gone));
+    },
+
+    async replaceArt(blob, src, aspect) {
+      const root = useStore.getState().root;
+      const swap = (d: HomeDoc): HomeDoc => (d.stickers?.some((s) => s.src && "blob" in s.src && s.src.blob === blob) ? { ...d, stickers: d.stickers.map((s) => (s.src && "blob" in s.src && s.src.blob === blob ? { ...s, src, aspect } : s)) } : d);
+      throughout(swap);
+      if (root) await changeOtherHomes(root, swap);
     },
 
     refer(of, to, folder) {
       const root = useStore.getState().root;
       const others = root ? changeOtherHomes(root, (o) => followIds(o, of, to, folder)) : Promise.resolve(new Map<string, HomeDoc>());
       const d = get().doc;
-      if (d) {
-        const next = followIds(d, of, to, folder);
-        if (JSON.stringify(next) !== JSON.stringify(d)) change(() => next, false);
-      }
+      const before = get().history;
+      throughout((x) => followIds(x, of, to, folder));
+      const after = get().history;
       return () => {
         // What the references were before, put back on the blocks and stickers that held them; the rest of the board as it is now.
         if (d) change((now) => restoreRefs(now, d), false);
+        set({ history: get().history.map((h) => (after.includes(h) ? before[after.indexOf(h)] : h)) });
         if (root)
-          void others.then((before) =>
+          void others.then((theirs) =>
             changeOtherHomes(root, (o, device) => {
-              const was = before.get(device);
+              const was = theirs.get(device);
               return was ? restoreRefs(o, was) : o;
             }),
           );
@@ -319,6 +343,9 @@ useStore.subscribe((s, prev) => {
   if (s.root !== prev.root) {
     if (useHome.getState().docRoot !== s.root) useHome.setState({ doc: null, docRoot: null, fresh: false, arranging: false, history: [] });
   }
-  // The list screen gone to, remembered for "Where you were".
-  else if (s.screen !== prev.screen && REMEMBERED.has(s.screen)) useHome.getState().leftFor(s.screen);
+  // The list screen gone to, or left just now, remembered for "Where you were".
+  else if (s.screen !== prev.screen) {
+    const was = [s.screen, prev.screen].find((x) => REMEMBERED.has(x));
+    if (was) useHome.getState().leftFor(was);
+  }
 });

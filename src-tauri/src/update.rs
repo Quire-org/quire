@@ -100,6 +100,7 @@ pub async fn app_update_check(app: AppHandle, state: State<'_, UpdateState>) -> 
 #[tauri::command]
 pub async fn app_update_download(state: State<'_, UpdateState>, job: Option<String>, on_progress: tauri::ipc::Channel<Progress>) -> Result<(), String> {
     let update = lock(&state).update.clone().ok_or("Check for updates first.")?;
+    let version = update.version.clone();
     let bytes = crate::blocking(move || {
         let (_job, ctl) = crate::jobs::control(job.as_deref(), "Downloading the update", "Updates");
         let task = tauri::async_runtime::spawn(async move {
@@ -124,7 +125,12 @@ pub async fn app_update_download(state: State<'_, UpdateState>, job: Option<Stri
         tauri::async_runtime::block_on(task).map_err(|e| e.to_string())?.map_err(|e| e.to_string())
     })
     .await?;
-    lock(&state).bytes = Some(bytes);
+    let mut p = lock(&state);
+    // Another version may have been found meanwhile: these bytes aren't that one.
+    if p.update.as_ref().is_none_or(|u| u.version != version) {
+        return Err("a newer version came out meanwhile: download that one".into());
+    }
+    p.bytes = Some(bytes);
     Ok(())
 }
 

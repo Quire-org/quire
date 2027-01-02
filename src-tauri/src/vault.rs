@@ -26,6 +26,8 @@ const MAGIC: &[u8; 4] = b"MSV1";
 const OBJ_HEADER: usize = 4 + 20 + 8;
 /// The metadata log of objects sealed but not yet named by the index (see `Keys::seal_stream`).
 const PENDING: &str = "pending";
+/// Held while that note is added to or cleared: files are sealed on other threads than the index is written on.
+static NOTING: std::sync::Mutex<()> = std::sync::Mutex::new(());
 /// How many of an object's random header bytes its entry notes (`Entry::head`).
 const HEAD_NOTED: usize = 8;
 /// An object whose header isn't the one its entry noted: another object put in its place, or damaged.
@@ -200,7 +202,8 @@ impl Keys {
         };
         drop(_turn);
         // Noted before it has its name, so one a crash leaves unnamed by the index goes the next time the
-        // vault opens. Cleared with `clear_pending`, or as it opens.
+        // vault opens. Cleared once the index names it (`settle_pending`), or as the vault opens.
+        let _noting = NOTING.lock().unwrap_or_else(|p| p.into_inner());
         let named = append_record(&self.meta, &self.key.0, PENDING, id.as_bytes()).and_then(|()| {
             let _turn = crate::fsx::one_at_a_time(&self.objects);
             fs::rename(&tmp, &out_path).map_err(|e| e.to_string())
@@ -378,12 +381,18 @@ pub fn wont_open(e: &str) -> bool {
 /// A record added to the end of a log in the vault's metadata folder, encrypted on its own.
 fn append_record(dir: &Path, key: &[u8; 32], name: &str, plain: &[u8]) -> Result<(), String> {
     fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-    let sealed = seal_small(key, plain, name.as_bytes());
+    let record = record(key, name, plain);
     let _turn = crate::fsx::one_at_a_time(dir);
     let mut f = fs::OpenOptions::new().create(true).append(true).open(dir.join(format!("{name}.log"))).map_err(|e| e.to_string())?;
+    f.write_all(&record).map_err(|e| e.to_string())
+}
+
+/// One record of such a log: its length, then itself encrypted.
+fn record(key: &[u8; 32], name: &str, plain: &[u8]) -> Vec<u8> {
+    let sealed = seal_small(key, plain, name.as_bytes());
     let mut record = (sealed.len() as u32).to_le_bytes().to_vec();
     record.extend_from_slice(&sealed);
-    f.write_all(&record).map_err(|e| e.to_string())
+    record
 }
 
 fn chunk_nonce(base: &[u8], i: u32) -> [u8; 24] {
@@ -553,7 +562,8 @@ impl Vault {
     pub fn unlock_with_key(root: &Path, key: [u8; 32]) -> Result<Vault, String> {
         Self::read_header(root)?;
         let mut v = Vault { root: root.to_path_buf(), key: DataKey(key), index: Index::default(), by_rel: BTreeMap::new(), by_id: BTreeMap::new(), unsaved: false, unsynced: Default::default() };
-        v.load_index().map_err(|_| "stored key does not open this vault".to_string())?;
+        // A list that couldn't be read, or is missing, says so: only one that doesn't decrypt is the key's fault.
+        v.load_index().map_err(|e| if wont_open(&e) { "stored key does not open this vault".to_string() } else { e })?;
         Ok(v)
     }
 
@@ -629,7 +639,9 @@ impl Vault {
         let plain = serde_json::to_vec(&self.index).map_err(|e| e.to_string())?;
         let data = seal_small(&self.key.0, &plain, b"index");
         // The index names every object: it is never left half written (see fsx::write_atomic).
-        crate::fsx::write_atomic(&dir.join("index.enc"), &data)
+        crate::fsx::write_atomic(&dir.join("index.enc"), &data)?;
+        let _ = self.settle_pending();
+        Ok(())
     }
 
     pub fn entries(&self) -> &[Entry] {
@@ -782,9 +794,22 @@ impl Vault {
         self.object_path(&s.id).is_file()
     }
 
-    /// The notes of objects sealed and not named yet (`Keys::seal_stream`) gone, once the index names them.
-    pub fn clear_pending(&self) -> Result<(), String> {
-        self.remove_meta(PENDING)
+    /// The notes of sealed objects (`Keys::seal_stream`) the index names by now, or that are gone, let go
+    /// of: done with every write of the index. One left would delete its object as the vault opens with
+    /// an older index put back from a backup. Those of objects not named yet stay.
+    pub fn settle_pending(&self) -> Result<(), String> {
+        let _noting = NOTING.lock().unwrap_or_else(|p| p.into_inner());
+        let noted = self.read_meta_records(PENDING)?;
+        let waits = |id: &[u8]| std::str::from_utf8(id).is_ok_and(|id| !self.by_id.contains_key(id) && self.object_path(id).is_file());
+        let (left, done): (Vec<_>, Vec<_>) = noted.into_iter().partition(|id| waits(id));
+        if left.is_empty() {
+            return self.remove_meta(PENDING);
+        }
+        if done.is_empty() {
+            return Ok(());
+        }
+        let log: Vec<u8> = left.iter().flat_map(|id| record(&self.key.0, PENDING, id)).collect();
+        crate::fsx::write_atomic(&self.meta_dir().join(format!("{PENDING}.log")), &log)
     }
 
     /// The entries under a folder (`prefix` ends in "/", or is empty for all), found in the
@@ -1314,6 +1339,43 @@ mod tests {
         assert!(!v.object_path(&stray).exists(), "an object never named goes");
         assert_eq!(v.read_all(&named).unwrap(), b"named");
         assert!(v.read_meta_records(PENDING).unwrap().is_empty(), "the note is cleared");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn an_older_index_put_back_keeps_the_objects_newer_ones_named() {
+        let root = tmp("pending-restore");
+        let pass = "a long enough passphrase";
+        let mut v = Vault::create(&root, pass).unwrap();
+        let index = Vault::dir(&root).join("index.enc");
+        let older = fs::read(&index).unwrap();
+        let keys = v.keys();
+        let a = keys.seal_stream(&mut &b"named"[..], 1).unwrap();
+        let b = keys.seal_stream(&mut &b"still on its way"[..], 1).unwrap();
+        let (id, waiting) = (a.id.clone(), b.id.clone());
+        v.commit(a, "a.jpg").unwrap();
+        v.flush().unwrap();
+        assert_eq!(v.read_meta_records(PENDING).unwrap(), [waiting.as_bytes()], "only what the index doesn't name is still noted");
+        let object = v.object_path(&id);
+        drop(v);
+        fs::write(&index, older).unwrap();
+        let v = Vault::unlock(&root, pass).unwrap();
+        assert!(object.is_file(), "a file encrypted after that index was written is still there");
+        assert!(!v.object_path(&waiting).exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_stored_key_is_blamed_only_when_it_doesnt_open_the_vault() {
+        let root = tmp("stored-key");
+        let mut v = Vault::create(&root, "a long enough passphrase").unwrap();
+        fs::write(root.join("a.jpg"), b"a").unwrap();
+        v.add_file(&root.join("a.jpg"), "a.jpg").unwrap();
+        let key = v.data_key();
+        drop(v);
+        assert!(Vault::unlock_with_key(&root, [0; 32]).err().unwrap().contains("stored key"));
+        fs::remove_file(Vault::dir(&root).join("index.enc")).unwrap();
+        assert!(Vault::unlock_with_key(&root, key).err().unwrap().contains("is missing"));
         let _ = fs::remove_dir_all(&root);
     }
 

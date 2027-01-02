@@ -1,6 +1,6 @@
 import { useEffect, type ReactNode } from "react";
 import { Folder, GearSix, HardDrive, Network, Question, SimCard, Usb } from "@phosphor-icons/react";
-import { useStore } from "../store";
+import { clearRecent, useStore } from "../store";
 import { pickFolder } from "../lib/api";
 import { DRIVE_KIND_NAME, type DriveKind } from "../lib/drive";
 import { dialogOpen, isTypingTarget } from "../lib/hotkeys";
@@ -83,7 +83,13 @@ export function Welcome() {
         {recent.length > 0 && !loading && (
           <>
             <hr className="rule" />
-            <div className="label">Recent</div>
+            <div className="row">
+              <span className="label">Recent</span>
+              <span className="grow" />
+              <button className="btn sm ghost" onClick={clearRecent} title="Empty this list; the folders stay as they are">
+                Clear
+              </button>
+            </div>
             <ul className="recent">
               {recent.map((r) => {
                 const kind = kinds[r];

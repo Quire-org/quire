@@ -116,6 +116,10 @@ describe("what came in from Find", () => {
     useFinders.setState({ finders: { p: { pluginId: "p", platform: "example", sites: { current: "b" } } as never } });
     useArtists.getState().noteFollowed("example", "7", false);
     expect(followed()).toBe(true);
+    // Said by the reader, here: they unfollowed them.
+    useArtists.getState().noteFollowed("example", "7", false, true);
+    expect(followed()).toBe(false);
+    useArtists.getState().noteFollowed("example", "7", true);
     useFinders.setState({ finders: {} });
     useArtists.getState().noteFollowed("example", "7", false);
     expect(followed()).toBe(false);

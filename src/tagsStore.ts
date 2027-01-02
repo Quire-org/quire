@@ -612,37 +612,52 @@ export function telling(d: TagData, index: number): number {
   return share > 0.5 ? 0 : 1 - share;
 }
 
-/** What a "yes" to some things changes, kept so that taking it back puts everything as it was. */
+/** What a "yes" to some things changed, kept so that taking it back takes back just that. */
 export interface TagSnapshot {
   tag: string;
-  /** Each key's tag list before (none for a key that carried nothing), and the unattached list's. */
-  before: Record<string, string[] | undefined>;
+  /** Each key's tags before and after (and the unattached list's, under ""), where they changed. */
+  changed: [key: string, before: string[], after: string[]][];
   /** The keys the yes cleared from the tag's turned-down list. */
   denied: string[];
-  /** A tag that says where things are: undone by moving them back, not by a list. */
-  place?: string[];
+  /** A tag that says where things are: undone by moving them back, not by a list. The last thing on the undo list before the yes, if any. */
+  place?: { top: unknown };
 }
 
-/** Taken just before `setTag(keys, tag, true)`. */
-export function snapshotTags(keys: string[], tag: string): TagSnapshot {
-  const d = useTags.getState().data;
-  if (d?.places?.includes(typeOf(tag))) return { tag, before: {}, denied: [], place: keys };
+const lastUndo = () => useStore.getState().undoStack.slice(-1)[0];
+
+/** Yes, these are `tag`; what that changed is given back, for `restoreTags`. */
+export function sayYes(keys: string[], tag: string): TagSnapshot {
+  const was = useTags.getState().data;
+  const top = lastUndo();
+  useTags.getState().setTag(keys, tag, true);
+  if (was?.places?.includes(typeOf(tag))) return { tag, changed: [], denied: [], place: { top } };
+  const now = useTags.getState().data;
   const all = tagKeysFor(keys);
-  const before: TagSnapshot["before"] = { "": d?.tags[""] };
-  for (const k of all) before[k] = d?.tags[k];
   const asked = new Set(all);
-  return { tag, before, denied: (d?.denied?.[tag] ?? []).filter((k) => asked.has(k)) };
+  return {
+    tag,
+    changed: ["", ...all].flatMap((k) => (was?.tags[k] === now?.tags[k] ? [] : [[k, was?.tags[k] ?? [], now?.tags[k] ?? []] as [string, string[], string[]]])),
+    denied: (was?.denied?.[tag] ?? []).filter((k) => asked.has(k)),
+  };
 }
 
-/** The inverse of the yes it was taken for: the tags the things had (descendants, a tag a "one of" folder displaced) and the turned-down entries come back, added parents go. */
+/** A yes taken back: the tags it brought go, those it displaced (a descendant's, one of a "one of" folder) and the turned-down entries come back. Tags given or taken off since stay so. */
 export function restoreTags(snap: TagSnapshot): void {
   const t = useTags.getState();
-  if (snap.place) return t.setTag(snap.place, snap.tag, false);
+  if (snap.place) {
+    // Nothing moved for it: what is on the undo list is something else's.
+    if (lastUndo() !== snap.place.top) void useStore.getState().undo();
+    return;
+  }
   const d = t.data;
   if (!d) return;
   const tags = { ...d.tags };
-  for (const [k, list] of Object.entries(snap.before)) {
-    if (list) tags[k] = list;
+  for (const [k, before, after] of snap.changed) {
+    const now = tags[k] ?? [];
+    // As the yes left it: as it was, in its order too.
+    const same = now.length === after.length && now.every((x, i) => x === after[i]);
+    const list = same ? before : [...now.filter((x) => before.includes(x) || !after.includes(x)), ...before.filter((x) => !after.includes(x) && !now.includes(x))];
+    if (list.length) tags[k] = list;
     else delete tags[k];
   }
   const denied = snap.denied.length ? { ...(d.denied ?? {}), [snap.tag]: [...new Set([...(d.denied?.[snap.tag] ?? []), ...snap.denied])] } : d.denied;

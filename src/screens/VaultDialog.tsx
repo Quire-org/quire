@@ -74,12 +74,17 @@ export function VaultDialog() {
   };
 
   const encryptAll = async () => {
-    if (!s.root) return;
+    const root = s.root;
+    if (!root) return;
     setBusy(true);
     setProgress(null);
     try {
-      const n = await api.vaultEncryptAll(s.root, setProgress);
-      s.toast(`Encrypted ${n} files`, "ok");
+      // Files left as they were, or a stop halfway, are said as an error: what was encrypted is, all the same.
+      await api
+        .vaultEncryptAll(root, setProgress)
+        .then((n) => s.toast(`Encrypted ${n} files`, "ok"))
+        .catch((e) => s.toast(said(e), "error"));
+      if (useStore.getState().root !== root) return;
       await s.refreshVault();
       await s.rescan(true);
       await s.loadAll(true);

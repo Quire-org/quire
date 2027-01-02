@@ -748,6 +748,8 @@ async function invoke(cmd: string, args: Record<string, unknown> = {}): Promise<
       items = items.map((i) => (i.primary === p ? { ...toItem(i.files.map((f) => (f === p ? target : f)), target, i.kind), vaultId: i.vaultId } : i));
       return target;
     }
+    case "fs_remove_empty":
+      return null;
     case "fs_delete":
       items = items.filter((i) => !(args.paths as string[]).some((p) => i.files.includes(p) || under(i.primary, p)));
       return (args.paths as string[]).length;
@@ -1008,7 +1010,9 @@ async function invoke(cmd: string, args: Record<string, unknown> = {}): Promise<
     case "plugin_inspect": {
       const source = String(args.source);
       const github = source.includes("github.com");
-      return { manifest: await mockManifest(source), kind: github ? "github" : "local", location: source };
+      const manifest = await mockManifest(source);
+      const was = mockPlugins.get(manifest.id as string)?.state.source;
+      return { manifest, kind: github ? "github" : "local", location: source, commit: github ? "3f9c2ab71e0d4c5b8a6f1e2d3c4b5a6978877665" : null, replaces: was && was !== source ? was : null };
     }
     case "plugin_install": {
       const source = String(args.source);

@@ -197,6 +197,8 @@ pub(crate) async fn library_release(app: tauri::AppHandle) -> Result<(), String>
             eprintln!("[release] {e}");
         }
         let_go_of(None);
+        // Signed-in windows of its plugins' sites don't stay behind for the next library.
+        crate::pluginweb::drop_sites(&app, None);
         fsx::session_end();
         *app.state::<Claim>().0.lock().unwrap_or_else(|p| p.into_inner()) = None;
         Ok(())

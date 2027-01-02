@@ -304,13 +304,32 @@ function mixedLetGo(doc: ArtistsDoc, sources: Record<string, ItemSource>, items:
   return { ...doc, items: Object.fromEntries(Object.entries(doc.items).filter(([k]) => !gone.has(k))), auto: doc.auto.filter((k) => !gone.has(k)) };
 }
 
+/** The pages of each album, by its artist key: worked out once for a list of pictures (many makers can be given theirs at once). */
+let pagesWere: { items: MediaItem[]; pages: Map<string, string[]> } | null = null;
+function pagesByAlbum(): Map<string, string[]> {
+  const items = useStore.getState().allItems;
+  if (pagesWere?.items === items) return pagesWere.pages;
+  const pages = new Map<string, string[]>();
+  for (const i of items) {
+    if (!i.albumKey) continue;
+    const key = albumArtistKey(i.albumKey);
+    const had = pages.get(key);
+    if (had) had.push(i.key);
+    else pages.set(key, [i.key]);
+  }
+  pagesWere = { items, pages };
+  return pages;
+}
+
 /** What is remembered of these albums' pages, and of how the albums were given, dropped: the reader said whose they are. */
 function saidByHand(doc: ArtistsDoc, keys: Set<string>): Pick<ArtistsDoc, "pageItems" | "auto"> {
   const albums = [...keys].filter(isAlbumArtistKey);
   if (!albums.length || (!doc.pageItems && !doc.auto)) return {};
-  const albumOf = new Map(useStore.getState().allItems.map((i) => [i.key, i.albumKey]));
-  const pages = Object.entries(doc.pageItems ?? {}).filter(([k]) => !(albumOf.get(k) && keys.has(albumArtistKey(albumOf.get(k)!))));
-  return { pageItems: Object.fromEntries(pages), auto: doc.auto?.filter((k) => !keys.has(k)) };
+  const theirs = pagesByAlbum();
+  const known = albums.flatMap((a) => theirs.get(a) ?? []).filter((k) => doc.pageItems && k in doc.pageItems);
+  const pageItems = known.length ? { ...doc.pageItems } : doc.pageItems;
+  for (const k of known) delete pageItems![k];
+  return { pageItems, auto: doc.auto?.some((k) => keys.has(k)) ? doc.auto.filter((k) => !keys.has(k)) : doc.auto };
 }
 
 /**
@@ -395,8 +414,8 @@ interface ArtistsState {
   askAbout(ids: string[]): Promise<void>;
   /** Being asked about now (one round at a time). */
   asking: boolean;
-  /** Followed on a platform, or not any more, as it says. */
-  noteFollowed(platform: string, id: string, followed: boolean): void;
+  /** Followed on a platform, or not any more, as it says; `said`: the reader just did it here, so no other of its sites says otherwise. */
+  noteFollowed(platform: string, id: string, followed: boolean, said?: boolean): void;
   /** Put in a list by hand (see `listOf`). */
   setList(id: string, list: ArtistList): void;
   /** Pictures moved: their artists go with them. */
@@ -796,10 +815,10 @@ export const useArtists = create<ArtistsState>((set, get) => {
       }
     },
 
-    noteFollowed(platform, id, followed) {
+    noteFollowed(platform, id, followed, said = false) {
       const a = linkedArtist(get().doc, platform, id);
       const is = (l: ArtistLink) => l.platform === platform && l.id === id;
-      const now = followedNow(platform, a?.links.find(is)?.followed, followed);
+      const now = said ? followed : followedNow(platform, a?.links.find(is)?.followed, followed);
       if (!a || a.links.find(is)?.followed === now) return;
       change((d) => ({ ...d, artists: { ...d.artists, [a.id]: { ...d.artists[a.id], links: d.artists[a.id].links.map((l) => (is(l) ? { ...l, followed: now } : l)) } } }));
     },

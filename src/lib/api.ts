@@ -54,6 +54,13 @@ export interface FindDownload {
   animation?: { zip: string; name: string; frames: { file: string; delay: number }[] };
 }
 
+/** A plugin coming from GitHub, in Activity (`show`; one from a folder is used where it is, at once). */
+function pluginDownload(title: string, show: boolean, run: (job: string | null) => Promise<Manifest>): Promise<Manifest> {
+  if (!show) return run(null);
+  const { job, id } = backendJob({ title, source: "Plugins", total: { unknown: "GitHub doesn't say how large a plugin is" }, pause: { cannot: "A download can't pause: stop it, and start it again later." } });
+  return run(id).finally(job.finish);
+}
+
 /** A command that takes a while, as a job in Activity: Stop reaches it by the id it is given (one that ignores the id just runs through). */
 function fileJob<T>(title: string, source: string, cmd: string, args: Record<string, unknown>): Promise<T> {
   const { job, id } = backendJob({ title, source, total: { unknown: "The backend says when it is done, not how far it has got" } });
@@ -156,7 +163,11 @@ export const api = {
   // plugins
   pluginList: () => invoke<PluginInfo[]>("plugin_list"),
   pluginInspect: (source: string) => invoke<Inspected>("plugin_inspect", { source }),
-  pluginInstall: (source: string, granted: string[]) => invoke<Manifest>("plugin_install", { source, granted }),
+  /** What was looked at (`found`) is what is installed. `dropData`: in place of a plugin from somewhere else, without what that one kept. */
+  pluginInstall: (source: string, found: Inspected, dropData = false) =>
+    pluginDownload(`Installing ${found.manifest.name}`, found.kind === "github", (job) =>
+      invoke<Manifest>("plugin_install", { source, granted: found.manifest.permissions, id: found.manifest.id, commit: found.commit ?? null, dropData, job }),
+    ),
   pluginSetState: (id: string, patch: { enabled?: boolean; allowVault?: boolean; granted?: string[] }) => invoke<void>("plugin_set_state", { id, enabled: patch.enabled ?? null, allowVault: patch.allowVault ?? null, granted: patch.granted ?? null }),
   /** The sites the reader allowed a plugin, for the library open (kept with it): what is kept, checked. */
   pluginSitesSet: (id: string, sites: string[]) => invoke<string[]>("plugin_sites_set", { id, sites }),
@@ -196,7 +207,9 @@ export const api = {
   quitNow: () => invoke<void>("quit_now"),
   libraryRelease: () => invoke<void>("library_release"),
   /** Update to the commit that was shown, granting only the new permissions that were shown with it. */
-  pluginUpdate: (id: string, commit: string, accept: string[]) => invoke<Manifest>("plugin_update", { id, commit, accept }),
+  /** An update the reader looked at, in Activity under `title` (left out when it is a step of a job that is there already). */
+  pluginUpdate: (id: string, commit: string, accept: string[], title?: string) =>
+    pluginDownload(title ?? id, !!title, (job) => invoke<Manifest>("plugin_update", { id, commit, accept, job })),
   pluginStorageGet: (id: string) => invoke<Record<string, unknown>>("plugin_storage_get", { id }),
   pluginStorageSet: (id: string, key: string, value: unknown) => invoke<void>("plugin_storage_set", { id, key, value }),
   pluginSettingsGet: (id: string) => invoke<Record<string, unknown>>("plugin_settings_get", { id }),
@@ -413,6 +426,8 @@ export const api = {
   fsMove: (root: string, paths: string[], dest: string, source = "Files") => filesCommand<string[]>("fs_move", { root, paths, dest }, { title: `Moving ${items(paths.length)}`, source, total: paths.length }),
   fsRename: (root: string, path: string, newName: string) => invoke<string>("fs_rename", { root, path, newName }),
   /** Files and folders deleted for good (a job in Activity, counting the files inside the folders): how many files went. */
+  /** A folder nothing is left in, removed; one that holds anything stays. */
+  fsRemoveEmpty: (root: string, path: string) => invoke<void>("fs_remove_empty", { root, path }),
   fsDelete: (root: string, paths: string[], source = "Files") => filesCommand<number>("fs_delete", { root, paths }, { title: `Deleting ${items(paths.length)} for good`, source, total: 0 }),
   /** Every picture and video an import would bring in from these files and folders (the trash left out). */
   importScan: (root: string, sources: string[], trash: string) => invoke<Incoming[]>("import_scan", { root, sources, trash }),

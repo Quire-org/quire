@@ -5,7 +5,7 @@ import { assets, useScrapbook, type BannerTarget } from "../scrapbook/store";
 import { drawLayer } from "../scrapbook/render";
 import { newId, type BannerSticker, type CustomSticker, type StickerLayer, type StickerSource } from "../scrapbook/model";
 import { ORIGINAL, currentLook } from "../scrapbook/looks";
-import { isTypingTarget } from "../lib/hotkeys";
+import { dialogOpen, isTypingTarget } from "../lib/hotkeys";
 import { bookOf } from "./StickerBook";
 import { StickerShelf, STICKER_DRAG, type DraggedSticker } from "./StickerShelf";
 import { ContextMenu, type MenuItem } from "./ContextMenu";
@@ -191,7 +191,7 @@ export function StickerBanner({ target, banner, tape, photo, name, line }: { tar
   useEffect(() => {
     if (!editing) return;
     const onKey = (e: KeyboardEvent) => {
-      if (isTypingTarget(e.target) || document.querySelector(".context-menu") || e.metaKey || e.ctrlKey || e.altKey) return;
+      if (isTypingTarget(e.target) || dialogOpen() || document.querySelector(".context-menu") || e.metaKey || e.ctrlKey || e.altKey) return;
       const s = stickers.find((x) => x.id === picked);
       const step = e.shiftKey ? 20 : 4;
       const nudge: Record<string, [number, number]> = { ArrowLeft: [-step, 0], ArrowRight: [step, 0], ArrowUp: [0, -step], ArrowDown: [0, step] };

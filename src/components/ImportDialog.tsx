@@ -74,6 +74,7 @@ export async function trashCopies(dupes: Duplicate[], moved: Map<string, string>
   const total = [...groups.values()].reduce((a, l) => a + l.length, 0);
   const { job, gate } = steppedJob({ title: `Putting ${total} cop${total === 1 ? "y" : "ies"} into the trash`, source: "Import", total });
   const batch = uid();
+  const root = useStore.getState().root;
   let done = 0;
   let trashed = 0;
   let carried = 0;
@@ -82,6 +83,8 @@ export async function trashCopies(dupes: Duplicate[], moved: Map<string, string>
       // A copy kept and those that go are done whole: paused or stopped between them.
       if (!(await gate.pass())) break;
       const same = await sameBytes(kept, copies);
+      // Another library opened while they were read.
+      if (useStore.getState().root !== root) break;
       left += copies.length - same.length;
       if ((await carryOnto(kept, same)).length) carried++;
       for (const c of same) {

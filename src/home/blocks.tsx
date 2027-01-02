@@ -26,7 +26,7 @@ import { IS_MOBILE } from "../lib/platform";
 import { filterPictures, useFilterData } from "../components/PictureFilters";
 import { FaceCrop } from "../components/faces";
 import { ArtistIcon } from "../components/ArtistIcon";
-import { BREAKDOWNS, DEFAULT_SHORTCUTS, KINDS, RANDOM_BOARD, SHORTCUT_SCREENS, boardStrip, canMosaic, justify, nearestDay, onThisDay, mayShowOnHome, pickStable, shownOnHome, today, type Block } from "./board";
+import { BREAKDOWNS, DEFAULT_SHORTCUTS, KINDS, RANDOM_BOARD, SHORTCUT_SCREENS, boardMayShow, boardStrip, canMosaic, justify, nearestDay, onThisDay, mayShowOnHome, pickStable, shownOnHome, today, type Block } from "./board";
 import { themes } from "../themes";
 import { ModePicker, ThemeSwatch } from "../components/ThemeSwatch";
 import { useHome } from "./store";
@@ -747,12 +747,21 @@ function ScrapbookBlock() {
   );
 }
 
-/** The library's boards, the last changed first. */
+/** Whether a board may show on the Home, as its folders say. */
+function useBoardMayShow(): (board: ScrapDoc) => boolean {
+  const stickers = useScrapbook((x) => x.lib?.stickers);
+  const trashFrom = useStore((s) => s.library?.trashFrom);
+  const folders = useHome((h) => h.doc?.folders);
+  return useMemo(() => (board) => boardMayShow(board, stickers ?? [], folders, trashFrom), [stickers, folders, trashFrom]);
+}
+
+/** The library's boards the Home may show, the last changed first. */
 export function useBoards(): ScrapDoc[] {
   const books = useScrapbook((x) => x.lib?.books);
   const root = useStore((s) => s.root);
+  const may = useBoardMayShow();
   useEffect(() => void useScrapbook.getState().load(), [root]);
-  return useMemo(() => Object.values(books ?? {}).filter((b) => b.kind === "board").sort((a, b) => b.updated - a.updated), [books]);
+  return useMemo(() => Object.values(books ?? {}).filter((b) => b.kind === "board" && may(b)).sort((a, b) => b.updated - a.updated), [books, may]);
 }
 
 const openBoard = (board: ScrapDoc) => void useScrapbook.getState().open({ kind: "board", id: board.id, name: board.name || "Board" });
@@ -782,9 +791,13 @@ const NoBoards = () => (
 
 function BoardBlock({ block, salt }: { block: Block; salt: number }) {
   const boards = useBoards();
-  const board = boardOf(block, boards, salt);
+  // The one picked has a picture of a folder left out on it: said, not another shown in its place.
+  const leftOut = useScrapbook((x) => !!block.board && !!x.lib?.books[block.board]) && !boards.some((b) => b.id === block.board);
+  const board = leftOut ? null : boardOf(block, boards, salt);
   const url = useCoverUrl(board?.id);
   if (board) shownBoards.set(block.id, board.id);
+  else shownBoards.delete(block.id);
+  if (leftOut) return <Quiet>This board has pictures from a folder the Home leaves out.</Quiet>;
   if (!board) return <NoBoards />;
   const name = board.name || "Board";
   return (
@@ -1104,7 +1117,11 @@ export function useBlockTitle(block: Block): string {
   const artists = useArtists((a) => a.doc?.artists);
   const albums = useStore((s) => s.albums);
   // A board picked by name: named after it.
-  const board = useScrapbook((x) => (block.type === "board" && block.board ? x.lib?.books[block.board]?.name : undefined));
+  const mayShow = useBoardMayShow();
+  const board = useScrapbook((x) => {
+    const picked = block.type === "board" && block.board ? x.lib?.books[block.board] : undefined;
+    return picked && mayShow(picked) ? picked.name : undefined;
+  });
   if (block.title) return block.title;
   if (board) return board;
   // Pictures chosen by one thing: named after it.

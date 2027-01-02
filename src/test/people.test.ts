@@ -26,7 +26,7 @@ vi.mock("../lib/api", () => ({
 vi.mock("@tauri-apps/api/core", () => ({ convertFileSrc: (p: string) => p, invoke: vi.fn() }));
 vi.mock("../plugins/engine", () => ({ useEngine: Object.assign(() => null, { getState: () => ({ catalog: null, refresh: async () => {} }), setState: () => {}, subscribe: () => () => {} }) }));
 
-const { usePeople, characterGuess } = await import("../peopleStore");
+const { usePeople, undoInViewer, characterGuess } = await import("../peopleStore");
 const { useStore } = await import("../store");
 const { api } = await import("../lib/api");
 
@@ -100,7 +100,7 @@ describe("naming faces", () => {
 
   it("brings faces put aside back, and asks who those aside look like", async () => {
     const lena = usePeople.getState().name([1], "Lena")!;
-    usePeople.getState().dismiss([2, 3]);
+    usePeople.getState().putAside([2, 3]);
     expect(await usePeople.getState().likeAside()).toEqual([{ face: 3, person: "pe", score: 0.5 }]);
     expect(vi.mocked(api.facesLike).mock.lastCall).toEqual(["/vol", { assigned: [[1, lena, false]], no: [2, 3], not: [] }, [2, 3]]);
     usePeople.getState().bringBack([3]);
@@ -132,9 +132,58 @@ describe("naming faces", () => {
     expect(d.not["3"]).toEqual([lena]);
   });
 
-  it("puts aside faces that aren't wanted", () => {
-    usePeople.getState().dismiss([3]);
-    expect(usePeople.getState().doc!.no).toEqual([3]);
+  it("puts aside a face with no one to name, apart from what isn't a face", () => {
+    const p = usePeople.getState();
+    p.putAside([2, 3]);
+    p.notFaces([3]);
+    expect(usePeople.getState().doc).toMatchObject({ no: [2, 3], aside: [2] });
+  });
+
+  it("takes changes back one by one, a gesture of several at once, and keeps where files moved meanwhile", () => {
+    const p = usePeople.getState();
+    const lena = p.name([1], "Lena")!;
+    p.addPresent("a.jpg", "Mia", "person");
+    p.asOne(() => {
+      p.notThem([1], lena);
+      p.name([1], "Ann");
+    });
+    p.notFaces([2]);
+    p.follow([["a.jpg", "b/a.jpg"]]);
+    p.revert();
+    expect(usePeople.getState().doc!.no).toEqual([]);
+    p.revert();
+    expect(usePeople.getState().doc!.faces["1"]).toEqual({ p: lena });
+    expect(usePeople.getState().doc!.not).toEqual({});
+    expect(Object.keys(usePeople.getState().doc!.present!)).toEqual(["b/a.jpg"]);
+    p.revert();
+    p.revert();
+    expect(usePeople.getState()).toMatchObject({ undo: null, doc: { people: {}, faces: {} } });
+  });
+
+  it("in the viewer, ⌘Z takes back the last thing done there: a face, or a file", () => {
+    const files = vi.spyOn(useStore.getState(), "undo").mockResolvedValue();
+    const p = usePeople.getState();
+    p.putAside([1]);
+    useStore.setState({ screen: "viewer", undoStack: [{ type: "rating", prev: [] }] } as never);
+    // Changed on the People screen: not the viewer's to take back.
+    undoInViewer();
+    expect(files).toHaveBeenCalledTimes(1);
+    p.notFaces([2]);
+    p.notFaces([3]);
+    const filed = { type: "rating", prev: [] };
+    useStore.setState((s) => ({ undoStack: [...s.undoStack, filed] }) as never);
+    undoInViewer();
+    expect(files).toHaveBeenCalledTimes(2);
+    expect(usePeople.getState().doc!.no).toEqual([1, 2, 3]);
+    // The file taken back: the faces are next, the last said first.
+    useStore.setState((s) => ({ undoStack: s.undoStack.slice(0, -1) }) as never);
+    undoInViewer();
+    expect(usePeople.getState().doc!.no).toEqual([1, 2]);
+    undoInViewer();
+    expect(usePeople.getState().doc!.no).toEqual([1]);
+    expect(files).toHaveBeenCalledTimes(2);
+    useStore.setState({ screen: "people", undoStack: [] } as never);
+    files.mockRestore();
   });
 
   it("suggests faces close to a person, theirs only once said yes to", async () => {

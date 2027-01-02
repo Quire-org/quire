@@ -56,8 +56,10 @@ export interface PeopleDoc {
    * (`auto`, `s`: found ones kept by an earlier version; they go at the next sort.)
    */
   faces: Record<string, { p: string; auto?: boolean; s?: number; ok?: boolean }>;
-  /** Faces that aren't one, or aren't wanted (a stranger in the background). */
+  /** Faces nobody is asked about: not a face at all, or one with no one to name (see `aside`). */
   no: number[];
+  /** Of those, the faces put aside: a face, but no one to name (a stranger). The viewer still shows them. */
+  aside?: number[];
   /** Face id → the people the user said it isn't. */
   not: Record<string, string[]>;
   /** Folders (keys) the face scan leaves out. */
@@ -83,6 +85,31 @@ export interface PeopleDoc {
   kinds?: Record<string, "photo" | "drawn">;
   /** Pictures to look at again for faces: their folder says otherwise now than when they were looked at. Gone once looked at. */
   relook?: string[];
+}
+
+/** A change to People to take back: as it was before, and the change before that one. */
+interface PeopleUndo {
+  doc: PeopleDoc;
+  what: string;
+  prev: PeopleUndo | null;
+  /** Takes back what the same change did to the Home's filters (a join). */
+  home?: () => void;
+  /** Made in the viewer, whose ⌘Z takes back files and ratings too: the last of those as this was made. */
+  inViewer?: { top: unknown };
+}
+/** How many changes can be taken back. */
+const UNDO_MAX = 20;
+/** The last `left` of them, each as it was but for `fn`. */
+const eachUndo = (u: PeopleUndo | null, left: number, fn?: (d: PeopleDoc) => PeopleDoc): PeopleUndo | null => (u && left > 0 ? { ...u, doc: fn ? fn(u.doc) : u.doc, prev: eachUndo(u.prev, left - 1, fn) } : null);
+/** The People change the viewer's ⌘Z takes back: the last one, when made there and nothing filed or rated since. */
+export const undoneNext = (undo: PeopleUndo | null, files: readonly unknown[]): PeopleUndo | null => (undo?.inViewer && undo.inViewer.top === files[files.length - 1] ? undo : null);
+/** ⌘Z in the viewer: the last thing done there, to who is in the pictures or to the files. */
+export function undoInViewer() {
+  const s = useStore.getState();
+  const u = undoneNext(usePeople.getState().undo, s.undoStack);
+  if (!u) return void s.undo();
+  usePeople.getState().revert();
+  s.toast(`Undid: ${u.what}`, "ok");
 }
 
 const empty = (): PeopleDoc => ({ version: 1, people: {}, faces: {}, no: [], not: {}, exclude: [], converted: null });
@@ -187,9 +214,8 @@ interface PeopleState {
   characters: boolean;
   sorted: FacesSorted | null;
   scanning: boolean;
-  /** The last change, to take back (⌘Z). */
-  /** `home`: takes back what the same change did to the Home's filters (a join). */
-  undo: { doc: PeopleDoc; what: string; home?: () => void } | null;
+  /** The last change, to take back (⌘Z), and those before it. */
+  undo: PeopleUndo | null;
   /** The person whose page is open. */
   open: string | null;
   /** The People screen's part on show: everyone named; what waits for a yes or a no; what was said no to. */
@@ -211,8 +237,12 @@ interface PeopleState {
   confirm(faces: number[]): void;
   /** Suggested faces are theirs: the user says yes. */
   accept(faces: number[], person: string): void;
-  /** Faces that aren't one, or aren't wanted. */
-  dismiss(faces: number[]): void;
+  /** Faces with no one to name: nobody is asked about them again, and the viewer still shows them. */
+  putAside(faces: number[]): void;
+  /** What was found isn't a face. */
+  notFaces(faces: number[]): void;
+  /** The changes made in `fn`, one gesture of the user's, are taken back as one. */
+  asOne(fn: () => void): void;
   /** Someone in a picture with no face to show it (by name: a person of it, else a new one); their id. */
   addPresent(key: string, name: string, kind: PersonKind): string | null;
   removePresent(key: string, person: string): void;
@@ -303,6 +333,8 @@ export const usePeople = create<PeopleState>((set, get) => {
     if (twinsWere?.faces !== faces || twinsWere.items !== s.allItems || twinsWere.links !== links) twinsWere = { faces, items: s.allItems, links, twins: faceTwins(faces, s.allItems, links ?? {}) };
     return twinsWere.twins;
   };
+  /** One gesture under way (`asOne`), and whether a change of it is to be taken back yet. */
+  let gesture: { noted: boolean } | null = null;
   /**
    * A change to the doc, kept with the library soon; `what` makes it the one ⌘Z takes back. What it
    * says of a face it says of the same face on the other version of its album (a translation).
@@ -310,10 +342,27 @@ export const usePeople = create<PeopleState>((set, get) => {
   const change = (fn: (d: PeopleDoc) => PeopleDoc, what?: string) => {
     const d = get().doc;
     if (!d || get().docRoot !== useStore.getState().root) return;
-    set({ doc: mirrored(d, fn(d), twins()), ...(what ? { undo: { doc: d, what } } : {}) });
+    const was = get().undo;
+    let undo: PeopleUndo | null;
+    // Not one to take back (a file moved, say): it stays when an earlier change is taken back.
+    if (!what) undo = eachUndo(was, UNDO_MAX, fn);
+    else if (gesture?.noted && was) undo = { ...was, what };
+    else {
+      const s = useStore.getState();
+      undo = { doc: d, what, prev: eachUndo(was, UNDO_MAX - 1), ...(s.screen === "viewer" ? { inViewer: { top: s.undoStack[s.undoStack.length - 1] } } : {}) };
+      if (gesture) gesture.noted = true;
+    }
+    set({ doc: mirrored(d, fn(d), twins()), undo });
     peopleSave.schedule(get().docRoot!);
   };
   const resort = () => void get().sort();
+  /** Nobody is asked about these faces, and they are no one's. */
+  const unasked = (d: PeopleDoc, faces: number[]): PeopleDoc => {
+    const gone = new Set(faces);
+    return { ...d, no: [...new Set([...d.no, ...faces])], faces: Object.fromEntries(Object.entries(d.faces).filter(([id]) => !gone.has(Number(id)))) };
+  };
+  /** The groups with these faces go at once, before the matching has looked again. */
+  const outOfGroups = (faces: number[]) => set({ sorted: get().sorted && { ...get().sorted!, groups: get().sorted!.groups.filter((g) => !g.faces.some((f) => faces.includes(f))) } });
   /** Who is called this and may be who a face of this kind is (`mayBe`): one of that kind first. */
   const called = (d: PeopleDoc, name: string, kind: PersonKind): Person | undefined => {
     const all = Object.values(d.people).filter((p) => sameName(p.name, name));
@@ -360,8 +409,7 @@ export const usePeople = create<PeopleState>((set, get) => {
   const sortOnce = async () => {
     // What was said of a face before its twin was known (or made), said of the twin too.
     const was = get().doc;
-    const carried = was && carriedToTwins(was, twins());
-    if (carried) change((d) => ({ ...d, ...carried }));
+    if (was && carriedToTwins(was, twins())) change((d) => ({ ...d, ...carriedToTwins(d, twins()) }));
     const { doc, docRoot } = get();
     if (!doc || !docRoot || !get().faces.length) return set({ sorted: { matches: [], groups: [] } });
     const hints = await taggerHints(doc, get().faces);
@@ -550,10 +598,24 @@ export const usePeople = create<PeopleState>((set, get) => {
       return found;
     },
 
-    dismiss(faces) {
+    putAside(faces) {
+      change((d) => ({ ...unasked(d, faces), aside: [...new Set([...(d.aside ?? []), ...faces])] }), `${faces.length} face${faces.length === 1 ? "" : "s"} put aside`);
+      outOfGroups(faces);
+    },
+
+    notFaces(faces) {
       const gone = new Set(faces);
-      change((d) => ({ ...d, no: [...new Set([...d.no, ...faces])], faces: Object.fromEntries(Object.entries(d.faces).filter(([id]) => !gone.has(Number(id)))) }), `${faces.length} face${faces.length === 1 ? "" : "s"} put aside`);
-      set({ sorted: get().sorted && { ...get().sorted!, groups: get().sorted!.groups.filter((g) => !g.faces.some((f) => faces.includes(f))) } });
+      change((d) => ({ ...unasked(d, faces), aside: d.aside?.filter((f) => !gone.has(f)) }), faces.length === 1 ? "Not a face" : `${faces.length} aren't faces`);
+      outOfGroups(faces);
+    },
+
+    asOne(fn) {
+      gesture = { noted: false };
+      try {
+        fn();
+      } finally {
+        gesture = null;
+      }
     },
 
     notThem(faces, person) {
@@ -664,10 +726,11 @@ export const usePeople = create<PeopleState>((set, get) => {
 
     revert() {
       const u = get().undo;
-      if (!u) return;
-      change(() => u.doc);
+      const root = get().docRoot;
+      if (!u || !root || root !== useStore.getState().root) return;
+      set({ doc: u.doc, undo: u.prev });
+      peopleSave.schedule(root);
       u.home?.();
-      set({ undo: null });
       resort();
     },
 
@@ -852,6 +915,8 @@ export const usePeople = create<PeopleState>((set, get) => {
       const there = { ...(d.present ?? {}) };
       for (const [k, ids] of Object.entries(present)) there[k] = [...new Set([...(there[k] ?? []), ...ids])];
       change((doc) => ({ ...doc, people, faces, present: there, converted: { folder, made, tags: tagged, at: Date.now(), settings, added, present } }));
+      // Taken back by its own button: what was changed before it can't be any more.
+      set({ undo: null });
       // The tags go: from every picture, and the tags themselves.
       for (const tag of names) t.removeTag(tag);
       resort();
@@ -898,6 +963,7 @@ export const usePeople = create<PeopleState>((set, get) => {
         present,
         converted: null,
       }));
+      set({ undo: null });
       if (get().open && made.has(get().open!)) set({ open: null });
       resort();
       return Object.keys(c.tags).length;

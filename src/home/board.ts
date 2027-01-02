@@ -1,5 +1,5 @@
 import type { PictureFilter } from "../components/PictureFilters";
-import type { StickerSource } from "../scrapbook/model";
+import type { CustomSticker, ScrapDoc, StickerSource } from "../scrapbook/model";
 
 /**
  * The Home's board: blocks on a grid of twelve columns, each a window onto the library with its
@@ -474,6 +474,26 @@ export function mayShowOnHome(key: string, folders: FolderFilter | undefined, tr
   const t = trashDir?.replace(/\/+$/, "");
   if (t && under(key, t)) return false;
   return !folders || shownOnHome(key, folders);
+}
+
+/** Whether the Home is kept to some of the library's folders. */
+export const keptToFolders = (folders: FolderFilter | undefined): boolean => !!folders && folders.mode !== "all" && (folders.mode === "only" || folders.list.length > 0);
+
+/**
+ * Whether a Scrapbook board may show on the Home: with no picture on it, nor a sticker cut from one,
+ * out of a folder left out. One in the trash goes by where it was (`trashFrom`). A picture copied onto
+ * the board says nothing of where it came from, and is let through.
+ */
+export function boardMayShow(board: ScrapDoc, stickers: CustomSticker[], folders: FolderFilter | undefined, trashFrom: Record<string, string> = {}): boolean {
+  if (!folders || !keptToFolders(folders)) return true;
+  const may = (key: string) => shownOnHome(trashFrom[key] ?? key, folders);
+  return board.layers.every((l) => {
+    if (l.type === "photo") return !l.item || may(l.item);
+    if (l.type !== "sticker" || !("blob" in l.src)) return true;
+    const { blob } = l.src;
+    const from = stickers.find((s) => s.blob === blob);
+    return from?.source ? may(from.source) : !from?.sourceGone;
+  });
 }
 
 /** Whether a key is `from` or inside it: a folder's file, or a page of a PDF (`book.pdf#3`). */

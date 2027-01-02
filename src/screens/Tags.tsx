@@ -11,7 +11,7 @@ import { eachOnce, useStore } from "../store";
 import { dialogOpen, isTypingTarget } from "../lib/hotkeys";
 import { useScrollMemory } from "../lib/scrollMemory";
 import { useEngine } from "../plugins/engine";
-import { albumKeyOf, blockerOf, conflictsOf, descendantsOf, isAlbumTagKey, isTagFilter, nameOf, pathOf, tagsOfType, treeOfType, typeOf, useTags, inOrder, restoreTags, snapshotTags, type Suggestion, type TagSnapshot, indexedFresh } from "../tagsStore";
+import { albumKeyOf, blockerOf, conflictsOf, descendantsOf, isAlbumTagKey, isTagFilter, nameOf, pathOf, tagsOfType, treeOfType, typeOf, useTags, inOrder, restoreTags, sayYes, type Suggestion, type TagSnapshot, indexedFresh } from "../tagsStore";
 import type { MediaItem } from "../lib/types";
 import { ArrowLeft, CaretDown, CaretRight, Check, Cpu, Folder, GridFour, Info, MagnifyingGlass, Pause, PencilSimple, Play, Plus, RadioButton, SidebarSimple, Sparkle, SquaresFour, Stack, Stop, Tag as TagIcon, Trash, X, Books, Image as ImageIcon } from "@phosphor-icons/react";
 import { ask, askText } from "../components/Confirm";
@@ -267,8 +267,31 @@ export function Tags() {
     const bottom = viewport.top + viewport.h;
     return shownKeys.filter((k, i) => suggestedSet.has(k) && !d.tags[k]?.includes(t.filter) && !!layout.tiles[i] && layout.tiles[i].y + layout.tiles[i].h <= bottom + 1);
   }, [isTagView, showing, d, viewport, shownKeys, suggestedSet, layout, t.filter]);
-  const [accepted, setAccepted] = useState<{ tag: string; keys: string[]; snap: TagSnapshot } | null>(null);
-  useEffect(() => setAccepted(null), [t.filter]);
+  // What was said to this tag's suggestions, the last one last: each taken back by Undo or ⌘Z.
+  const [answers, setAnswers] = useState<{ tag: string; keys: string[]; yes?: TagSnapshot }[]>([]);
+  useEffect(() => setAnswers([]), [t.filter, s.root]);
+  const answer = (list: string[], yes: boolean) => {
+    const tag = t.filter;
+    const said = yes ? sayYes(list, tag) : undefined;
+    if (!yes) t.deny(tag, list);
+    setAnswers((a) => [...a.slice(-19), { tag, keys: list, yes: said }]);
+  };
+  const last = answers[answers.length - 1] as (typeof answers)[number] | undefined;
+  const takeBack = () => {
+    if (!last) return;
+    if (last.yes) restoreTags(last.yes);
+    else useTags.getState().undeny(last.tag, last.keys);
+    setAnswers((a) => a.slice(0, -1));
+  };
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (!last || !(e.metaKey || e.ctrlKey) || e.shiftKey || e.key.toLowerCase() !== "z" || isTypingTarget(e.target) || dialogOpen()) return;
+      e.preventDefault();
+      if (!e.repeat) takeBack();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  });
 
   const visible = useMemo(() => {
     const top = viewport.top - 400;
@@ -627,10 +650,10 @@ export function Tags() {
                         Unsure
                       </button>
                     </span>
-                    <button className="btn sm ghost" onClick={() => t.setTag(suggestedKeys.map((x) => x.key), t.filter, true)} title="Confirm every suggestion shown">
+                    <button className="btn sm ghost" onClick={() => answer(suggestedKeys.map((x) => x.key), true)} title="Confirm every suggestion shown">
                       <Check /> All
                     </button>
-                    <button className="btn sm ghost" onClick={() => t.deny(t.filter, suggestedKeys.map((x) => x.key))} title="Turn every suggestion down">
+                    <button className="btn sm ghost" onClick={() => answer(suggestedKeys.map((x) => x.key), false)} title="Turn every suggestion down">
                       <X /> All
                     </button>
                   </>
@@ -837,10 +860,10 @@ export function Tags() {
                       )}
                       {suggested && (
                         <span className="tags-tile-verdict">
-                          <button className="btn sm" title="Yes, it belongs" onClick={(e) => { e.stopPropagation(); t.setTag([k], t.filter, true); }}>
+                          <button className="btn sm" title="Yes, it belongs" onClick={(e) => { e.stopPropagation(); answer([k], true); }}>
                             <Check />
                           </button>
-                          <button className="btn sm" title="No, it doesn't" onClick={(e) => { e.stopPropagation(); t.deny(t.filter, [k]); }}>
+                          <button className="btn sm" title="No, it doesn't" onClick={(e) => { e.stopPropagation(); answer([k], false); }}>
                             <X />
                           </button>
                         </span>
@@ -851,14 +874,14 @@ export function Tags() {
                   );
                 })}
               </div>
-              {isTagView && showing !== "verified" && (seenSuggested.length > 0 || accepted) && (
+              {isTagView && showing !== "verified" && (seenSuggested.length > 0 || last) && (
                 <div className="tags-seen-bar panel">
-                  {accepted ? (
+                  {last ? (
                     <>
                       <span className="grow">
-                        {accepted.keys.length} tagged {label(accepted.tag)}.
+                        {last.yes ? `${last.keys.length} tagged ${label(last.tag)}.` : `${last.keys.length} turned down.`}
                       </span>
-                      <button className="btn sm ghost" onClick={() => (restoreTags(accepted.snap), setAccepted(null))}>
+                      <button className="btn sm ghost" onClick={takeBack} title="Take it back (⌘Z)">
                         Undo
                       </button>
                     </>
@@ -868,11 +891,7 @@ export function Tags() {
                   {seenSuggested.length > 0 && (
                     <button
                       className="btn sm primary"
-                      onClick={() => {
-                        const snap = snapshotTags(seenSuggested, t.filter);
-                        t.setTag(seenSuggested, t.filter, true);
-                        setAccepted({ tag: t.filter, keys: seenSuggested, snap });
-                      }}
+                      onClick={() => answer(seenSuggested, true)}
                       title="Yes to every suggestion you've scrolled past, down to the bottom of the view"
                     >
                       <Check /> Yes to the {seenSuggested.length} down to here

@@ -26,9 +26,9 @@ function oneFace(a: FaceView, b: FaceView): boolean {
 /**
  * Faces that are another one of their picture found twice (by an earlier version), to let go. The one
  * something was said of stays, else the surer. Two said to be different people both stay, and so does
- * one marked by hand.
+ * one marked by hand. One said not to be a face says nothing of another around the same face.
  */
-export function doubled(faces: readonly FaceView[], doc: Pick<PeopleDoc, "faces" | "no" | "not" | "people">): number[] {
+export function doubled(faces: readonly FaceView[], doc: Pick<PeopleDoc, "faces" | "no" | "aside" | "not" | "people">): number[] {
   const byPicture = new Map<string, FaceView[]>();
   for (const f of faces) {
     const here = byPicture.get(f.key);
@@ -36,6 +36,8 @@ export function doubled(faces: readonly FaceView[], doc: Pick<PeopleDoc, "faces"
     else byPicture.set(f.key, [f]);
   }
   const no = new Set(doc.no);
+  const aside = new Set(doc.aside);
+  const noFace = (f: FaceView) => no.has(f.id) && !aside.has(f.id);
   const portraits = new Set(Object.values(doc.people).map((p) => p.portrait));
   const whose = (f: FaceView) => {
     const given = doc.faces[String(f.id)];
@@ -48,7 +50,7 @@ export function doubled(faces: readonly FaceView[], doc: Pick<PeopleDoc, "faces"
     const kept: FaceView[] = [];
     for (const f of here.sort((a, b) => said(b) - said(a) || b.score - a.score)) {
       const mine = whose(f);
-      const same = kept.some((k) => oneFace(k, f) && (!mine || whose(k) === mine));
+      const same = kept.some((k) => oneFace(k, f) && noFace(k) === noFace(f) && (!mine || whose(k) === mine));
       if (same && !f.marked && !portraits.has(f.id)) gone.push(f.id);
       else kept.push(f);
     }
@@ -117,7 +119,7 @@ export function oneOfTwins<T>(list: readonly T[], face: (t: T) => number, twins:
   });
 }
 
-type Said = Pick<PeopleDoc, "faces" | "no" | "not">;
+type Said = Pick<PeopleDoc, "faces" | "no" | "aside" | "not">;
 
 const sameFace = (a: Said["faces"][string] | undefined, b: Said["faces"][string] | undefined) => a === b || (!!a && !!b && a.p === b.p && !!a.ok === !!b.ok && !!a.auto === !!b.auto);
 const sameNot = (a: string[] | undefined, b: string[] | undefined) => a === b || (a ?? []).join("\n") === (b ?? []).join("\n");
@@ -127,19 +129,23 @@ const sameNot = (a: string[] | undefined, b: string[] | undefined) => a === b ||
  * too: every change to the People document goes through this, so no way of saying it misses the twin.
  */
 export function mirrored<T extends Said>(before: T, after: T, twins: ReadonlyMap<number, number[]>): T {
-  if (!twins.size || (before.faces === after.faces && before.no === after.no && before.not === after.not)) return after;
+  if (!twins.size || (before.faces === after.faces && before.no === after.no && before.aside === after.aside && before.not === after.not)) return after;
   const wasNo = new Set(before.no);
   const isNo = new Set(after.no);
   const changed = new Set<number>();
   for (const id of new Set([...Object.keys(before.faces), ...Object.keys(after.faces)])) if (!sameFace(before.faces[id], after.faces[id])) changed.add(Number(id));
   for (const id of wasNo) if (!isNo.has(id)) changed.add(id);
   for (const id of isNo) if (!wasNo.has(id)) changed.add(id);
+  const wasAside = new Set(before.aside);
+  const isAside = new Set(after.aside);
+  for (const id of new Set([...wasAside, ...isAside])) if (wasAside.has(id) !== isAside.has(id)) changed.add(id);
   for (const id of new Set([...Object.keys(before.not), ...Object.keys(after.not)])) if (!sameNot(before.not[id], after.not[id])) changed.add(Number(id));
   const touched = [...changed].filter((id) => twins.has(id));
   if (!touched.length) return after;
   const faces = { ...after.faces };
   const not = { ...after.not };
   const said = new Set(after.no);
+  const aside = new Set(after.aside);
   for (const id of touched)
     for (const t of twins.get(id)!) {
       // Said of in this change itself: as said.
@@ -149,11 +155,13 @@ export function mirrored<T extends Said>(before: T, after: T, twins: ReadonlyMap
       else delete faces[String(t)];
       if (isNo.has(id)) said.add(t);
       else said.delete(t);
+      if (isAside.has(id)) aside.add(t);
+      else aside.delete(t);
       const n = after.not[String(id)];
       if (n) not[String(t)] = n;
       else delete not[String(t)];
     }
-  return { ...after, faces, no: [...said], not };
+  return { ...after, faces, no: [...said], ...(after.aside || aside.size ? { aside: [...aside] } : {}), not };
 }
 
 /**
@@ -167,6 +175,7 @@ export function carriedToTwins(doc: Said, twins: ReadonlyMap<number, number[]>):
   let not = doc.not;
   const no = new Set(doc.no);
   const was = no.size;
+  const aside = new Set(doc.aside);
   for (const [id, a] of Object.entries(doc.faces)) {
     if (a.auto) continue;
     for (const t of twins.get(Number(id)) ?? []) {
@@ -175,7 +184,7 @@ export function carriedToTwins(doc: Said, twins: ReadonlyMap<number, number[]>):
       faces[String(t)] = a.ok ? { p: a.p, ok: true } : { p: a.p };
     }
   }
-  for (const id of doc.no) for (const t of twins.get(id) ?? []) if (!faces[String(t)]) no.add(t);
+  for (const id of doc.no) for (const t of twins.get(id) ?? []) if (!faces[String(t)] && !no.has(t)) (no.add(t), aside.has(id) && aside.add(t));
   for (const [id, people] of Object.entries(doc.not))
     for (const t of twins.get(Number(id)) ?? []) {
       const add = people.filter((p) => faces[String(t)]?.p !== p && !not[String(t)]?.includes(p));
@@ -183,5 +192,5 @@ export function carriedToTwins(doc: Said, twins: ReadonlyMap<number, number[]>):
       if (not === doc.not) not = { ...doc.not };
       not[String(t)] = [...(not[String(t)] ?? []), ...add];
     }
-  return faces === doc.faces && no.size === was && not === doc.not ? null : { faces, no: [...no], not };
+  return faces === doc.faces && no.size === was && not === doc.not ? null : { faces, no: [...no], ...(doc.aside ? { aside: [...aside] } : {}), not };
 }

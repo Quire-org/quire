@@ -11,6 +11,7 @@
 //!   data/<id>/storage.json, settings.json
 //!   state.json           enabled, granted permissions, source, vault flag
 
+use crate::jobctl::Control;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
@@ -131,10 +132,34 @@ fn pinned_on_hugging_face(repository: &str, revision: &str) -> bool {
     if repository.is_empty() {
         return revision.is_empty() || commit;
     }
-    let part = |p: &str| !p.is_empty() && p != "." && p != ".." && p.chars().all(|c| c.is_ascii_alphanumeric() || "._-".contains(c));
+    let part = |p: &str| !p.is_empty() && p.len() <= 96 && p != "." && !p.contains("..") && p.chars().all(|c| c.is_ascii_alphanumeric() || "._-".contains(c));
     let mut parts = repository.split('/');
     let two = matches!((parts.next(), parts.next(), parts.next()), (Some(owner), Some(name), None) if part(owner) && part(name));
     two && commit
+}
+
+/// The ids of the engine's own models (`engine/src/models.rs`), and the word that means every model:
+/// not for a plugin's.
+const ENGINE_MODELS: &[&str] = &["base", "manga-ocr", "hayai-ocr", "qwen3.5-4b", "gemma4-e4b-it", "gemma4-12b-it", "siglip2", "pixai", "cutout", "faces", "characters", "all"];
+
+/// What the engine couldn't read of a model a plugin brings: a field of another kind than it takes.
+fn misread(om: &serde_json::Value) -> Option<&'static str> {
+    let text = |v: &serde_json::Value| v.is_null() || v.is_string();
+    let yes_no = |v: &serde_json::Value| v.is_null() || v.is_boolean();
+    // Left out is fine; null isn't.
+    let null = |o: &serde_json::Value| o.as_object().is_none_or(|o| o.values().any(|v| v.is_null()));
+    let files = om["files"].as_array().into_iter().flatten();
+    if null(om) || files.clone().any(null) {
+        Some("leave out what has no value, rather than null")
+    } else if !text(&om["note"]) || files.clone().any(|f| !text(&f["repository"]) || !text(&f["revision"])) {
+        Some("note, repository and revision are text")
+    } else if !yes_no(&om["runtimes"]) || files.clone().any(|f| !yes_no(&f["dataset"])) {
+        Some("runtimes and dataset are true or false")
+    } else if files.clone().any(|f| !f["size"].is_null() && f["size"].as_u64().is_none()) {
+        Some("a file's size is a whole number of bytes")
+    } else {
+        None
+    }
 }
 
 pub fn validate(m: &Manifest) -> Result<(), String> {
@@ -163,6 +188,12 @@ pub fn validate(m: &Manifest) -> Result<(), String> {
         let id = om["id"].as_str().unwrap_or("");
         if !valid_id(id) || om["name"].as_str().is_none_or(|n| n.trim().is_empty()) || !om["files"].as_array().is_some_and(|f| !f.is_empty() && f.len() <= 20 && f.iter().all(|f| f["name"].as_str().is_some_and(safe_rel))) {
             return Err(format!("each of ownModels needs an id (a-z, 0-9, -), a name and 1 to 20 files with relative names (\"{id}\")"));
+        }
+        if ENGINE_MODELS.contains(&id) {
+            return Err(format!("ownModels' \"{id}\" is the engine's own: give the model another id"));
+        }
+        if let Some(why) = misread(om) {
+            return Err(format!("ownModels' \"{id}\": {why}"));
         }
         if !m.models.iter().any(|x| x == id) {
             return Err(format!("ownModels' \"{id}\" must be named in models too"));
@@ -311,6 +342,23 @@ pub struct Inspected {
     pub kind: String,
     /// Normalised link or path, shown to the user.
     pub location: String,
+    /// The commit looked at (GitHub): the one installed then.
+    pub commit: Option<String>,
+    /// Where the plugin installed with this id comes from, when that is somewhere else: installing
+    /// puts this one in its place.
+    pub replaces: Option<String>,
+}
+
+/// What the reader agreed to install, as `Registry::inspect` showed it.
+#[derive(Debug, Clone, Default)]
+pub struct Agreed {
+    pub granted: Vec<String>,
+    /// The plugin it was.
+    pub id: Option<String>,
+    /// The commit it was at.
+    pub commit: Option<String>,
+    /// Put in place of a plugin with its id from somewhere else, without what that one kept.
+    pub drop_data: bool,
 }
 
 /// Base URLs for GitHub; tests point them at a local server.
@@ -443,18 +491,38 @@ fn now_ms() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
 }
 
-fn write_atomic(p: &Path, bytes: &[u8]) -> Result<(), String> {
+/// Held while what is kept of the plugins (what is installed, a plugin's storage and settings) is read,
+/// changed and written, as one: two changes at once each keep the other.
+static CHANGING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn changing() -> std::sync::MutexGuard<'static, ()> {
+    CHANGING.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+fn write_kept(p: &Path, bytes: &[u8]) -> Result<(), String> {
     if let Some(d) = p.parent() {
         fs::create_dir_all(d).map_err(|e| e.to_string())?;
     }
-    let tmp = p.with_extension("tmp");
-    fs::write(&tmp, bytes).map_err(|e| e.to_string())?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+    crate::fsx::write_private(p, bytes)
+}
+
+/// A file of those, to be changed: empty when there is none yet. One that is damaged is set aside
+/// beside it (`….damaged`), and a new one starts; one that can't be read is an error, never written over.
+fn read_to_change<T: serde::de::DeserializeOwned + Default>(p: &Path) -> Result<T, String> {
+    let bytes = match fs::read(p) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(T::default()),
+        Err(e) => return Err(format!("{} couldn't be read: {e}", p.display())),
+    };
+    match serde_json::from_slice(&bytes) {
+        Ok(v) => Ok(v),
+        Err(_) => {
+            let mut aside = p.as_os_str().to_owned();
+            aside.push(".damaged");
+            fs::rename(p, aside).map_err(|e| format!("{} is damaged and couldn't be set aside: {e}", p.display()))?;
+            Ok(T::default())
+        }
     }
-    fs::rename(&tmp, p).map_err(|e| e.to_string())
 }
 
 fn copy_tree(src: &Path, dst: &Path) -> Result<(), String> {
@@ -572,7 +640,7 @@ fn check_download_url(url: &str) -> Result<reqwest::Url, String> {
     }
 }
 
-fn http_get(url: &str, accept: Option<&str>, token: Option<&str>) -> Result<Vec<u8>, String> {
+fn http_get(url: &str, accept: Option<&str>, token: Option<&str>, ctl: &Control) -> Result<Vec<u8>, String> {
     let u = check_download_url(url)?;
     let mut req = client()?.get(u);
     if let Some(a) = accept {
@@ -595,30 +663,39 @@ fn http_get(url: &str, accept: Option<&str>, token: Option<&str>) -> Result<Vec<
     if !resp.status().is_success() {
         return Err(format!("GitHub answered HTTP {status}"));
     }
-    read_capped(resp, MAX_ZIP as usize, "the download is larger than 50 MB")
+    read_capped(resp, MAX_ZIP as usize, "the download is larger than 50 MB", ctl)
 }
 
 /// Asked of GitHub as anyone first, so nothing ties a public plugin to an account; not found, then
 /// as the user signed in, for a private repository.
-fn gh_get(url: &str, accept: Option<&str>) -> Result<Vec<u8>, String> {
-    match http_get(url, accept, None) {
-        Err(e) if e.starts_with("not found") => crate::github::signed_in(|token| http_get(url, accept, Some(token))).unwrap_or(Err(e)),
+fn gh_get(url: &str, accept: Option<&str>, ctl: &Control) -> Result<Vec<u8>, String> {
+    match http_get(url, accept, None, ctl) {
+        Err(e) if e.starts_with("not found") => crate::github::signed_in(|token| http_get(url, accept, Some(token), ctl)).unwrap_or(Err(e)),
         other => other,
     }
 }
 
-/// A response body read up to `cap` bytes, and refused past it, rather than taken whole first.
-fn read_capped(resp: reqwest::blocking::Response, cap: usize, over: &str) -> Result<Vec<u8>, String> {
-    use std::io::Read;
+/// A response body read up to `cap` bytes, and refused past it, rather than taken whole first. Ends
+/// ("stopped") when the job it is for is stopped.
+fn read_capped(mut resp: reqwest::blocking::Response, cap: usize, over: &str, ctl: &Control) -> Result<Vec<u8>, String> {
     if resp.content_length().is_some_and(|n| n > cap as u64) {
         return Err(over.into());
     }
     let mut buf = Vec::new();
-    resp.take(cap as u64 + 1).read_to_end(&mut buf).map_err(|e| e.to_string())?;
-    if buf.len() > cap {
-        return Err(over.into());
+    let mut piece = vec![0u8; 64 * 1024];
+    loop {
+        if ctl.stopped() {
+            return Err("stopped".into());
+        }
+        let n = resp.read(&mut piece).map_err(|e| e.to_string())?;
+        if n == 0 {
+            return Ok(buf);
+        }
+        buf.extend_from_slice(&piece[..n]);
+        if buf.len() > cap {
+            return Err(over.into());
+        }
     }
-    Ok(buf)
 }
 
 impl Registry {
@@ -626,7 +703,7 @@ impl Registry {
     /// this commit, so the manifest that was approved is the code that runs.
     fn gh_commit(&self, r: &GitHubRef) -> Result<String, String> {
         let url = format!("{}/repos/{}/{}/commits/{}", self.gh.api, r.owner, r.repo, r.git_ref.as_deref().unwrap_or("HEAD"));
-        let body = gh_get(&url, Some("application/vnd.github.sha"))?;
+        let body = gh_get(&url, Some("application/vnd.github.sha"), &Control::default())?;
         let sha = String::from_utf8_lossy(&body).trim().to_ascii_lowercase();
         if sha.len() != 40 || !sha.chars().all(|c| c.is_ascii_hexdigit()) {
             return Err("GitHub did not return a commit for that link".into());
@@ -638,13 +715,14 @@ impl Registry {
         let sub = r.path.as_ref().map(|p| format!("{p}/")).unwrap_or_default();
         let url = format!("{}/{}/{}/{}/{}plugin.json", self.gh.raw, r.owner, r.repo, commit, sub);
         // raw.githubusercontent.com is for public files: a private repository's comes from the API.
-        let bytes = http_get(&url, None, None)
+        let nothing_stops_it = Control::default();
+        let bytes = http_get(&url, None, None, &nothing_stops_it)
             .or_else(|e| {
                 if !e.starts_with("not found") {
                     return Err(e);
                 }
                 let url = format!("{}/repos/{}/{}/contents/{}plugin.json?ref={}", self.gh.api, r.owner, r.repo, sub, commit);
-                crate::github::signed_in(|token| http_get(&url, Some("application/vnd.github.raw+json"), Some(token))).unwrap_or(Err(e))
+                crate::github::signed_in(|token| http_get(&url, Some("application/vnd.github.raw+json"), Some(token), &nothing_stops_it)).unwrap_or(Err(e))
             })
             .map_err(|e| if e.starts_with("not found") { format!("no plugin.json in {}", r.url()) } else { e })?;
         let m: Manifest = serde_json::from_slice(&bytes).map_err(|e| format!("plugin.json: {e}"))?;
@@ -652,8 +730,8 @@ impl Registry {
         Ok(m)
     }
 
-    fn gh_archive(&self, r: &GitHubRef, commit: &str) -> Result<Vec<u8>, String> {
-        gh_get(&format!("{}/repos/{}/{}/zipball/{}", self.gh.api, r.owner, r.repo, commit), None)
+    fn gh_archive(&self, r: &GitHubRef, commit: &str, ctl: &Control) -> Result<Vec<u8>, String> {
+        gh_get(&format!("{}/repos/{}/{}/zipball/{}", self.gh.api, r.owner, r.repo, commit), None, ctl)
     }
 }
 
@@ -723,7 +801,7 @@ fn with_headers(mut b: reqwest::blocking::RequestBuilder, headers: &BTreeMap<Str
 
 /// An image for Find's grid or preview, with the headers its plugin says the host wants (a Referer).
 pub fn find_image(granted: &[String], url: &str, headers: &BTreeMap<String, String>) -> Result<Vec<u8>, String> {
-    read_capped(find_response(granted, url, headers, 60)?, MAX_FIND_IMAGE, "the image is larger than 20 MB")
+    read_capped(find_response(granted, url, headers, 60)?, MAX_FIND_IMAGE, "the image is larger than 20 MB", &Control::default())
 }
 
 /// An animation's frames, in their zip, to play in Find. `more(bytes so far)` is asked after each
@@ -848,7 +926,7 @@ pub fn plugin_fetch(granted: &[String], req: &FetchRequest) -> Result<FetchRespo
     let resp = b.send().map_err(|e| format!("request failed: {e}"))?;
     let status = resp.status().as_u16();
     let headers = resp.headers().iter().filter_map(|(k, v)| v.to_str().ok().map(|v| (k.to_string(), v.to_string()))).collect();
-    let bytes = read_capped(resp, MAX_FETCH_BODY, "response is larger than 20 MB")?;
+    let bytes = read_capped(resp, MAX_FETCH_BODY, "response is larger than 20 MB", &Control::default())?;
     Ok(match String::from_utf8(bytes.to_vec()) {
         Ok(s) => FetchResponse { status, headers, body: Some(s), body_base64: None },
         Err(_) => FetchResponse { status, headers, body: None, body_base64: Some(base64::engine::general_purpose::STANDARD.encode(&bytes)) },
@@ -870,8 +948,12 @@ impl Registry {
     pub fn load_state(&self) -> BTreeMap<String, PluginState> {
         fs::read(self.state_path()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
     }
+    /// What is installed, to be changed (see `read_to_change`).
+    fn state_to_change(&self) -> Result<BTreeMap<String, PluginState>, String> {
+        read_to_change(&self.state_path())
+    }
     fn save_state(&self, s: &BTreeMap<String, PluginState>) -> Result<(), String> {
-        write_atomic(&self.state_path(), &serde_json::to_vec_pretty(s).map_err(|e| e.to_string())?)
+        write_kept(&self.state_path(), &serde_json::to_vec_pretty(s).map_err(|e| e.to_string())?)
     }
     pub fn installed_dir(&self, id: &str) -> PathBuf {
         self.base.join("installed").join(id)
@@ -972,9 +1054,43 @@ impl Registry {
         out
     }
 
-    fn commit_install(&self, m: &Manifest, files: &Path, source: String, granted: Vec<String>, link: bool, github: Option<(GitHubRef, String)>) -> Result<(), String> {
-        let mut st = self.load_state();
+    /// What an install or update cut short left: a plugin whose files were on their way out gets them
+    /// back, and what was on its way in goes. Called as the app starts.
+    pub fn tidy(&self) {
+        let names = |dir: &Path| fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect::<Vec<_>>();
+        for name in names(&self.base).iter().filter(|n| n.starts_with(".extract-")) {
+            let _ = fs::remove_dir_all(self.base.join(name));
+        }
+        let installed = self.base.join("installed");
+        for name in names(&installed) {
+            let Some((id, what)) = name.strip_prefix('.').and_then(|n| n.rsplit_once('.')) else { continue };
+            if what == "old" && valid_id(id) && !installed.join(id).exists() {
+                let _ = fs::rename(installed.join(&name), installed.join(id));
+            } else if what == "old" || what == "new" {
+                let _ = fs::remove_dir_all(installed.join(&name));
+            }
+        }
+    }
+
+    /// Where the plugin installed with this id comes from, when that isn't `source` (a repository, or a
+    /// folder in place).
+    fn from_elsewhere(prev: Option<&PluginState>, github: Option<&GitHubRef>, folder: &Path) -> Option<String> {
+        let p = prev?;
+        let same = match (&p.github, github) {
+            (Some(a), Some(b)) => a.owner.eq_ignore_ascii_case(&b.owner) && a.repo.eq_ignore_ascii_case(&b.repo),
+            (None, None) => p.linked.as_deref().map(Path::new) == Some(folder),
+            _ => false,
+        };
+        (!same).then(|| p.source.clone())
+    }
+
+    fn commit_install(&self, m: &Manifest, files: &Path, source: String, agreed: Agreed, github: Option<(GitHubRef, String)>) -> Result<(), String> {
+        let Agreed { granted, drop_data, .. } = agreed;
+        let link = github.is_none();
+        let _changing = changing();
+        let mut st = self.state_to_change()?;
         let prev = st.get(&m.id).cloned();
+        let elsewhere = Self::from_elsewhere(prev.as_ref(), github.as_ref().map(|(r, _)| r), files).is_some();
         if let Some(p) = &prev {
             // Same id from somewhere else: replace it, but never delete a linked folder.
             if p.linked.is_none() && link {
@@ -1006,7 +1122,8 @@ impl Registry {
             m.id.clone(),
             PluginState {
                 enabled: prev.as_ref().map(|p| p.enabled).unwrap_or(true),
-                allow_vault: prev.as_ref().map(|p| p.allow_vault).unwrap_or(false),
+                // The vault was opened to the plugin from there, not to whatever has its id.
+                allow_vault: !elsewhere && prev.as_ref().is_some_and(|p| p.allow_vault),
                 granted,
                 source,
                 linked: link.then(|| files.to_string_lossy().into_owned()),
@@ -1015,7 +1132,11 @@ impl Registry {
                 installed_at: now_ms(),
             },
         );
-        self.save_state(&st)
+        self.save_state(&st)?;
+        if elsewhere && drop_data {
+            let _ = fs::remove_dir_all(self.data_dir(&m.id));
+        }
+        Ok(())
     }
 
     /// Look at a GitHub link or folder without installing anything.
@@ -1024,46 +1145,55 @@ impl Registry {
             Source::Local(_) if cfg!(mobile) => Err(NO_FOLDERS_HERE.into()),
             Source::Local(dir) => {
                 let m = Self::read_manifest(&dir)?;
-                Ok(Inspected { manifest: m, kind: "local".into(), location: dir.to_string_lossy().into_owned() })
+                let replaces = Self::from_elsewhere(self.load_state().get(&m.id), None, &dir);
+                Ok(Inspected { manifest: m, kind: "local".into(), location: dir.to_string_lossy().into_owned(), commit: None, replaces })
             }
             Source::GitHub(r) => {
                 let commit = self.gh_commit(&r)?;
                 let m = self.gh_manifest(&r, &commit)?;
                 runs_here(&m)?;
-                Ok(Inspected { manifest: m, kind: "github".into(), location: r.url() })
+                let replaces = Self::from_elsewhere(self.load_state().get(&m.id), Some(&r), Path::new(""));
+                Ok(Inspected { manifest: m, kind: "github".into(), location: r.url(), commit: Some(commit), replaces })
             }
         }
     }
 
-    /// Install from a GitHub link (downloaded) or a folder (used in place).
-    /// `expect_id`, when given, must match the plugin found there.
-    pub fn install(&self, input: &str, granted: Vec<String>, expect_id: Option<&str>) -> Result<Manifest, String> {
+    /// Install from a GitHub link (downloaded) or a folder (used in place): the plugin and the commit
+    /// the reader looked at, when `agreed` names them, whatever was pushed since.
+    pub fn install(&self, input: &str, agreed: Agreed, ctl: &Control) -> Result<Manifest, String> {
         match parse_source(input)? {
             Source::Local(_) if cfg!(mobile) => Err(NO_FOLDERS_HERE.into()),
             Source::Local(dir) => {
                 let m = Self::read_manifest(&dir)?;
-                check_id(&m, expect_id)?;
-                self.commit_install(&m, &dir, dir.to_string_lossy().into_owned(), granted, true, None)?;
+                check_id(&m, agreed.id.as_deref())?;
+                self.commit_install(&m, &dir, dir.to_string_lossy().into_owned(), agreed, None)?;
                 Ok(m)
             }
             Source::GitHub(r) => {
-                let commit = self.gh_commit(&r)?;
-                self.install_github(&r, &commit, granted, expect_id)
+                let commit = match &agreed.commit {
+                    Some(c) if c.len() == 40 && c.chars().all(|c| c.is_ascii_hexdigit()) => c.clone(),
+                    Some(_) => return Err("not a commit".into()),
+                    None => self.gh_commit(&r)?,
+                };
+                self.install_github(&r, &commit, agreed, ctl)
             }
         }
     }
 
-    fn install_github(&self, r: &GitHubRef, commit: &str, granted: Vec<String>, expect_id: Option<&str>) -> Result<Manifest, String> {
-        let bytes = self.gh_archive(r, commit)?;
+    fn install_github(&self, r: &GitHubRef, commit: &str, agreed: Agreed, ctl: &Control) -> Result<Manifest, String> {
+        let bytes = self.gh_archive(r, commit, ctl)?;
         let tmp = self.base.join(format!(".extract-{}", hex::encode(rand_bytes(6))));
         let _ = fs::remove_dir_all(&tmp);
         fs::create_dir_all(&tmp).map_err(|e| e.to_string())?;
         let res = (|| {
             let root = extract_zip(&bytes, &tmp, r.path.as_deref())?;
             let m = Self::read_manifest(&root)?;
-            check_id(&m, expect_id)?;
+            check_id(&m, agreed.id.as_deref())?;
             runs_here(&m)?;
-            self.commit_install(&m, &root, r.url(), granted, false, Some((r.clone(), commit.to_string())))?;
+            if ctl.stopped() {
+                return Err("stopped".into());
+            }
+            self.commit_install(&m, &root, r.url(), agreed, Some((r.clone(), commit.to_string())))?;
             Ok(m)
         })();
         let _ = fs::remove_dir_all(&tmp);
@@ -1098,7 +1228,7 @@ impl Registry {
     /// for again, it must still be that commit (one pushed since asks for what the reader never saw).
     /// Of the permissions it newly asks for, only those in `accept` (the ones shown and agreed to)
     /// are granted; the rest stay denied and the plugin runs without them.
-    pub fn apply_update(&self, id: &str, commit: &str, accept: &[String]) -> Result<Manifest, String> {
+    pub fn apply_update(&self, id: &str, commit: &str, accept: &[String], ctl: &Control) -> Result<Manifest, String> {
         let info = self.check_update(id)?.ok_or("already up to date")?;
         if !info.commit.eq_ignore_ascii_case(commit) {
             return Err("the update changed since you looked: look once more".into());
@@ -1108,11 +1238,12 @@ impl Registry {
         let r = prev.github.clone().ok_or("not installed from GitHub")?;
         let mut granted = prev.granted.clone();
         granted.extend(info.new_permissions.iter().filter(|p| accept.contains(p)).cloned());
-        self.install_github(&r, &info.commit, granted, Some(id))
+        self.install_github(&r, &info.commit, Agreed { granted, id: Some(id.into()), ..Default::default() }, ctl)
     }
 
     pub fn set_state(&self, id: &str, enabled: Option<bool>, allow_vault: Option<bool>, granted: Option<Vec<String>>) -> Result<PluginState, String> {
-        let mut st = self.load_state();
+        let _changing = changing();
+        let mut st = self.state_to_change()?;
         let s = st.get_mut(id).ok_or("plugin is not installed")?;
         if let Some(v) = enabled {
             s.enabled = v;
@@ -1132,7 +1263,8 @@ impl Registry {
         if !valid_id(id) {
             return Err("bad id".into());
         }
-        let mut st = self.load_state();
+        let _changing = changing();
+        let mut st = self.state_to_change()?;
         let s = st.remove(id).ok_or("plugin is not installed")?;
         if s.linked.is_none() {
             let _ = fs::remove_dir_all(self.installed_dir(id));
@@ -1152,18 +1284,19 @@ impl Registry {
     }
 
     pub fn storage_set(&self, id: &str, key: &str, value: serde_json::Value) -> Result<(), String> {
-        let mut v = self.storage_get(id);
-        let obj = v.as_object_mut().ok_or("storage is corrupted")?;
+        let p = self.data_dir(id).join("storage.json");
+        let _changing = changing();
+        let mut obj: serde_json::Map<String, serde_json::Value> = read_to_change(&p)?;
         if value.is_null() {
             obj.remove(key);
         } else {
             obj.insert(key.into(), value);
         }
-        let bytes = serde_json::to_vec(&v).map_err(|e| e.to_string())?;
+        let bytes = serde_json::to_vec(&obj).map_err(|e| e.to_string())?;
         if bytes.len() > MAX_STORAGE {
             return Err("plugin storage is limited to 5 MB".into());
         }
-        write_atomic(&self.data_dir(id).join("storage.json"), &bytes)
+        write_kept(&p, &bytes)
     }
 
     pub fn settings_get(&self, id: &str) -> serde_json::Value {
@@ -1174,7 +1307,8 @@ impl Registry {
         if !values.is_object() {
             return Err("settings must be an object".into());
         }
-        write_atomic(&self.data_dir(id).join("settings.json"), &serde_json::to_vec_pretty(&values).map_err(|e| e.to_string())?)
+        let _changing = changing();
+        write_kept(&self.data_dir(id).join("settings.json"), &serde_json::to_vec_pretty(&values).map_err(|e| e.to_string())?)
     }
 }
 
@@ -1343,6 +1477,14 @@ mod tests {
         }
     }
 
+    fn none() -> Control {
+        Control::default()
+    }
+
+    fn allow(perms: &[&str]) -> Agreed {
+        Agreed { granted: perms.iter().map(|p| p.to_string()).collect(), ..Default::default() }
+    }
+
     fn make_zip(files: &[(&str, &[u8])]) -> Vec<u8> {
         let mut buf = Cursor::new(Vec::new());
         {
@@ -1438,6 +1580,81 @@ mod tests {
         }
         m.own_models = vec![serde_json::json!({ "id": "my-model", "name": "x", "files": [file] }); 11];
         assert!(validate(&m).unwrap_err().contains("at most 10"));
+    }
+
+    #[test]
+    fn a_model_the_engine_couldnt_take_is_refused_with_the_plugin() {
+        let mut m = manifest("page-cleaner", "2.0.0", &["engine"]);
+        let model = |id: &str, more: serde_json::Value, file: serde_json::Value| {
+            let mut v = serde_json::json!({ "id": id, "name": "x", "files": [{ "name": "seg.pt" }] });
+            v.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+            v["files"][0].as_object_mut().unwrap().extend(file.as_object().unwrap().clone());
+            v
+        };
+        let none = || serde_json::json!({});
+        let mut ok = |id: &str, more, file| {
+            m.models = vec![id.into()];
+            m.own_models = vec![model(id, more, file)];
+            validate(&m)
+        };
+        assert!(ok("mine", serde_json::json!({ "note": "n", "runtimes": true }), serde_json::json!({ "size": 5, "dataset": false })).is_ok());
+        for bad in [serde_json::json!({ "note": 1 }), serde_json::json!({ "runtimes": "yes" }), serde_json::json!({ "note": null })] {
+            assert!(ok("mine", bad.clone(), none()).is_err(), "{bad}");
+        }
+        for bad in [serde_json::json!({ "size": "5" }), serde_json::json!({ "size": -1 }), serde_json::json!({ "size": 1.5 }), serde_json::json!({ "dataset": 1 }), serde_json::json!({ "size": null })] {
+            assert!(ok("mine", none(), bad.clone()).is_err(), "{bad}");
+        }
+        // Every model the engine lists is one a plugin can't name its own after.
+        let engine = include_str!("../../engine/src/models.rs");
+        let (_, list) = engine.split_once("static MODELS").expect("the engine's models");
+        let ids: Vec<&str> = list.lines().take_while(|l| *l != "];").filter_map(|l| l.trim().strip_prefix("id: \"")?.strip_suffix("\",")).collect();
+        assert!(ids.len() >= 11, "{ids:?}");
+        for id in ids.into_iter().chain(["all"]) {
+            assert!(ENGINE_MODELS.contains(&id), "{id}");
+        }
+        assert!(ok("all", none(), none()).unwrap_err().contains("engine's own"));
+    }
+
+    #[test]
+    fn what_a_plugin_keeps_survives_changes_at_once_and_a_damaged_file_is_set_aside() {
+        let base = tmp("kept");
+        let reg = Registry::new(base.clone());
+        std::thread::scope(|s| {
+            for n in 0..16 {
+                let reg = &reg;
+                s.spawn(move || reg.storage_set("demo", &format!("k{n}"), n.into()).unwrap());
+            }
+        });
+        assert_eq!(reg.storage_get("demo").as_object().unwrap().len(), 16);
+        let p = reg.data_dir("demo").join("storage.json");
+        fs::write(&p, b"{\"k1\": 1, ").unwrap();
+        assert_eq!(reg.storage_get("demo"), serde_json::json!({}), "reading leaves it where it is");
+        reg.storage_set("demo", "new", 1.into()).unwrap();
+        assert_eq!(reg.storage_get("demo"), serde_json::json!({ "new": 1 }));
+        assert_eq!(fs::read(reg.data_dir("demo").join("storage.json.damaged")).unwrap(), b"{\"k1\": 1, ");
+        // One that can't be read is never written over.
+        fs::create_dir_all(reg.state_path()).unwrap();
+        assert!(reg.set_state("demo", Some(true), None, None).unwrap_err().contains("couldn't be read"));
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn what_an_install_cut_short_left_is_tidied() {
+        let base = tmp("tidy");
+        let reg = Registry::new(base.clone());
+        let at = |p: &str| base.join("installed").join(p);
+        for p in [".gone.old", ".here.old", "here", ".here.new"] {
+            fs::create_dir_all(at(p)).unwrap();
+            fs::write(at(p).join("index.js"), p).unwrap();
+        }
+        fs::create_dir_all(base.join(".extract-00ff")).unwrap();
+        reg.tidy();
+        let mut left: Vec<_> = fs::read_dir(base.join("installed")).unwrap().flatten().map(|e| e.file_name().into_string().unwrap()).collect();
+        left.sort();
+        assert_eq!(left, ["gone", "here"]);
+        assert_eq!((fs::read(at("gone/index.js")).unwrap(), fs::read(at("here/index.js")).unwrap()), (b".gone.old".to_vec(), b"here".to_vec()));
+        assert!(!base.join(".extract-00ff").exists());
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]
@@ -1537,7 +1754,7 @@ mod tests {
 
         // There and small: listed with the plugin, ready to show.
         fs::write(src.join("art/logo.png"), b"\x89PNG").unwrap();
-        reg.install(src.to_str().unwrap(), vec![], None).unwrap();
+        reg.install(src.to_str().unwrap(), Agreed::default(), &none()).unwrap();
         let listed = reg.list().into_iter().find(|p| p.id == "logo").unwrap();
         assert_eq!(listed.icon.as_deref(), Some("data:image/png;base64,iVBORw=="));
         // A plugin naming none has none.
@@ -1558,7 +1775,7 @@ mod tests {
 
         let seen = reg.inspect(src.to_str().unwrap()).unwrap();
         assert_eq!((seen.kind.as_str(), seen.manifest.id.as_str()), ("local", "demo"));
-        let m = reg.install(&format!("{}/plugin.json", src.display()), vec!["storage".into(), "media:read".into()], None).unwrap();
+        let m = reg.install(&format!("{}/plugin.json", src.display()), allow(&["storage", "media:read"]), &none()).unwrap();
         assert_eq!(m.id, "demo");
         let st = reg.load_state();
         assert_eq!(st["demo"].granted, vec!["storage".to_string()], "grants are limited to what the manifest asks");
@@ -1595,7 +1812,7 @@ mod tests {
         fs::create_dir_all(&src).unwrap();
         fs::write(src.join("plugin.json"), serde_json::to_vec(&manifest("demo", "1.0.0", &["find", "sites"])).unwrap()).unwrap();
         fs::write(src.join("index.js"), b"").unwrap();
-        reg.install(&format!("{}/plugin.json", src.display()), vec!["find".into(), "sites".into()], None).unwrap();
+        reg.install(&format!("{}/plugin.json", src.display()), allow(&["find", "sites"]), &none()).unwrap();
         assert!(set_sites("demo", vec!["*.example.org".into()]).is_err(), "a domain, not a pattern");
         assert!(set_sites("demo", vec!["not a host".into()]).is_err());
         assert_eq!(set_sites("demo", vec![" Example.ORG ".into(), "example.org".into(), "gallery.example.net".into()]).unwrap(), vec!["example.org".to_string(), "gallery.example.net".to_string()]);
@@ -1674,7 +1891,15 @@ mod tests {
         let seen = reg.inspect(link).unwrap();
         assert_eq!((seen.kind.as_str(), seen.manifest.version.as_str()), ("github", "1.0.0"));
         assert_eq!(seen.location, link);
-        reg.install(link, vec!["storage".into()], None).unwrap();
+        // Pushed after the reader looked: what they saw is what is installed.
+        publish(&"f".repeat(40), &m1, b"not seen");
+        assert!(seen.replaces.is_none());
+        let stopped = Control::default();
+        stopped.stop();
+        assert_eq!(reg.install(link, Agreed { commit: seen.commit.clone(), ..allow(&["storage"]) }, &stopped).unwrap_err(), "stopped");
+        assert!(reg.load_state().is_empty());
+        reg.install(link, Agreed { id: Some("upd".into()), commit: seen.commit, ..allow(&["storage"]) }, &none()).unwrap();
+        publish(&c1, &m1, b"v1");
         assert_eq!(fs::read(reg.installed_dir("upd").join("index.js")).unwrap(), b"v1");
         assert!(!reg.installed_dir("upd").join("README.md").exists(), "only the plugin's folder is kept");
         assert_eq!(reg.load_state()["upd"].commit.as_deref(), Some(c1.as_str()));
@@ -1691,7 +1916,7 @@ mod tests {
         assert_eq!(info.new_permissions, vec!["overlay".to_string()]);
 
         // Declining new permissions still updates, without granting them.
-        let m = reg.apply_update("upd", &c2, &[]).unwrap();
+        let m = reg.apply_update("upd", &c2, &[], &none()).unwrap();
         assert_eq!(m.version, "1.1.0");
         assert_eq!(fs::read(reg.installed_dir("upd").join("index.js")).unwrap(), b"v2");
         assert_eq!(reg.effective_permissions("upd"), vec!["storage".to_string()]);
@@ -1706,7 +1931,7 @@ mod tests {
         let seen = reg.check_update("upd").unwrap().expect("update available");
         assert_eq!(seen.new_permissions, vec!["overlay".to_string(), "viewer".to_string()]);
         publish(&c5, &m4, b"v4");
-        let err = reg.apply_update("upd", &seen.commit, &seen.new_permissions).unwrap_err();
+        let err = reg.apply_update("upd", &seen.commit, &seen.new_permissions, &none()).unwrap_err();
         assert!(err.contains("changed"), "{err}");
         assert_eq!(fs::read(reg.installed_dir("upd").join("index.js")).unwrap(), b"v2");
         assert_eq!(reg.effective_permissions("upd"), vec!["storage".to_string()]);
@@ -1714,14 +1939,35 @@ mod tests {
         // anything named that it doesn't newly ask for.
         let seen = reg.check_update("upd").unwrap().expect("update available");
         assert_eq!(seen.commit, c5);
-        reg.apply_update("upd", &c5, &["viewer".into(), "media:read".into(), "find".into()]).unwrap();
+        reg.apply_update("upd", &c5, &["viewer".into(), "media:read".into(), "find".into()], &none()).unwrap();
         assert_eq!(fs::read(reg.installed_dir("upd").join("index.js")).unwrap(), b"v4");
         let mut granted = reg.effective_permissions("upd");
         granted.sort();
         assert_eq!(granted, vec!["media:read".to_string(), "storage".to_string(), "viewer".to_string()]);
 
+        // Its id from another place: the vault isn't open to that one, and it has the data only when kept.
+        let own = base.join("own");
+        fs::create_dir_all(&own).unwrap();
+        fs::write(own.join("plugin.json"), &m1).unwrap();
+        fs::write(own.join("index.js"), b"mine").unwrap();
+        let from = own.to_str().unwrap();
+        reg.set_state("upd", None, Some(true), None).unwrap();
+        reg.storage_set("upd", "k", 1.into()).unwrap();
+        assert_eq!(reg.inspect(from).unwrap().replaces.as_deref(), Some(link));
+        assert!(reg.inspect(link).unwrap().replaces.is_none());
+        reg.install(from, allow(&["storage"]), &none()).unwrap();
+        assert!(!reg.load_state()["upd"].allow_vault);
+        assert_eq!(reg.storage_get("upd")["k"], 1);
+        reg.set_state("upd", None, Some(true), None).unwrap();
+        reg.install(from, allow(&["storage"]), &none()).unwrap();
+        assert!(reg.load_state()["upd"].allow_vault, "the same folder again");
+        assert_eq!(reg.inspect(link).unwrap().replaces.as_deref(), Some(from));
+        reg.install(link, Agreed { drop_data: true, ..allow(&["storage"]) }, &none()).unwrap();
+        assert!(!reg.load_state()["upd"].allow_vault);
+        assert_eq!(reg.storage_get("upd"), serde_json::json!({}));
+
         // A missing repository gives a readable error and changes nothing.
-        let err = reg.install("https://github.com/ann/missing", vec![], None).unwrap_err();
+        let err = reg.install("https://github.com/ann/missing", Agreed::default(), &none()).unwrap_err();
         assert!(err.contains("not found on GitHub"), "{err}");
         assert_eq!(fs::read(reg.installed_dir("upd").join("index.js")).unwrap(), b"v4");
         let _ = fs::remove_dir_all(&base);

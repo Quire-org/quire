@@ -259,19 +259,14 @@ impl FaceIndex {
     /// A picture looked at: its faces, in place of any it had.
     pub fn put(&mut self, key: &str, stamp: Stamp, found: Vec<Found>) {
         // A face found again where it was keeps its id, and so who it was said to be.
-        let mut before: Vec<(u64, Kind, [f32; 4], Option<f32>)> = self.faces.iter().filter(|f| f.key == key).map(|f| (f.id, f.kind, f.bbox, f.at)).collect();
+        let before: Vec<(u64, Kind, [f32; 4], Option<f32>)> = self.faces.iter().filter(|f| f.key == key).map(|f| (f.id, f.kind, f.bbox, f.at)).collect();
         self.faces.retain(|f| f.key != key);
-        let had = |f: &Found| before.iter().any(|(_, kind, bbox, at)| *kind == f.kind && overlap(bbox, &f.bbox) >= 0.5 && same_moment(*at, f.at));
-        for f in one_each(found, had) {
+        for (f, was) in one_each(found, &before) {
             let (q, scale) = quantize(&f.embedding);
-            let again = before.iter().position(|(_, kind, bbox, at)| *kind == f.kind && overlap(bbox, &f.bbox) >= 0.5 && same_moment(*at, f.at));
-            let id = match again {
-                Some(i) => before.swap_remove(i).0,
-                None => {
-                    self.next_id += 1;
-                    self.next_id
-                }
-            };
+            let id = was.unwrap_or_else(|| {
+                self.next_id += 1;
+                self.next_id
+            });
             self.faces.push(Face { id, key: key.to_string(), kind: f.kind, bbox: f.bbox, score: f.score, size: f.size, q, scale, marked: f.marked, at: f.at });
         }
         self.scanned.insert(key.to_string(), stamp);
@@ -309,6 +304,11 @@ impl FaceIndex {
             ids.push(id);
         }
         ids
+    }
+
+    /// The kinds of the faces a picture or video has.
+    pub fn kinds_in(&self, key: &str) -> Vec<Kind> {
+        self.faces.iter().filter(|f| f.key == key).map(|f| f.kind).collect()
     }
 
     /// The parts of a picture the reader marked faces in, to look in again with the picture.
@@ -591,14 +591,25 @@ fn one_face(a: &[f32; 4], b: &[f32; 4]) -> bool {
     overlap(a, b) >= 0.4 || (small > 0.0 && both >= 0.7 * small && small >= 0.2 * large)
 }
 
-/// What was found in a picture, each face once: a finder can see one face twice, and a picture not
-/// known to be a photo or a drawing is looked at by both. Of two, one the index `had` stays (and so who
-/// it is), else the surer. Those the reader marked all stay.
-fn one_each(mut found: Vec<Found>, had: impl Fn(&Found) -> bool) -> Vec<Found> {
-    found.sort_by(|a, b| (b.marked.is_some(), had(b)).cmp(&(a.marked.is_some(), had(a))).then(b.score.total_cmp(&a.score)));
-    let mut kept: Vec<Found> = Vec::new();
-    for f in found {
-        if f.marked.is_some() || !kept.iter().any(|k| same_moment(k.at, f.at) && one_face(&k.bbox, &f.bbox)) {
+/// What was found in a picture, each face once, with the id of the face it was before, if any: a
+/// finder can see one face twice, and a picture not known to be a photo or a drawing is looked at by
+/// both. Every face the picture had that is found again stays, even two around one face (each may be
+/// named; the app asks which of them to keep), and those the reader marked. Of the rest, one around a
+/// face that stays is left out, the surest first.
+fn one_each(found: Vec<Found>, before: &[(u64, Kind, [f32; 4], Option<f32>)]) -> Vec<(Found, Option<u64>)> {
+    let mut all: Vec<(Found, Option<u64>)> = found.into_iter().map(|f| (f, None)).collect();
+    for (id, kind, bbox, at) in before {
+        let again = |f: &Found| if f.kind == *kind && same_moment(*at, f.at) { overlap(bbox, &f.bbox) } else { 0.0 };
+        let best = all.iter_mut().filter(|(f, was)| was.is_none() && again(f) >= 0.5).max_by(|(a, _), (b, _)| a.marked.is_some().cmp(&b.marked.is_some()).then(again(a).total_cmp(&again(b))));
+        if let Some((_, was)) = best {
+            *was = Some(*id);
+        }
+    }
+    let stays = |(f, was): &(Found, Option<u64>)| f.marked.is_some() || was.is_some();
+    all.sort_by(|a, b| stays(b).cmp(&stays(a)).then(b.0.score.total_cmp(&a.0.score)));
+    let mut kept: Vec<(Found, Option<u64>)> = Vec::new();
+    for f in all {
+        if stays(&f) || !kept.iter().any(|(k, _)| same_moment(k.at, f.0.at) && one_face(&k.bbox, &f.0.bbox)) {
             kept.push(f);
         }
     }
@@ -606,8 +617,9 @@ fn one_each(mut found: Vec<Found>, had: impl Fn(&Found) -> bool) -> Vec<Found> {
 }
 
 /// A video's faces, frame by frame, of one kind when both finders saw the same face in it: it is filmed
-/// or drawn, as the finder surer of those faces says.
-pub fn one_kind(found: &mut Vec<Found>) {
+/// or drawn, as the faces it had before (`had`) are, else as the finder surer of those faces says. One
+/// that had both keeps both.
+pub fn one_kind(found: &mut Vec<Found>, had: &[Kind]) {
     let (mut photo, mut drawn) = (0.0, 0.0);
     for p in found.iter().filter(|f| f.kind == Kind::Photo) {
         for d in found.iter().filter(|f| f.kind == Kind::Drawn && same_moment(f.at, p.at) && one_face(&f.bbox, &p.bbox)) {
@@ -616,7 +628,13 @@ pub fn one_kind(found: &mut Vec<Found>) {
         }
     }
     if photo > 0.0 || drawn > 0.0 {
-        let is = if drawn > photo { Kind::Drawn } else { Kind::Photo };
+        let is = match (had.contains(&Kind::Photo), had.contains(&Kind::Drawn)) {
+            (true, true) => return,
+            (true, false) => Kind::Photo,
+            (false, true) => Kind::Drawn,
+            (false, false) if drawn > photo => Kind::Drawn,
+            (false, false) => Kind::Photo,
+        };
         found.retain(|f| f.kind == is);
     }
 }
@@ -729,11 +747,33 @@ mod tests {
         // A video: the same face by one finder in one frame, by both in the next.
         let v = |kind, score, s| Found { at: Some(s), ..at(kind, tight, score) };
         let mut film = vec![v(Kind::Drawn, 0.5, 1.0), v(Kind::Photo, 0.8, 9.0), v(Kind::Drawn, 0.4, 9.0)];
-        one_kind(&mut film);
+        one_kind(&mut film, &[]);
         assert_eq!(film.iter().map(|f| f.kind).collect::<Vec<_>>(), [Kind::Photo]);
         let mut apart = vec![v(Kind::Drawn, 0.5, 1.0), v(Kind::Photo, 0.8, 9.0)];
-        one_kind(&mut apart);
+        one_kind(&mut apart, &[]);
         assert_eq!(apart.len(), 2);
+        // It had drawn faces: they stay what they are, however sure the other finder is.
+        let both = || vec![v(Kind::Photo, 0.8, 9.0), v(Kind::Drawn, 0.4, 9.0)];
+        for (had, left) in [(vec![Kind::Drawn], vec![Kind::Drawn]), (vec![Kind::Drawn, Kind::Photo], vec![Kind::Photo, Kind::Drawn])] {
+            let mut film = both();
+            one_kind(&mut film, &had);
+            assert_eq!(film.iter().map(|f| f.kind).collect::<Vec<_>>(), left);
+        }
+    }
+
+    #[test]
+    fn faces_a_picture_had_all_stay_when_it_is_looked_at_again() {
+        let at = |kind, bbox, score| Found { bbox, score, ..found(kind, vec_of(0, 1, 0.1)) };
+        let (tight, wide) = ([0.3, 0.3, 0.5, 0.5], [0.25, 0.2, 0.55, 0.52]);
+        let mut ix = FaceIndex::default();
+        // Two around one face, from before each face was kept once: one of them named.
+        for (bbox, kind) in [(tight, Kind::Photo), (wide, Kind::Drawn)] {
+            ix.add("a.jpg", vec![at(kind, bbox, 0.7)]);
+        }
+        ix.put("a.jpg", stamp(), vec![at(Kind::Photo, tight, 0.9), at(Kind::Drawn, wide, 0.5), at(Kind::Photo, wide, 0.8)]);
+        let mut had: Vec<_> = ix.faces.iter().map(|f| (f.id, f.kind)).collect();
+        had.sort_by_key(|f| f.0);
+        assert_eq!(had, [(1, Kind::Photo), (2, Kind::Drawn)]);
     }
 
     #[test]

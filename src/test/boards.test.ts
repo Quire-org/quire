@@ -11,6 +11,7 @@ vi.mock("../lib/api", () => ({
     scrapbookBlobPut: vi.fn(async () => {}),
     scrapbookBlobDelete: vi.fn(async (_r: string, name: string) => void be.deleted.push(name)),
     saveLibrary: vi.fn(async () => {}),
+    homeLoad: vi.fn(async () => null),
   },
   storedPath: (root: string, p: string) => p.slice(root.length + 1),
   setCurrentRoot: () => {},

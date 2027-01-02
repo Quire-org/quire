@@ -13,7 +13,7 @@ import { loadPref, savePref, useStore } from "../store";
 import { useTags } from "../tagsStore";
 import { asTag, characterGuess, characterTagOf, kindOfFace, niceTag, picturesOf, scanSoon, seenIn, seriesOfTag, useFaceMode, usePeople, type PeopleDoc, type Person, type PersonKind } from "../peopleStore";
 import { canThumb, mediaUrl, thumbUrl } from "../lib/api";
-import { dialogOpen, isEnter, isTypingTarget } from "../lib/hotkeys";
+import { dialogOpen, isControlTarget, isEnter, isTypingTarget } from "../lib/hotkeys";
 import { allSources } from "../lib/sources";
 import { useScrollMemory } from "../lib/scrollMemory";
 import { oneOfTwins } from "../lib/faceTwins";
@@ -560,13 +560,14 @@ function WhoStrip() {
   // Named after "Check all", each face was looked at: they're checked.
   const nameThem = (name: string, from: string | null) => ticked.length && p.name(ticked, name, from, [...left], checking);
   const [checkLimit, setCheckLimit] = useState(CHECK_PAGE);
-  const putAside = () => ticked.length && p.dismiss(ticked);
+  const putAside = () => ticked.length && p.putAside(ticked);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (!g || isTypingTarget(e.target) || covered() || e.metaKey || e.ctrlKey || e.altKey || naming) return;
       const el = document.activeElement;
       if (el && el !== document.body && !strip.current?.contains(el)) return;
+      if (isEnter(e) && isControlTarget(e.target)) return;
       if (isEnter(e) && guess) nameThem(guess.name, guess.from);
       else if ((e.key === "n" || e.key === "N") && ticked.length) setNaming(true);
       else if (e.key === "x" || e.key === "X") putAside();
@@ -617,7 +618,7 @@ function WhoStrip() {
             <button className={`btn ${guess ? "" : "primary"}`} disabled={!ticked.length} onClick={() => setNaming(true)}>
               <PencilSimple /> {guess ? "Someone else…" : "Name…"} <kbd className="kbd">N</kbd>
             </button>
-            <button className="btn ghost" disabled={!ticked.length} onClick={putAside} title="Not a face, or no one to keep (a stranger)">
+            <button className="btn ghost" disabled={!ticked.length} onClick={putAside} title="No one to name (a stranger), or not a face: you aren't asked about them again">
               <X /> Put aside <kbd className="kbd">X</kbd>
             </button>
             <button className="btn ghost" onClick={later} disabled={queue.length < 2}>
@@ -731,7 +732,7 @@ function WholePicture({ title, face, onClose, children }: { title: string; face:
 }
 
 /**
- * The faces put aside (not a face, or no one to keep), to look through again: brought back, a face
+ * The faces put aside, and what was found that isn't a face, to look through again: brought back, a face
  * waits to be named like any other (in a group, or suggested for who it looks like). One that looks
  * like someone named says so, with how alike; those come first.
  */
@@ -796,7 +797,7 @@ function PutAside() {
       </div>
       {(
         <>
-          <div className="small dim">Faces you put aside: not a face, or no one to keep. Brought back, a face waits to be named again: in a group under “Who is this?”, or suggested for who it looks like. Click to pick (shift for a run), double-click for the whole picture.</div>
+          <div className="small dim">Faces with no one to name, and what you said isn't a face. Brought back, a face waits to be named again: in a group under “Who is this?”, or suggested for who it looks like. Click to pick (shift for a run), double-click for the whole picture.</div>
             <div className="found-grid">
               {shown.map(({ face: f, who, s }, i) => (
                 <div key={f.id} className={`found-face ${picked.has(f.id) ? "picked" : ""}`} onClick={(e) => pick(i, e)} onDoubleClick={() => setLooking(f)} title="Click: pick it (shift: a run); double-click: the whole picture it is in">
@@ -1216,8 +1217,10 @@ function PersonPage({ person }: { person: Person }) {
               if (!name) return;
               // Their own name again: they stay theirs.
               if (name.toLowerCase() !== person.name.toLowerCase()) {
-                p.notThem([...picked], person.id);
-                p.name([...picked], name, null, [], true);
+                p.asOne(() => {
+                  p.notThem([...picked], person.id);
+                  p.name([...picked], name, null, [], true);
+                });
               }
               setPicked(new Set());
             }}
@@ -1520,8 +1523,10 @@ function CheckFaces({ person, doubted, named }: { person: Person; doubted: numbe
   const yesPicked = () => {
     const given = pickedNow.filter((id) => doubtIds.has(id));
     const suggested = pickedNow.filter((id) => !doubtIds.has(id));
-    if (given.length) p.confirm(given);
-    if (suggested.length) p.accept(suggested, person.id);
+    p.asOne(() => {
+      if (given.length) p.confirm(given);
+      if (suggested.length) p.accept(suggested, person.id);
+    });
     setPicked(new Set());
   };
   const noPicked = () => (p.notThem(pickedNow, person.id), setPicked(new Set()));
@@ -1534,8 +1539,10 @@ function CheckFaces({ person, doubted, named }: { person: Person; doubted: numbe
     if (!name) return;
     // Their own name: a yes.
     if (name.toLowerCase() === person.name.toLowerCase()) return p.accept([f.id], person.id);
-    p.notThem([f.id], person.id);
-    p.name([f.id], name, null, [], true);
+    p.asOne(() => {
+      p.notThem([f.id], person.id);
+      p.name([f.id], name, null, [], true);
+    });
   };
   const faceMenu = (e: React.MouseEvent, f: FaceView, yes: () => void) => {
     e.preventDefault();

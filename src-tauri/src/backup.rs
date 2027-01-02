@@ -190,13 +190,31 @@ fn copy_file(src: &Path, dst: &Path) -> Result<(), String> {
         fs::create_dir_all(parent).map_err(|e| format!("create {}: {e}", parent.display()))?;
     }
     let tmp = dst.with_extension(format!("{}.quire-part", dst.extension().map(|e| e.to_string_lossy().into_owned()).unwrap_or_default()));
-    fs::copy(src, &tmp).map_err(|e| format!("copy {}: {e}", src.display()))?;
-    if let Ok(m) = fs::metadata(src)
-        && let Ok(t) = m.modified() {
-            let f = fs::File::options().write(true).open(&tmp).map_err(|e| e.to_string())?;
-            let _ = f.set_modified(t);
+    // One a stopped backup left may be read-only, and couldn't be written over.
+    let _ = fs::remove_file(&tmp);
+    let done = fs::copy(src, &tmp).map_err(|e| format!("copy {}: {e}", src.display())).and_then(|_| {
+        if let Ok(t) = fs::metadata(src).and_then(|m| m.modified()) {
+            let _ = for_times(&tmp).and_then(|f| f.set_modified(t));
         }
-    fs::rename(&tmp, dst).map_err(|e| format!("finish {}: {e}", dst.display()))
+        fs::rename(&tmp, dst).map_err(|e| format!("finish {}: {e}", dst.display()))
+    });
+    if done.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    done
+}
+
+/// A file opened to set its times, which a read-only one allows too (a copy is read-only when its
+/// source is): on unix they are the owner's to set, on Windows a right of its own.
+fn for_times(p: &Path) -> std::io::Result<fs::File> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_WRITE_ATTRIBUTES: u32 = 0x100;
+        fs::File::options().access_mode(FILE_WRITE_ATTRIBUTES).open(p)
+    }
+    #[cfg(not(windows))]
+    fs::File::open(p)
 }
 
 /// A path of the plan that stays below the folder it is joined to: relative, with no `..` or `.` part.
@@ -471,6 +489,28 @@ mod tests {
         let again = plan(&src, &dst, None).unwrap();
         assert!(again.copy.is_empty() && again.update.is_empty() && again.moves.is_empty() && again.extra.is_empty(), "{again:?}");
         assert_eq!(again.unchanged, 2);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn a_read_only_file_is_backed_up_once_and_leaves_nothing_behind() {
+        let base = std::env::temp_dir().join(format!("ms-backup-readonly-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let (src, dest) = (base.join("src"), base.join("dest"));
+        write(src.join("a.jpg"), b"read only", 1_000_000);
+        let mut perms = fs::metadata(src.join("a.jpg")).unwrap().permissions();
+        perms.set_readonly(true);
+        fs::set_permissions(src.join("a.jpg"), perms).unwrap();
+        // What a stopped backup left of it, read-only too.
+        fs::create_dir_all(&dest).unwrap();
+        fs::copy(src.join("a.jpg"), dest.join("a.jpg.quire-part")).unwrap();
+        for copied in [1, 0] {
+            let p = plan(&src, &dest, None).unwrap();
+            let out = run(&src, &dest, &p, false, true, &crate::jobctl::none(), |_| {});
+            assert_eq!((out.copied, out.verified, out.errors.len()), (copied, copied, 0), "{:?}", out.errors);
+        }
+        let names: Vec<_> = fs::read_dir(&dest).unwrap().flatten().map(|e| e.file_name().into_string().unwrap()).collect();
+        assert_eq!(names, ["a.jpg"]);
         let _ = fs::remove_dir_all(&base);
     }
 

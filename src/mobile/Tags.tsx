@@ -4,7 +4,7 @@ import { ask, askText } from "../components/Confirm";
 import { renameTagTo } from "../components/TagBits";
 import { AlbumCard } from "../screens/Albums";
 import { eachOnce, useStore } from "../store";
-import { albumKeyOf, blockerOf, nameOf, restoreTags, snapshotTags, tagIdFrom, treeOfType, typeOf, useTags, type TagSnapshot } from "../tagsStore";
+import { albumKeyOf, blockerOf, nameOf, restoreTags, sayYes, tagIdFrom, treeOfType, typeOf, useTags, type TagSnapshot } from "../tagsStore";
 import type { MediaItem } from "../lib/types";
 import { SwipeDeck, type SwipeCard } from "./SwipeDeck";
 import { TileGrid } from "./TileGrid";
@@ -132,10 +132,7 @@ function TagPage({ id, onMoved }: { id: string; onMoved: (id: string | null) => 
     );
   };
   /** A yes: the tag (with the parents a subtag brings); what the picture carried before is kept, to come back if the yes is taken back. */
-  const yes = (key: string) => {
-    brought.current.set(key, snapshotTags([key], id));
-    useTags.getState().setTag([key], id, true);
-  };
+  const yes = (key: string) => void brought.current.set(key, sayYes([key], id));
   const rename = async () => {
     const to = await askText({ title: "Rename tag", message: <>New name for <b>{name}</b>:</>, initial: name, confirm: "Rename" });
     if (!to) return;

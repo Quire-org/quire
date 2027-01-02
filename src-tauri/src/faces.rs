@@ -317,7 +317,9 @@ fn video_faces(app: &tauri::AppHandle, vs: &VaultLock, rootp: &Path, it: &FaceIt
         characters &= found.characters;
         seen.extend(found.faces.into_iter().filter_map(|f| kept_face(f, None, Some(at as f32))));
     }
-    faceindex::one_kind(&mut seen);
+    // What it had stays: a face dropped for its kind would lose who it is.
+    let had = with_faces(vs, rootp, false, |ix| ix.kinds_in(&it.key))?;
+    faceindex::one_kind(&mut seen, &had);
     let mut kept: Vec<faceindex::Found> = Vec::new();
     for f in seen {
         match kept.iter_mut().find(|k| k.kind == f.kind && cosine(&k.embedding, &f.embedding) >= f.kind.same()) {

@@ -254,6 +254,8 @@ export interface CustomSticker {
   from?: string;
   /** The picture it came from, by key (follows it when it moves). */
   source?: string;
+  /** That picture is gone for good: where it was can't be told any more. */
+  sourceGone?: true;
   /** When it was made (ms); older stickers have it in their id. */
   made?: number;
   /**

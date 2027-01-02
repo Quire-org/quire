@@ -595,11 +595,14 @@ function NewStickers({ cut, subjects, onBack, onDone }: { cut: Cut; subjects: Su
   const save = async (tunes: Tune[]) => {
     const made: CustomSticker[] = [];
     const sb = useScrapbook.getState();
+    const root = useStore.getState().root;
     for (let i = 0; i < pieces.length; i++) {
       const out = await stickerPng(pieces[i], tuned(pieces[i], tunes[i]));
       if (!out) continue;
       const id = newId();
       const files = await pieceFiles(pieces[i]);
+      // Another library opened meanwhile: they aren't its stickers.
+      if (useStore.getState().root !== root) return;
       const [blob, picture, mask] = [`sticker-${id}.png`, `sticker-${id}-picture.png`, `sticker-${id}-mask.png`];
       await sb.putBlob(blob, out.png);
       await sb.putBlob(picture, files.picture);
@@ -633,8 +636,10 @@ function Retune({ sticker, onDone }: { sticker: CustomSticker; onDone: () => voi
   if (error) return <div className="dim">Could not open the sticker: {error}</div>;
   if (!loaded) return <div className="dim small">Opening the sticker…</div>;
   const save = async ([tune]: Tune[]) => {
+    const root = useStore.getState().root;
     const out = await stickerPng(loaded.piece, capped(tuned(loaded.piece, tune), loaded.ceiling));
     if (!out) throw new Error("nothing is left of it");
+    if (useStore.getState().root !== root) return;
     const sb = useScrapbook.getState();
     const blob = `sticker-${newId()}.png`;
     await sb.putBlob(blob, out.png);

@@ -150,6 +150,8 @@ export interface FindWorkView {
   /** Each page large, with its own small picture (`thumb`) to show while the large one comes. */
   pages: { preview: string; thumb: string | null; width?: number; height?: number }[];
   caption: string;
+  /** Whether the reader follows who made it, where the platform says so with the work. */
+  followed?: boolean;
 }
 export interface FindFiles {
   source: Omit<ItemSource, "added">;
@@ -435,7 +437,7 @@ export const finder = {
       const preview = fetchable(p, x?.preview);
       if (preview) pages.push({ preview, thumb: fetchable(p, x?.thumb), width: num(x?.width) || undefined, height: num(x?.height) || undefined });
     }
-    return { item, pages, caption: text(v?.caption, 4000) };
+    return { item, pages, caption: text(v?.caption, 4000), ...(typeof v?.followed === "boolean" ? { followed: v.followed } : {}) };
   },
   files: async (id: string, workId: string) => cleanFiles(plugin(id), await ask(id, "files", { id: workId }, 120_000)),
   /** Another of its sites shown. */

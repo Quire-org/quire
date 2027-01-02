@@ -364,6 +364,31 @@ pub(crate) fn rename_entry(ctx: &mut Ctx, root: &Path, p: &Path, new_name: &str)
     Ok(target)
 }
 
+/// A folder nothing is left in removed (an album taken apart). One that still holds anything stays, a
+/// hidden file too; only the notes the system keeps of a folder's look go with it.
+#[tauri::command]
+pub(crate) async fn fs_remove_empty(root: String, path: String) -> Result<(), String> {
+    let root = PathBuf::from(root);
+    let dir = library::deletable(&root, Path::new(&path))?;
+    blocking(move || {
+        remove_empty(&dir);
+        Ok(())
+    })
+    .await
+}
+
+fn remove_empty(dir: &Path) {
+    let looks = [".DS_Store", "Thumbs.db", "desktop.ini"];
+    let Ok(names) = std::fs::read_dir(dir).and_then(|rd| rd.map(|e| e.map(|e| e.file_name())).collect::<Result<Vec<_>, _>>()) else { return };
+    if names.iter().all(|n| looks.iter().any(|l| n == l)) {
+        for n in names {
+            let _ = std::fs::remove_file(dir.join(n));
+        }
+        // Refused for one something came into meanwhile.
+        let _ = std::fs::remove_dir(dir);
+    }
+}
+
 /// Delete files and folders for good (the Files tab's own trash is the app trash folder), as an Activity
 /// job (`job`: Pause and Stop reach it between files; `on_progress`: how many of the files in them
 /// have gone). Gives back how many files went: when stopped, those deleted so far.
@@ -430,6 +455,26 @@ mod tests {
     use super::*;
     use crate::vault::Vault;
     use std::sync::RwLock;
+
+    #[test]
+    fn only_a_folder_with_nothing_in_it_is_removed() {
+        let root = std::env::temp_dir().join(format!("ms-remove-empty-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        for (dir, file) in [("looks", ".DS_Store"), ("notes", "notes.txt"), ("hidden", ".mine")] {
+            std::fs::create_dir_all(root.join(dir)).unwrap();
+            std::fs::write(root.join(dir).join(file), b"x").unwrap();
+        }
+        std::fs::write(root.join("notes/.DS_Store"), b"x").unwrap();
+        std::fs::create_dir_all(root.join("sub/inner")).unwrap();
+        for dir in ["looks", "notes", "hidden", "sub", "gone"] {
+            remove_empty(&root.join(dir));
+        }
+        assert!(!root.join("looks").exists());
+        for stays in ["notes/notes.txt", "notes/.DS_Store", "hidden/.mine", "sub/inner"] {
+            assert!(root.join(stays).exists(), "{stays}");
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn folders_and_files_moved_together_take_the_vaults_part_along() {

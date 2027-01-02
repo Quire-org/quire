@@ -24,7 +24,7 @@ import { useShell } from "../lib/platform";
 import type { Target } from "../lib/types";
 import { directionFor, usePlugins } from "../plugins/store";
 import { canShowSimilar, showSimilar } from "../similarStore";
-import { useFaceMode } from "../peopleStore";
+import { undoInViewer, useFaceMode } from "../peopleStore";
 import { originalOf, selectCurrent, selectRating, SLIDESHOW_SECONDS, useStore } from "../store";
 import { albumKeyOf, useTags } from "../tagsStore";
 import { useVersionInfo, useVersions } from "../versionsStore";
@@ -119,7 +119,7 @@ export function MobileViewer({ over }: { over?: boolean }) {
       const st = useStore.getState();
       const cur = st.queue[st.index];
       const key = e.key.toLowerCase();
-      if ((e.metaKey || e.ctrlKey) && key === "z") return void (!e.repeat && st.undo());
+      if ((e.metaKey || e.ctrlKey) && key === "z") return void (!e.repeat && undoInViewer());
       if (e.metaKey || e.ctrlKey || e.altKey) return;
       if (key === "arrowright") forward();
       else if (key === "arrowleft") back();

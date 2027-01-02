@@ -151,43 +151,54 @@ struct DeclaredFile {
 /// declaration it was made from, to tell a plugin's update from the same declaration sent again.
 static DECLARED: Mutex<Vec<(Declared, &'static Model)>> = Mutex::new(Vec::new());
 
-/// Plugins' own models (a JSON list of `ownModels` entries), added to the catalogue. A plugin that
-/// declares one of its models again with something changed (it was updated) replaces it; an id of the
-/// engine's own models or of another plugin's is refused, so no plugin can stand in for another's.
-/// The files' paths in the store are made from their repository, revision and name, so those must be
-/// a Hugging Face `owner/name` at a commit (or no repository: put in by hand) and a relative name.
+/// Plugins' own models (a JSON list of `ownModels` entries), added to the catalogue. One that can't be
+/// taken is left out, and said on stderr: the other models don't go with it.
 pub fn declare(json: &str) -> Result<()> {
-    let list: Vec<Declared> = serde_json::from_str(json).context("a plugin's models couldn't be read")?;
+    let list: Vec<serde_json::Value> = serde_json::from_str(json).context("the plugins' models aren't a list")?;
+    for m in list {
+        let id = m["id"].as_str().unwrap_or("without an id").to_owned();
+        if let Err(error) = serde_json::from_value(m).context("it couldn't be read").and_then(declare_one) {
+            eprintln!("a plugin's model is left out ({id}): {error:#}");
+        }
+    }
+    Ok(())
+}
+
+/// A plugin that declares one of its models again with something changed (it was updated) replaces it;
+/// an id of the engine's own models or of another plugin's is refused, so no plugin can stand in for
+/// another's. The files' paths in the store are made from their repository, revision and name, so
+/// those must be a Hugging Face `owner/name` at a commit (or no repository: put in by hand) and a
+/// relative name.
+fn declare_one(m: Declared) -> Result<()> {
     let leak = |s: &str| -> &'static str { Box::leak(s.to_owned().into_boxed_str()) };
     let mut declared = DECLARED.lock().unwrap_or_else(|p| p.into_inner());
-    for m in list {
-        if MODELS.iter().any(|b| b.id == m.id) {
-            bail!("{} is one of the engine's own models, not a plugin's", m.id);
+    // "all" is every model, where one is named to remove.
+    if m.id == "all" || MODELS.iter().any(|b| b.id == m.id) {
+        bail!("{} is one of the engine's own, not a plugin's", m.id);
+    }
+    if m.id.is_empty() || m.id.len() > 64 || m.id.starts_with('.') || !m.id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '.') {
+        bail!("a plugin's model id must be 1-64 of a-z, 0-9, - and . (not first)");
+    }
+    for f in &m.files {
+        if !f.repository.is_empty() && !(repository_ok(&f.repository) && revision_ok(&f.revision)) {
+            bail!("{} must come from a Hugging Face repository named owner/name, at a commit (40 hex digits)", f.name);
         }
-        if m.id.is_empty() || m.id.len() > 64 || m.id.starts_with('.') || !m.id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '.') {
-            bail!("a plugin's model id must be 1-64 of a-z, 0-9, - and . (not first)");
+        if !name_ok(&f.name) {
+            bail!("a file's name must be a relative path (\"{}\")", f.name);
         }
-        for f in &m.files {
-            if !f.repository.is_empty() && !(repository_ok(&f.repository) && revision_ok(&f.revision)) {
-                bail!("{}: {} must come from a Hugging Face repository named owner/name, at a commit (40 hex digits)", m.id, f.name);
-            }
-            if !name_ok(&f.name) {
-                bail!("{}: a file's name must be a relative path (\"{}\")", m.id, f.name);
-            }
-        }
-        let at = declared.iter().position(|(d, _)| d.id == m.id);
-        match at {
-            Some(i) if declared[i].0 == m => continue,
-            Some(i) if declared[i].0.plugin != m.plugin => bail!("{} is already another plugin's model ({})", m.id, declared[i].0.plugin),
-            _ => {}
-        }
-        let owner = leak(&m.id);
-        let files: Vec<File> = m.files.iter().map(|f| File { repository: leak(&f.repository), revision: leak(&f.revision), name: leak(&f.name), dataset: f.dataset, size: f.size, owner }).collect();
-        let model = Box::leak(Box::new(Model { id: owner, kind: Kind::Plugin, name: leak(&m.name), note: leak(&m.note), files: Box::leak(files.into_boxed_slice()), runtimes: m.runtimes }));
-        match at {
-            Some(i) => declared[i] = (m, model),
-            None => declared.push((m, model)),
-        }
+    }
+    let at = declared.iter().position(|(d, _)| d.id == m.id);
+    match at {
+        Some(i) if declared[i].0 == m => return Ok(()),
+        Some(i) if declared[i].0.plugin != m.plugin => bail!("it is already another plugin's ({})", declared[i].0.plugin),
+        _ => {}
+    }
+    let owner = leak(&m.id);
+    let files: Vec<File> = m.files.iter().map(|f| File { repository: leak(&f.repository), revision: leak(&f.revision), name: leak(&f.name), dataset: f.dataset, size: f.size, owner }).collect();
+    let model = Box::leak(Box::new(Model { id: owner, kind: Kind::Plugin, name: leak(&m.name), note: leak(&m.note), files: Box::leak(files.into_boxed_slice()), runtimes: m.runtimes }));
+    match at {
+        Some(i) => declared[i] = (m, model),
+        None => declared.push((m, model)),
     }
     Ok(())
 }
@@ -765,17 +776,30 @@ mod tests {
 
     #[test]
     fn a_declared_models_files_can_only_be_in_the_store() {
-        let declare_one = |id: &str, repository: &str, revision: &str, name: &str| declare(&serde_json::json!([{ "plugin": "p", "id": id, "name": "M", "files": [{ "repository": repository, "revision": revision, "name": name }] }]).to_string());
+        let declare = |id: &str, repository: &str, revision: &str, name: &str| declare_one(serde_json::from_value(serde_json::json!({ "plugin": "p", "id": id, "name": "M", "files": [{ "repository": repository, "revision": revision, "name": name }] })).unwrap());
         let commit = "0123456789abcdef0123456789abcdef01234567";
-        assert!(declare_one("t-fine", "owner/name", commit, "sub/model.pt").is_ok());
-        assert!(declare_one("t-revision", "owner/name", "../../..", "model.pt").is_err());
-        assert!(declare_one("t-branch", "owner/name", "main", "model.pt").is_err());
-        assert!(declare_one("t-repository", "owner/..", commit, "model.pt").is_err());
-        assert!(declare_one("t-absolute-repository", "/etc", commit, "model.pt").is_err());
-        assert!(declare_one("t-absolute", "owner/name", commit, "/etc/passwd").is_err());
-        assert!(declare_one("t-up", "owner/name", commit, "a/../../b").is_err());
-        assert!(declare_one("..", "", "", "model.pt").is_err());
+        assert!(declare("t-fine", "owner/name", commit, "sub/model.pt").is_ok());
+        assert!(declare("t-revision", "owner/name", "../../..", "model.pt").is_err());
+        assert!(declare("t-branch", "owner/name", "main", "model.pt").is_err());
+        assert!(declare("t-repository", "owner/..", commit, "model.pt").is_err());
+        assert!(declare("t-absolute-repository", "/etc", commit, "model.pt").is_err());
+        assert!(declare("t-absolute", "owner/name", commit, "/etc/passwd").is_err());
+        assert!(declare("t-up", "owner/name", commit, "a/../../b").is_err());
+        assert!(declare("..", "", "", "model.pt").is_err());
+        assert!(declare("all", "", "", "model.pt").is_err());
         assert!(find("t-fine").is_ok() && find("t-revision").is_err() && find("t-absolute").is_err());
+    }
+
+    #[test]
+    fn one_model_that_cant_be_read_leaves_the_others_be() {
+        let list = serde_json::json!([
+            { "plugin": "p", "id": "t-bad", "name": "M", "files": [{ "name": "model.pt", "size": "big" }] },
+            { "plugin": "p", "id": "base", "name": "M", "files": [] },
+            { "plugin": "p", "id": "t-good", "name": "M", "files": [{ "name": "model.pt" }] },
+        ]);
+        declare(&list.to_string()).unwrap();
+        assert!(find("t-bad").is_err() && find("t-good").is_ok());
+        assert!(declare("{}").is_err());
     }
 
     #[test]
@@ -801,7 +825,7 @@ mod tests {
 
     #[test]
     fn a_plugin_updates_its_own_models_and_no_other_plugins() {
-        let declare_one = |plugin: &str, name: &str| declare(&serde_json::json!([{ "plugin": plugin, "id": "t-mine", "name": name, "files": [{ "name": "model.pt" }] }]).to_string());
+        let declare_one = |plugin: &str, name: &str| super::declare_one(serde_json::from_value(serde_json::json!({ "plugin": plugin, "id": "t-mine", "name": name, "files": [{ "name": "model.pt" }] })).unwrap());
         declare_one("a", "First").unwrap();
         declare_one("a", "Second").unwrap();
         assert_eq!(find("t-mine").unwrap().name, "Second");

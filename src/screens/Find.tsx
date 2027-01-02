@@ -23,8 +23,9 @@ import { justify, ratioOf, type JustifiedRow } from "../lib/justify";
 import { newer, sameView, saveable } from "../lib/savedSearches";
 import { SavedSearches } from "../components/SavedSearches";
 import { useLayer } from "../components/layers";
-import { dialogOpen, isEnter, isTypingTarget } from "../lib/hotkeys";
+import { dialogOpen, isControlTarget, isEnter, isTypingTarget } from "../lib/hotkeys";
 import { FollowButton } from "../components/FollowButton";
+import { FollowedMark } from "../components/FollowedMark";
 import { FitImage } from "../components/FitImage";
 import { Flag } from "../components/Flag";
 import { PlatformIcon } from "../components/PlatformIcon";
@@ -232,7 +233,7 @@ function FindBody() {
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       // ⌘A in the basket: all of it to import.
-      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "a" && useFind.getState().view.section === BASKET && !look && !isTypingTarget(e.target)) {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "a" && useFind.getState().view.section === BASKET && !look && !isTypingTarget(e.target) && !menu && !keysElsewhere()) {
         e.preventDefault();
         useFind.setState({ picks: [...shown] });
         return;
@@ -241,6 +242,8 @@ function FindBody() {
       const st = useStore.getState();
       const key = e.key.toLowerCase();
       const s = useFind.getState();
+      // A button the keyboard is on is pressed by them.
+      if ((key === "enter" || key === " ") && isControlTarget(e.target)) return;
       if (checkAt && key === "escape") return void (setCheckAt(null), e.preventDefault());
       if (look) {
         const it = look.list[look.index];
@@ -903,10 +906,10 @@ function SearchBar({ searchRef }: { searchRef: React.RefObject<HTMLInputElement 
   );
 }
 
-/** Works in rows at their own shapes: the page's, the basket's, or related ones. */
 /** What a tile's corner does: puts the work in the basket (browsing), or chooses it to import (in the basket). */
 type Corner = "basket" | "choose";
 
+/** Works in rows at their own shapes: the page's, the basket's, or related ones. */
 function WorkGrid({ items, rows, focus, showFocus = false, marks, root, corner, onCorner, onOpen, onContext }: { items: FindItem[]; rows: JustifiedRow[]; focus: number | null; showFocus?: boolean; marks: Marks; root: React.RefObject<HTMLElement | null>; corner: Corner; onCorner: (item: FindItem, index: number) => void; onOpen: (index: number) => void; onContext: (e: React.MouseEvent, item: FindItem, index: number) => void }) {
   return (
     <>
@@ -1370,16 +1373,20 @@ function Preview({ item: listed, index, count, depth, onClose, onBack, onMove, o
           </button>
         </div>
         <h2 className="find-preview-title">{item.title || "Untitled"}</h2>
-        <button
-          className="btn sm ghost find-artist"
-          onClick={() => {
-            onClose();
-            f.open({ section: "artist", author: { id: item.author.id, name: item.author.name } });
-          }}
-          title="Their works"
-        >
-          <UserCircle /> {item.author.name}
-        </button>
+        <div className="row find-by">
+          <button
+            className="btn sm ghost find-artist"
+            onClick={() => {
+              onClose();
+              f.open({ section: "artist", author: { id: item.author.id, name: item.author.name } });
+            }}
+            title="Their works"
+          >
+            <UserCircle /> <span className="ellipsis">{item.author.name}</span>
+          </button>
+          {/* Once the work's own page has come: it may say so itself. An artist of another platform isn't followed on this one. */}
+          {work.view && item.author.id && !item.author.platform && <FollowedMark pluginId={f.pluginId!} artistId={item.author.id} name={item.author.name} followed={work.view.followed} />}
+        </div>
         <div className="small dim find-facts">
           {date && !Number.isNaN(date.getTime()) && <span>{date.toLocaleDateString("en-GB", { day: "numeric", month: "short", year: "numeric" })}</span>}
           {item.pages > 1 && <span>{item.pages} pages</span>}
@@ -1902,7 +1909,8 @@ function Related({ item, root, marks, onOpen, onContext }: { item: FindItem; roo
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [state.next, state.items.length]);
 
-  const rows = useMemo(() => justify(state.items.map((i) => ratioOf(i.width, i.height)), width, 200, GAP), [state.items, width]);
+  const tile = useFind((s) => s.tile);
+  const rows = useMemo(() => justify(state.items.map((i) => ratioOf(i.width, i.height)), width, tile, GAP), [state.items, width, tile]);
   return (
     <section className="find-related" ref={box}>
       {(state.items.length > 0 || state.loading || state.error) && <h3>Related</h3>}

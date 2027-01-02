@@ -150,7 +150,10 @@ export function Dupes() {
     const ratings = s.library?.ratings ?? {};
     const keeper = [...keep].sort((a, b) => (ratings[b.item.key] ?? -1) - (ratings[a.item.key] ?? -1))[0];
     if (keeper && g.kind === "exact") {
+      const root = s.root;
       const same = new Set(await sameBytes(keeper.item, rest.map((m) => m.item)));
+      // Another library opened while they were read.
+      if (useStore.getState().root !== root) return;
       const differ = rest.length - same.size;
       if (differ) left.push(`${differ} not the same byte for byte left alone`);
       rest = rest.filter((m) => same.has(m.item));
@@ -239,6 +242,7 @@ export function Dupes() {
         // Never the kept one itself, listed again under its own key or path: it would read the same as itself.
         const others = oncePerKey(p.drop).filter((m) => m.item.key !== p.keep.item.key && m.item.primary !== p.keep.item.primary);
         const same = new Set(await sameBytes(p.keep.item, others.map((m) => m.item)));
+        if (useStore.getState().root !== s.root) break;
         const drop = others.filter((m) => same.has(m.item));
         differ += others.length - drop.length;
         done += p.drop.length - drop.length;

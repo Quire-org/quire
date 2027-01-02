@@ -357,8 +357,15 @@ fn files_to_read(root: &Path) -> Vec<(u64, PathBuf)> {
 /// A file just written brought to its drive, and what memory keeps of it dropped: read next, it comes
 /// from the drive. (Windows has no such call for a file: there it is brought to the drive only.)
 pub fn forget_cached(p: &Path) -> Result<(), String> {
-    let f = std::fs::File::options().read(true).write(true).open(p).or_else(|_| std::fs::File::open(p)).map_err(|e| e.to_string())?;
-    f.sync_all().map_err(|e| e.to_string())?;
+    let (f, writable) = match std::fs::File::options().read(true).write(true).open(p) {
+        Ok(f) => (f, true),
+        Err(_) => (std::fs::File::open(p).map_err(|e| e.to_string())?, false),
+    };
+    // Windows brings a file to its drive only through a handle that may write it: a read-only one goes unasked.
+    match f.sync_all() {
+        Err(e) if writable || !cfg!(windows) => return Err(e.to_string()),
+        _ => {}
+    }
     #[cfg(target_os = "macos")]
     {
         use std::os::unix::io::AsRawFd;

@@ -65,6 +65,10 @@ export interface Inspected {
   manifest: Manifest;
   kind: "github" | "local";
   location: string;
+  /** The commit looked at (GitHub): the one installed then. */
+  commit?: string | null;
+  /** Where the plugin installed with this id comes from, when that is somewhere else: this one takes its place. */
+  replaces?: string | null;
 }
 
 export interface UpdateCheck {

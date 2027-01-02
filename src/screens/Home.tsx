@@ -11,7 +11,7 @@ import { TopNav, SCREENS } from "../components/TopNav";
 import { Popover } from "../components/Popover";
 import { Select } from "../components/Select";
 import { useStore } from "../store";
-import { dialogOpen, isEnter, isTypingTarget } from "../lib/hotkeys";
+import { dialogOpen, isControlTarget, isEnter, isTypingTarget } from "../lib/hotkeys";
 import { useTags } from "../tagsStore";
 import { usePeople } from "../peopleStore";
 import { useArtists } from "../artistsStore";
@@ -322,6 +322,7 @@ function useHomeKeys({ order, keyOf, selected, setSelected, canArrange }: { orde
         if (!act) return;
         act();
       } else if (isEnter(e)) {
+        if (isControlTarget(e.target)) return;
         // The Home's one act-here: sorting, or with nowhere to sort to, the target folders.
         if (!st.library?.targets.length) st.set({ settingsOpen: true });
         else if (st.unsorted.length) st.openSortQueue();

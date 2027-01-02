@@ -360,10 +360,11 @@ pub(crate) async fn vault_unlock_quick(vs: VS<'_>, root: String) -> Result<u32, 
 }
 
 #[tauri::command]
-pub(crate) async fn vault_lock(vs: VS<'_>) -> Result<(), String> {
+pub(crate) async fn vault_lock(app: tauri::AppHandle, vs: VS<'_>) -> Result<(), String> {
     let vs = vs.share();
     blocking(move || {
         lock_vault_now(&vs);
+        crate::pluginweb::drop_sites(&app, None);
         Ok(())
     })
     .await
@@ -819,7 +820,7 @@ pub(crate) fn settle(vs: &VaultLock, root: &Path, batch: &mut Vec<Encrypted>, le
             vault::remove_either(&objects, e.sealed.id());
         }
         v.uncommit(&ids);
-        let _ = v.clear_pending();
+        let _ = v.settle_pending();
         return Err(err);
     }
     // An original goes only once its encrypted copy is there: one that isn't (swept away as the vault
@@ -836,7 +837,6 @@ pub(crate) fn settle(vs: &VaultLock, root: &Path, batch: &mut Vec<Encrypted>, le
             Err(e) => format!("{said} ({e})"),
         });
     }
-    let _ = v.clear_pending();
     drop(g);
     // Every original goes, even past one that won't: the first refusal is said after.
     let mut gone = 0;

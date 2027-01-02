@@ -3,6 +3,7 @@
 //! reaches plugins in private repositories.
 
 use crate::fsx::Ctx;
+use crate::jobs::control;
 use crate::{blocking, github, plugins, vault, with_ctx, VS, VaultLock};
 use serde::Serialize;
 use std::path::{Path, PathBuf};
@@ -39,26 +40,38 @@ pub(crate) async fn plugin_list(app: tauri::AppHandle) -> Result<Vec<plugins::Pl
     .await
 }
 
-/// Read a plugin's manifest without installing it (for the permission prompt).
-/// Look at a GitHub link or folder path before installing it.
+/// Look at a GitHub link or folder path before installing it, for the permission prompt.
 #[tauri::command]
 pub(crate) async fn plugin_inspect(app: tauri::AppHandle, source: String) -> Result<plugins::Inspected, String> {
     let reg = registry(&app)?;
     blocking(move || reg.inspect(&source)).await
 }
 
-/// Install from a GitHub link (downloaded at its current commit) or a folder (used in place).
+/// Install from a GitHub link (downloaded) or a folder (used in place), as Activity job `job`: the plugin
+/// `id` at `commit`, as `plugin_inspect` showed them. `drop_data`: in place of one from somewhere else,
+/// without what that one kept on this computer.
 #[tauri::command]
-pub(crate) async fn plugin_install(app: tauri::AppHandle, source: String, granted: Vec<String>) -> Result<plugins::Manifest, String> {
+pub(crate) async fn plugin_install(app: tauri::AppHandle, source: String, granted: Vec<String>, id: String, commit: Option<String>, drop_data: bool, job: Option<String>) -> Result<plugins::Manifest, String> {
     let reg = registry(&app)?;
-    blocking(move || reg.install(&source, granted, None)).await
+    blocking(move || {
+        let (_job, ctl) = control(job.as_deref(), "Installing a plugin", "Plugins");
+        let m = reg.install(&source, plugins::Agreed { granted, id: Some(id), commit, drop_data }, &ctl)?;
+        // A session of the one it replaces isn't its own.
+        crate::pluginweb::drop_sites(&app, Some(&m.id));
+        Ok(m)
+    })
+    .await
 }
 
 #[tauri::command]
 pub(crate) async fn plugin_set_state(app: tauri::AppHandle, id: String, enabled: Option<bool>, allow_vault: Option<bool>, granted: Option<Vec<String>>) -> Result<plugins::PluginState, String> {
     // Disk work: on a blocking thread, not the main thread that draws the window.
     blocking(move || {
-        registry(&app)?.set_state(&id, enabled, allow_vault, granted)
+        let st = registry(&app)?.set_state(&id, enabled, allow_vault, granted)?;
+        if !st.enabled {
+            crate::pluginweb::drop_sites(&app, Some(&id));
+        }
+        Ok(st)
     })
     .await
 }
@@ -74,7 +87,9 @@ pub(crate) fn plugin_sites_set(id: String, sites: Vec<String>) -> Result<Vec<Str
 pub(crate) async fn plugin_uninstall(app: tauri::AppHandle, id: String, keep_data: bool) -> Result<(), String> {
     // Disk work: on a blocking thread, not the main thread that draws the window.
     blocking(move || {
-        registry(&app)?.uninstall(&id, keep_data)
+        registry(&app)?.uninstall(&id, keep_data)?;
+        crate::pluginweb::drop_sites(&app, Some(&id));
+        Ok(())
     })
     .await
 }
@@ -104,11 +119,15 @@ pub(crate) async fn plugin_check_updates(app: tauri::AppHandle) -> Result<Vec<Up
 }
 
 /// The update the reader looked at (`commit`, from `plugin_check_updates`), with the new permissions
-/// they agreed to (`accept`): refused when the update has changed since.
+/// they agreed to (`accept`), as Activity job `job`: refused when the update has changed since.
 #[tauri::command]
-pub(crate) async fn plugin_update(app: tauri::AppHandle, id: String, commit: String, accept: Vec<String>) -> Result<plugins::Manifest, String> {
+pub(crate) async fn plugin_update(app: tauri::AppHandle, id: String, commit: String, accept: Vec<String>, job: Option<String>) -> Result<plugins::Manifest, String> {
     let reg = registry(&app)?;
-    blocking(move || reg.apply_update(&id, &commit, &accept)).await
+    blocking(move || {
+        let (_job, ctl) = control(job.as_deref(), "Updating a plugin", "Plugins");
+        reg.apply_update(&id, &commit, &accept, &ctl)
+    })
+    .await
 }
 
 pub(crate) fn require(reg: &plugins::Registry, id: &str, perm: &str) -> Result<(), String> {

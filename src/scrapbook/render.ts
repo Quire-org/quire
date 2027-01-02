@@ -28,6 +28,8 @@ export class AssetCache {
   private loaded = new Map<string, Drawable | "loading" | "failed">();
   private made = new Map<string, HTMLCanvasElement>();
   private waiting = new Set<() => void>();
+  /** The address each library picture was loaded from: another one is another picture (edited since). */
+  private from = new Map<string, string | null>();
   /** `itemUrl`: a picture of the library by its key (a board's pointed at), or null when it is gone. */
   constructor(
     private blobUrl: (name: string) => Promise<string>,
@@ -45,6 +47,8 @@ export class AssetCache {
     if (had === "loading" || had === "failed") return null;
     if (had) return had;
     this.loaded.set(key, "loading");
+    // Let go of meanwhile (another library opened), what comes is not kept.
+    const loaded = this.loaded;
     void url()
       .then(
         (u) =>
@@ -58,11 +62,31 @@ export class AssetCache {
           }),
       )
       .then((img) => {
-        this.loaded.set(key, img);
-        this.waiting.forEach((f) => f());
+        loaded.set(key, img);
+        if (loaded === this.loaded) this.waiting.forEach((f) => f());
       })
-      .catch(() => this.loaded.set(key, "failed"));
+      .catch(() => loaded.set(key, "failed"));
     return null;
+  }
+
+  /** Everything let go: the pictures were another library's. */
+  clear(): void {
+    this.loaded = new Map();
+    this.made.clear();
+    this.from.clear();
+  }
+
+  /** The library's pictures changed: those whose picture is another now (edited, back, listed since) load again. */
+  refreshItems(): void {
+    const loaded = this.loaded;
+    for (const [id, was] of this.from) {
+      if (loaded.get(id) === "loading") continue;
+      void this.itemUrl(id.slice("item:".length)).then((now) => {
+        if (now === was || loaded !== this.loaded || loaded.get(id) === "loading") return;
+        loaded.delete(id);
+        this.waiting.forEach((f) => f());
+      });
+    }
   }
 
   blob(name: string): Drawable | null {
@@ -72,7 +96,10 @@ export class AssetCache {
   /** A library picture a board points at, by its key. */
   item(key: string): Drawable | null {
     return this.load(`item:${key}`, async () => {
+      const from = this.from;
+      const loaded = this.loaded;
       const url = await this.itemUrl(key);
+      if (loaded === this.loaded) from.set(`item:${key}`, url);
       if (!url) throw new Error(`${key} is gone`);
       return url;
     });

@@ -100,7 +100,7 @@ fn settings(app: &AppHandle) -> Value {
 fn save_settings(app: &AppHandle, settings: &Value) -> Result<(), String> {
     let dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    std::fs::write(dir.join("translation.json"), settings.to_string()).map_err(|e| e.to_string())
+    crate::fsx::write_atomic(&dir.join("translation.json"), settings.to_string().as_bytes())
 }
 
 /// Where the models are kept: the folder chosen, or the app's data folder.

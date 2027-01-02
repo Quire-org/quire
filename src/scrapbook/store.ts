@@ -207,10 +207,13 @@ useStore.subscribe((s, prev) => {
     loadedFor = null;
     toldFor = null;
     dropUrls();
+    assets.clear();
     useScrapbook.setState({ lib: null });
   }
   // What was open of the last one's pictures closes with it.
   if (s.root !== prev.root) useScrapbook.setState({ editing: null, studio: null });
+  // A picture of the library edited, or listed only now: drawn as it is now.
+  else if (s.allItems !== prev.allItems) assets.refreshItems();
 });
 
 /**
@@ -234,19 +237,27 @@ function keepBoard(doc: ScrapDoc) {
   if (doc.kind === "board" && loadedFor) boardKeep.schedule(loadedFor);
 }
 
-/** Every picture some scrapbook or the sticker shelf still uses. */
 /** A sticker's files: its picture, and what it was cut from if kept. */
 const stickerFiles = (s: CustomSticker) => [s.blob, ...(s.cut ? [s.cut.picture, s.cut.mask] : [])];
 
+/** Every picture some scrapbook, the sticker shelf or the page being made (its undo steps too) still uses. */
 function inUse(lib: ScrapLibrary): Set<string> {
-  return new Set([...Object.values(lib.books).flatMap(blobsOf), ...lib.stickers.flatMap(stickerFiles), ...Object.values(lib.banners).flatMap(blobsOfBanner)]);
+  const e = useScrapbook.getState().editing;
+  // Its picture as it was last drawn is its book's to keep: it may have been drawn again since it was opened.
+  const making = e ? [e.doc, ...e.past, ...e.future].flatMap((d) => blobsOf({ ...d, rendered: undefined })) : [];
+  return new Set([...Object.values(lib.books).flatMap(blobsOf), ...making, ...lib.stickers.flatMap(stickerFiles), ...Object.values(lib.banners).flatMap(blobsOfBanner)]);
 }
 
 async function forget(names: string[], lib: ScrapLibrary) {
   const root = useStore.getState().root;
   const used = inUse(lib);
-  for (const n of names) {
-    if (!root || used.has(n)) continue;
+  const unused = names.filter((n) => !used.has(n));
+  if (!root || !unused.length) return;
+  // The Home shows stickers of the shelf too (every device's): one that can't be read may be using it.
+  const home = await import("../home/store").then(({ homeStickerFiles }) => homeStickerFiles(root)).catch(() => null);
+  if (!home || useStore.getState().root !== root) return;
+  for (const n of unused) {
+    if (home.has(n)) continue;
     await api.scrapbookBlobDelete(root, n).catch(() => {});
     const u = urls.get(n);
     if (u) URL.revokeObjectURL(u);
@@ -332,6 +343,7 @@ export const useScrapbook = create<ScrapState>((set, get) => ({
     const root = useStore.getState().root;
     if (!root) throw new Error("no folder is open");
     await api.scrapbookBlobPut(root, name, await base64(blob));
+    if (useStore.getState().root !== root) throw new Error("another library was opened meanwhile");
     // A picture put again under a name: the URL made before is let go.
     const old = urls.get(name);
     if (old) URL.revokeObjectURL(old);
@@ -403,25 +415,31 @@ export const useScrapbook = create<ScrapState>((set, get) => ({
 
   async done() {
     const e = get().editing;
-    const lib = get().lib;
-    if (!e || !lib || e.saving) return false;
+    const root = useStore.getState().root;
+    if (!e || !get().lib || e.saving) return false;
+    /** Still the page being made, in the library it was opened in. */
+    const open = () => useStore.getState().root === root && get().editing?.doc.id === e.doc.id;
     set({ editing: { ...e, saving: true } });
     try {
       // A board's picture is what its card shows: no larger than a screen's worth.
       const { w, h } = pageOf(e.doc);
       const picture = await encode(await renderCover(e.doc, e.doc.kind === "board" ? Math.min(1, 1600 / Math.max(w, h)) : 1), "image/jpeg", 0.9);
+      if (!open()) return false;
       // A new name each time: whatever showed the old one shows the new one, not a cached copy.
       const rendered = `cover-${e.doc.id}-${Date.now().toString(36)}.jpg`;
       await get().putBlob(rendered, picture);
+      // The scrapbooks and the page as they are now: a picture on one may have moved while this was drawn.
+      const lib = get().lib;
+      const now = get().editing;
+      if (!open() || !lib || !now) return false;
       const before = lib.books[e.doc.id];
-      const doc: ScrapDoc = { ...e.doc, rendered, updated: Date.now() };
+      const doc: ScrapDoc = { ...now.doc, rendered, updated: Date.now() };
       const next: ScrapLibrary = { ...lib, books: { ...lib.books, [doc.id]: doc } };
-      set({ lib: next });
+      set({ lib: next, editing: null });
       persist();
       setCover(e.target, doc.id);
       // What the cover no longer uses (its old render, photos taken out) goes.
-      await forget([...(before ? blobsOf(before) : []), ...e.had, ...get().editing!.added], next);
-      set({ editing: null });
+      await forget([...(before ? blobsOf(before) : []), ...now.had, ...now.added], next);
       useStore.setState({ screen: get().back });
       if (doc.kind === "board") {
         // A window showing it shows it as it is now.
@@ -439,8 +457,8 @@ export const useScrapbook = create<ScrapState>((set, get) => ({
 
   cancel() {
     const e = get().editing;
-    if (e && get().lib) void forget(e.added, get().lib!);
     set({ editing: null });
+    if (e && get().lib) void forget(e.added, get().lib!);
     useStore.setState({ screen: get().back });
   },
 
@@ -573,13 +591,13 @@ export const useScrapbook = create<ScrapState>((set, get) => ({
     };
     const books = Object.fromEntries(Object.entries(lib.books).map(([id, doc]) => [id, photos(doc)]));
     const stickers = lib.stickers.map((st) => (st.source && move(st.source) != null ? { ...st, source: move(st.source)! } : st));
-    if (Object.keys(books).every((id) => books[id] === lib.books[id]) && stickers.every((st, i) => st === lib.stickers[i])) return;
-    const next = { ...lib, books, stickers };
-    set({ lib: next });
-    persist();
-    // The board being made follows too.
+    if (!Object.keys(books).every((id) => books[id] === lib.books[id]) || !stickers.every((st, i) => st === lib.stickers[i])) {
+      set({ lib: { ...lib, books, stickers } });
+      persist();
+    }
+    // The board being made follows too, and what its undo brings back.
     const e = get().editing;
-    if (e) set({ editing: { ...e, doc: photos(e.doc) } });
+    if (e) set({ editing: { ...e, doc: photos(e.doc), past: e.past.map(photos), future: e.future.map(photos) } });
   },
 
   forget(gone) {
@@ -596,7 +614,7 @@ export const useScrapbook = create<ScrapState>((set, get) => ({
       if (!st.source || !goneKey(gone, st.source)) return st;
       const { source: _gone, ...rest } = st;
       void _gone;
-      return rest;
+      return { ...rest, sourceGone: true as const };
     });
     const same = Object.keys(books).every((id) => books[id] === lib.books[id]) && stickers.every((st, i) => st === lib.stickers[i]);
     if (!same) {
@@ -608,7 +626,8 @@ export const useScrapbook = create<ScrapState>((set, get) => ({
     const e = get().editing;
     if (e) {
       const doc = photos(e.doc);
-      if (doc !== e.doc) set({ editing: { ...e, doc, selected: doc.layers.some((l) => l.id === e.selected) ? e.selected : null, many: e.many.filter((id) => doc.layers.some((l) => l.id === id)) } });
+      set({ editing: { ...e, past: e.past.map(photos), future: e.future.map(photos) } });
+      if (doc !== e.doc) set({ editing: { ...get().editing!, doc, selected: doc.layers.some((l) => l.id === e.selected) ? e.selected : null, many: e.many.filter((id) => doc.layers.some((l) => l.id === id)) } });
     }
   },
 
@@ -619,6 +638,9 @@ export const useScrapbook = create<ScrapState>((set, get) => ({
     const next = { ...lib, stickers: lib.stickers.filter((s) => s.id !== id) };
     set({ lib: next });
     persist();
+    // The page being made may be all that uses it: looked at again once that is closed.
+    const e = get().editing;
+    if (e && gone) set({ editing: { ...e, added: [...e.added, ...stickerFiles(gone)] } });
     // Covers that use it keep their copy of it (their layer names the same file): only an unused one goes.
     if (gone) void forget(stickerFiles(gone), next);
   },
@@ -626,7 +648,9 @@ export const useScrapbook = create<ScrapState>((set, get) => ({
   async replaceSticker(next) {
     const lib = get().lib;
     const old = lib?.stickers.find((s) => s.id === next.id);
-    if (!lib || !old) return;
+    const root = useStore.getState().root;
+    if (!lib || !old || !root) return;
+    const here = () => useStore.getState().root === root;
     const its = (src: StickerSource) => "blob" in src && src.blob === old.blob;
     const uses = (l: Layer) => l.type === "sticker" && its(l.src);
     const swap = (d: ScrapDoc): ScrapDoc => (d.layers.some(uses) ? { ...d, layers: d.layers.map((l) => (uses(l) ? { ...l, src: { blob: next.blob }, aspect: next.h / next.w } : l)) } : d);
@@ -643,16 +667,18 @@ export const useScrapbook = create<ScrapState>((set, get) => ({
     persist();
     const e = get().editing;
     if (e) set({ editing: { ...e, doc: swap(e.doc), past: e.past.map(swap), future: e.future.map(swap) } });
+    await import("../home/store").then(({ useHome }) => useHome.getState().replaceArt(old.blob, { blob: next.blob }, next.h / next.w)).catch(() => {});
     // The covers it is on, drawn again with it.
     const gone: string[] = [];
     if (changed.length) {
       const { job, gate } = steppedJob({ title: "Covers with the fine-tuned sticker", source: "Scrapbook", total: changed.length });
       for (let i = 0; i < changed.length; i++) {
-        if (!(await gate.pass())) break;
+        if (!(await gate.pass()) || !here()) break;
         const book = get().lib?.books[changed[i]];
         if (book) {
           try {
             const picture = await encode(await renderCover(book), "image/jpeg", 0.9);
+            if (!here()) break;
             const rendered = `cover-${book.id}-${Date.now().toString(36)}${i}.jpg`;
             await get().putBlob(rendered, picture);
             const cur = get().lib!;
@@ -668,7 +694,7 @@ export const useScrapbook = create<ScrapState>((set, get) => ({
       }
       job.finish();
     }
-    await forget([...gone, ...stickerFiles(old)], get().lib!);
+    if (here() && get().lib) await forget([...gone, ...stickerFiles(old)], get().lib!);
   },
 }));
 

@@ -156,11 +156,10 @@ pub fn write_atomic(p: &Path, bytes: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
-/// A secret written for this user alone (a remembered key, a sign-in), through a temp file and a
+/// A secret written for this user alone (a remembered key, a sign-in, what a plugin keeps), through a temp file and a
 /// rename. On unix the file is made with mode 0600 from the start, never written first and narrowed
 /// after (another process could open it in between), and the rename replaces one an earlier build
 /// left readable by others. Elsewhere the folder's own access (the user's profile) is what keeps it.
-#[cfg(any(test, not(any(target_os = "macos", target_os = "ios"))))]
 pub fn write_private(p: &Path, bytes: &[u8]) -> Result<(), String> {
     use std::io::Write;
     let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("secret");

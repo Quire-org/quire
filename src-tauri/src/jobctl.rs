@@ -20,6 +20,10 @@ impl Control {
     pub fn stopped(&self) -> bool {
         self.stop.load(Ordering::SeqCst)
     }
+    #[cfg(test)]
+    pub fn stop(&self) {
+        self.stop.store(true, Ordering::SeqCst);
+    }
     pub fn paused(&self) -> bool {
         self.pause.load(Ordering::SeqCst)
     }

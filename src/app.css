@@ -3542,6 +3542,9 @@ button.badge-button:hover {
   border-style: dashed;
   border-color: var(--accent-2);
 }
+.face-box.aside {
+  opacity: 0.55;
+}
 .face-box:hover,
 .face-box.picked {
   border-width: 3px;
@@ -8479,8 +8482,19 @@ button.find-animation {
   font-size: 22px;
   line-height: 1.2;
 }
+/* A long name is cut short before "Following", which stays beside it. */
+.find-by {
+  flex-wrap: nowrap;
+}
 .find-artist {
-  align-self: flex-start;
+  min-width: 0;
+}
+.find-followed {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 4px;
+  color: var(--accent-2);
 }
 .find-facts {
   display: flex;

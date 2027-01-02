@@ -8,7 +8,8 @@ How Quire works, screen by screen, and its keys. The [README](../README.md) has 
   recursively. Next time the app starts, the library open last reopens by itself when its
   drive is plugged in; the start card picks another, each recent folder with an icon for what
   it is on (this computer, a USB drive, a memory card, an external drive, the network), as
-  it was when last open. With no library open the card still has **Settings** (`G`): the
+  it was when last open. *Clear* empties that list (the folders stay as they are; the app then
+  starts with none open). With no library open the card still has **Settings** (`G`): the
   look, plugins and updates, which need none. What you change there is the app's own
   (see below), and Activity (the progress ring) is there for what it starts. The keys (`?`) are there too.
 - **Home** (`⇧H`, or click QUIRE in the top bar): what a library opens on, a board of
@@ -45,7 +46,8 @@ How Quire works, screen by screen, and its keys. The [README](../README.md) has 
   random sticker shows the shapes of the stickers it may pick, black with a white edge and a
   question mark, one after another, and is one of its picks once Arrange ends; a pick is kept
   within the square it was placed in. Arrange also says which folders the Home may show pictures from (all, all but some,
-  only some): every picture block keeps to it, faces and work waiting included, and a folder
+  only some): every picture block keeps to it, faces and work waiting included, and a Scrapbook board with
+  a picture from a folder left out stays off it; a folder
   renamed in Finder takes its setting along. What the library opens on (Home, Sort, or where you were) is set in Settings › Look
   and reading. Kept with the
   library, in its vault when it has one, following folders and pictures through moves. Seeing a
@@ -120,7 +122,9 @@ How Quire works, screen by screen, and its keys. The [README](../README.md) has 
   folder is an album: it never appears in the main grid or the sorting queue, and the Albums
   screen shows it as one card with the first image as cover. Albums get their own 1 to 10
   rating (`⌘Z` undoes one). An album stays in its album folder: its pages aren't sorted into
-  targets, and it moves as a folder, in Files. A PDF directly in an album folder is
+  targets, and it moves as a folder, in Files. *As single pictures…* (right-click it)
+  takes one apart instead: its pages go into a target, each with the album's tags and artist, and
+  `⌘Z` makes it an album again. A PDF directly in an album folder is
   an album too (pages drawn by pdfium; tagged, compared for duplicates and encrypted like any
   other), never a picture of its own; Import puts PDFs there, and *Find albums* offers ones
   elsewhere, those the tagger takes for comics first. The sidebar filters albums by
@@ -351,14 +355,15 @@ How Quire works, screen by screen, and its keys. The [README](../README.md) has 
   someone else's) keeps them in it: their page lists those pictures, "their face not known", to
   open and say which face it is. In the viewer, the faces button (`⇧P`) outlines the faces in the
   picture on show with who each is: click one to name it, say yes to who it looks like, "Not
-  them" or "Not a face"; one person can have several faces in a picture (a manga page). A face
+  them", "Put aside" (a face, but no one to name: it stays on show, faint, and you aren't asked about
+  it again) or "Not a face" (it goes); `⌘Z` takes back the last of these, and the ones before it; one person can have several faces in a picture (a manga page). A face
   the scan missed (too small, turned away) is marked by dragging over it: it looks there alone,
   close up, and in a drawing the part marked is the face if none is found; a marked face is kept
   with its part and looked for there again on a rescan. Someone in a picture whose face doesn't
   show at all can be added to it all the same ("Someone with no face showing…"), and counts in
   Info and the People filter. The screen has three parts (`1` `2` `3`): People (everyone
   named), Suggested (the groups to name, then each person's faces to say yes or no to) and Said
-  no (the faces put aside, and each person's "not them", every one with how like them it is: a
+  no (the faces put aside or said not to be faces, and each person's "not them", every one with how like them it is: a
   yes after all, or the no taken back); a person's page has the same three. A name is asked in a
   dialog: who the typing matches is listed under the box, the closest lit, and `⏎` takes it
   (`↑` `↓` another, `⇧⏎` a new one by exactly what is typed). In the viewer several faces can be
@@ -403,9 +408,11 @@ How Quire works, screen by screen, and its keys. The [README](../README.md) has 
   the artists you follow, your bookmarks, rankings, searches (with tag suggestions) and an
   artist's works show as pictures at their own shapes, and the artists you follow as a list
   with their recent works. Click looks closer (every page, the tags, related works under it,
-  a link to the site); `Space` or a tile's corner puts a work in the basket, a shortlist kept
+  a link to the site, and "Following" by the artist's name when you follow them there); `Space` or a tile's corner puts a work in the basket, a shortlist kept
   with the library (up to 1,000 works; a full one says so and takes no more), and importing is
-  chosen there: `Space` (or `⌘A`, or Choose all in its head, for all) chooses works, and
+  chosen there. A work taken out of the basket is remembered: it says "Taken out" wherever it
+  shows again, with the day in the closer look, and *Hide taken out* leaves such works out of
+  lists. In the basket, `Space` (or `⌘A`, or Choose all in its head, for all) chooses works, and
   in a work of several pages, unticking a page leaves it out, and while reading one, `P` (or
   Pick page) picks the page you are on: the work then brings in only the pages picked, and goes into
   the basket chosen to import. Taking the last picked page out again undoes that: the work leaves

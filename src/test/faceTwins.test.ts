@@ -27,7 +27,9 @@ describe("a face found twice in a picture", () => {
     const two = [face(1, "a.jpg", tight, "photo"), { ...face(2, "a.jpg", wide), score: 0.5 }, face(3, "a.jpg", [0.48, 0.3, 0.68, 0.5], "photo"), face(4, "b.jpg", tight)];
     expect(doubled(two, nobody)).toEqual([2]);
     expect(doubled(two, { ...nobody, faces: { 2: { p: "lena" } } })).toEqual([1]);
-    expect(doubled(two, { ...nobody, no: [2] })).toEqual([1]);
+    expect(doubled(two, { ...nobody, no: [2], aside: [2] })).toEqual([1]);
+    // Said not to be a face: only that box is, the other one stays too.
+    expect(doubled(two, { ...nobody, no: [2] })).toEqual([]);
     // Both hers: the one that is her portrait stays.
     expect(doubled(two, { ...nobody, faces: { 1: { p: "lena" }, 2: { p: "lena" } }, people: { lena: { ...lena, portrait: 2 } } })).toEqual([1]);
   });
@@ -91,7 +93,7 @@ describe("a face on a translated page", () => {
       [3, [4]],
       [4, [3]],
     ]);
-    const before = { faces: { 1: { p: "aoi" }, 2: { p: "aoi" }, 3: { p: "ren", ok: true }, 4: { p: "ren", ok: true } }, no: [] as number[], not: {} };
+    const before = { faces: { 1: { p: "aoi" }, 2: { p: "aoi" }, 3: { p: "ren", ok: true }, 4: { p: "ren", ok: true } }, no: [] as number[], aside: undefined as number[] | undefined, not: {} };
     // Face 1 taken back and put aside, face 3 given to Aoi: their twins with them.
     const after = { faces: { 2: { p: "aoi" }, 3: { p: "aoi", ok: true }, 4: { p: "ren", ok: true } }, no: [1], not: {} };
     const out = mirrored(before, after, twins);
@@ -100,6 +102,10 @@ describe("a face on a translated page", () => {
     // Both of a pair changed in one change, each its own way: as said.
     const both = { ...before, faces: { ...before.faces, 3: { p: "aoi", ok: true }, 4: { p: "kai", ok: true } } };
     expect(mirrored(before, both, twins).faces).toEqual(both.faces);
+    // Put aside, then said not to be a face at all: of the twin too.
+    const aside = mirrored(before, { ...before, no: [1], aside: [1] }, twins);
+    expect([aside.no.sort(), aside.aside!.sort()]).toEqual([[1, 2], [1, 2]]);
+    expect(mirrored(aside, { ...aside, aside: [2] }, twins).aside).toEqual([]);
     // Nothing of a face with a twin changed: as it was.
     expect(mirrored(before, { ...before, not: {} }, twins)).toEqual(before);
   });

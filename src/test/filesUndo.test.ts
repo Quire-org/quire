@@ -107,6 +107,22 @@ describe("Undo of a move in Sort", () => {
     // The rating given meanwhile is its own step, still there to undo.
     expect(useStore.getState().undoStack.map((e) => e.type)).toEqual(["rating"]);
   });
+
+  it("says nothing of a library opened while the files went back", async () => {
+    const a = pic("in/a.jpg");
+    const step = (n: number) => ({ type: "move", batch: "b", label: "Moved to Family", moves: [[`/vol/in/${n}.jpg`, `/vol/Family/${n}.jpg`]], item: a, index: 0, fromKey: `in/${n}.jpg`, toKey: `Family/${n}.jpg` });
+    useStore.setState({ undoStack: [step(1), step(2)] } as never);
+    let release = () => {};
+    be.restoreGate = new Promise<void>((r) => (release = r));
+    const undone = useStore.getState().undo();
+    await settle();
+    useStore.setState({ root: "/other", library: library({ ratings: { "Family/2.jpg": 9 } }), undoStack: [] } as never);
+    release();
+    await undone;
+    expect(be.restored).toHaveLength(1);
+    expect(useStore.getState().library!.ratings).toEqual({ "Family/2.jpg": 9 });
+    expect([useStore.getState().allItems, useStore.getState().unsorted]).toEqual([[], []]);
+  });
 });
 
 describe("Empty trash stopped or failing half way", () => {

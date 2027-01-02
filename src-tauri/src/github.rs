@@ -102,22 +102,41 @@ fn standing(k: &Kept, now: u64) -> Standing {
     }
 }
 
+/// Held while the sign-in is read, renewed or changed: a token is renewed with a code good for one use,
+/// so two requests renewing at once would leave the second refused, and the reader signed out.
+static TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn turn() -> std::sync::MutexGuard<'static, ()> {
+    TURN.lock().unwrap_or_else(|p| p.into_inner())
+}
+
 /// The sign-in's token, renewed first when it has run out or is about to; none when there is no sign-in
 /// (or one GitHub has said no to renewing, which is forgotten).
 fn token() -> Option<String> {
+    let _turn = turn();
     let kept = read()?;
     match standing(&kept, now()) {
         Standing::Good => Some(kept.token),
         Standing::Over => {
-            let _ = sign_out();
+            let _ = forget();
             None
         }
         // Not renewed for now (GitHub out of reach): the old one is tried, and GitHub says.
         Standing::Renew => match renew(&kept) {
             Renewed::Token(t) => Some(t),
             Renewed::Refused => None,
-            Renewed::Unreachable => Some(kept.token),
+            Renewed::NotNow => Some(kept.token),
         },
+    }
+}
+
+/// A token in place of one GitHub refused: the one another request has renewed it to meanwhile, or a new one.
+fn instead_of(refused: &str) -> Renewed {
+    let _turn = turn();
+    match read() {
+        Some(k) if k.token != refused => Renewed::Token(k.token),
+        Some(k) => renew(&k),
+        None => Renewed::Refused,
     }
 }
 
@@ -125,13 +144,15 @@ enum Renewed {
     Token(String),
     /// GitHub won't give a new one: the sign-in is forgotten.
     Refused,
-    Unreachable,
+    /// GitHub is out of reach, or has trouble of its own: the sign-in stays.
+    NotNow,
 }
 
-/// A new token for the sign-in, with the token it came with for that, kept in place of the old.
+/// A new token for the sign-in, with the token it came with for that, kept in place of the old. Called
+/// with the turn taken.
 fn renew(kept: &Kept) -> Renewed {
     let Some(refresh) = kept.refresh.as_deref() else {
-        let _ = sign_out();
+        let _ = forget();
         return Renewed::Refused;
     };
     let sent = client().and_then(|http| {
@@ -143,8 +164,9 @@ fn renew(kept: &Kept) -> Renewed {
     });
     let answer: TokenAnswer = match sent.and_then(|r| r.json().map_err(|e| e.to_string())) {
         Ok(a) => a,
-        Err(_) => return Renewed::Unreachable,
+        Err(_) => return Renewed::NotNow,
     };
+    let refused = says_no(&answer);
     match kept_from(answer, kept.login.clone(), now()) {
         Some(new) => {
             // Used now even when it couldn't be kept: the next time renews again.
@@ -153,11 +175,18 @@ fn renew(kept: &Kept) -> Renewed {
             }
             Renewed::Token(new.token)
         }
-        None => {
-            let _ = sign_out();
+        None if refused => {
+            let _ = forget();
             Renewed::Refused
         }
+        None => Renewed::NotNow,
     }
+}
+
+/// Whether GitHub's answer says the sign-in can't be renewed any more, rather than that something went
+/// wrong this time.
+fn says_no(answer: &TokenAnswer) -> bool {
+    answer.access_token.is_none() && matches!(answer.error.as_deref(), Some("bad_refresh_token" | "invalid_grant"))
 }
 
 /// What to keep from GitHub's answer with a token, for `login`; none when it gave no token.
@@ -177,14 +206,17 @@ fn kept_from(answer: TokenAnswer, login: String, now: u64) -> Option<Kept> {
 pub fn signed_in<T>(ask: impl Fn(&str) -> Result<T, String>) -> Option<Result<T, String>> {
     let token = token()?;
     Some(match ask(&token) {
-        Err(e) if e == SIGN_IN_AGAIN => match read().map(|k| renew(&k)) {
-            Some(Renewed::Token(t)) => ask(&t).inspect_err(|e| {
+        Err(e) if e == SIGN_IN_AGAIN => match instead_of(&token) {
+            Renewed::Token(t) => ask(&t).inspect_err(|e| {
                 if e == SIGN_IN_AGAIN {
-                    let _ = sign_out();
+                    let _turn = turn();
+                    if read().is_some_and(|k| k.token == t) {
+                        let _ = forget();
+                    }
                 }
             }),
-            Some(Renewed::Unreachable) => Err("could not reach GitHub to renew the sign-in".into()),
-            Some(Renewed::Refused) | None => Err(e),
+            Renewed::NotNow => Err("could not reach GitHub to renew the sign-in".into()),
+            Renewed::Refused => Err(e),
         },
         other => other,
     })
@@ -226,6 +258,7 @@ pub fn check(device_code: &str) -> Result<Checked, String> {
     match (answer.access_token.clone(), answer.error.as_deref()) {
         (Some(token), _) => {
             let user: User = http.get("https://api.github.com/user").header("Accept", "application/vnd.github+json").bearer_auth(&token).send().map_err(|e| format!("could not reach GitHub: {e}"))?.json().map_err(|e| format!("GitHub's answer: {e}"))?;
+            let _turn = turn();
             write(&kept_from(answer, user.login, now()).expect("it has a token"))?;
             Ok(Checked::Done)
         }
@@ -311,6 +344,12 @@ pub fn search_repos(words: &str) -> Result<Vec<Repo>, String> {
     Ok(found.items)
 }
 
+/// Signed out: the sign-in is no longer kept here.
+pub fn sign_out() -> Result<(), String> {
+    let _turn = turn();
+    forget()
+}
+
 const NOT_SIGNED_IN: &str = "not signed in to GitHub (Settings → Plugins)";
 
 fn read() -> Option<Kept> {
@@ -344,14 +383,14 @@ fn save(bytes: &[u8]) -> Result<(), String> {
 fn save(bytes: &[u8]) -> Result<(), String> {
     use security_framework::access_control::{ProtectionMode, SecAccessControl};
     use security_framework::passwords::{PasswordOptions, set_generic_password_options};
-    sign_out()?;
+    forget()?;
     let mut options = PasswordOptions::new_generic_password(SERVICE, ACCOUNT);
     options.set_access_control(SecAccessControl::create_with_protection(Some(ProtectionMode::AccessibleWhenUnlockedThisDeviceOnly), 0).map_err(|e| e.to_string())?);
     set_generic_password_options(bytes, options).map_err(|e| format!("could not keep the sign-in in the Keychain: {e}"))
 }
 
 #[cfg(any(target_os = "macos", target_os = "ios"))]
-pub fn sign_out() -> Result<(), String> {
+fn forget() -> Result<(), String> {
     match security_framework::passwords::delete_generic_password(SERVICE, ACCOUNT) {
         Ok(()) => Ok(()),
         Err(e) if e.code() == ITEM_NOT_FOUND => Ok(()),
@@ -421,7 +460,7 @@ fn save(bytes: &[u8]) -> Result<(), String> {
 
 /// The sign-in's file gone; on Windows one 1.0.0 left in the clear under Roaming AppData too.
 #[cfg(not(any(target_os = "macos", target_os = "ios")))]
-pub fn sign_out() -> Result<(), String> {
+fn forget() -> Result<(), String> {
     #[cfg(windows)]
     if let Some(old) = crate::data_dir().map(|d| d.join(FILE)) {
         remove(&old)?;
@@ -458,6 +497,16 @@ mod tests {
         let out = serde_json::to_value(&got).unwrap();
         assert_eq!(out["userCode"], "WDJB-MJHT");
         assert_eq!(out["verificationUri"], "https://github.com/login/device");
+    }
+
+    #[test]
+    fn only_a_refused_renewal_ends_the_sign_in() {
+        let says = |json: &str| says_no(&serde_json::from_str(json).unwrap());
+        assert!(says(r#"{"error":"bad_refresh_token","error_description":"The refresh token passed is incorrect or expired."}"#));
+        // GitHub having trouble, or asking to slow down, is not a no; nor is a token.
+        for other in [r#"{"message":"Server Error"}"#, r#"{"error":"slow_down"}"#, r#"{"error":"server_error"}"#, r#"{"access_token":"ghu_a"}"#] {
+            assert!(!says(other), "{other}");
+        }
     }
 
     #[test]

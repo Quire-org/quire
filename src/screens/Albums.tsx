@@ -1,7 +1,7 @@
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useShallow } from "zustand/react/shallow";
 import { TopNav, SideToggle } from "../components/TopNav";
-import { ArrowCounterClockwise, BookOpen, Check, FolderPlus, Info, MagnifyingGlass, PaintBrush, Play, SlidersHorizontal, Star, Tag as TagIcon, Translate, Trash, X } from "@phosphor-icons/react";
+import { ArrowCounterClockwise, BookOpen, Check, FolderPlus, Images, Info, MagnifyingGlass, PaintBrush, Play, SlidersHorizontal, Star, Tag as TagIcon, Translate, Trash, X } from "@phosphor-icons/react";
 import { useScrapbook } from "../scrapbook/store";
 import { useCoverUrl } from "../scrapbook/pictures";
 import { ArtistPicker } from "../components/ArtistPicker";
@@ -11,6 +11,7 @@ import { ContextMenu, type MenuItem } from "../components/ContextMenu";
 import { Thumb } from "../components/Thumb";
 import { TagEditor } from "../components/TagPicker";
 import { TagFilter, matchesTagQuery } from "../components/TagFilter";
+import { AlbumApart } from "../components/AlbumApart";
 import { AlbumChooser } from "../components/AlbumChooser";
 import { useTags, albumKeyOf } from "../tagsStore";
 import type { AlbumGuess } from "../lib/types";
@@ -22,7 +23,7 @@ import { PluginIcon } from "../components/PluginButtons";
 import { usePlugins } from "../plugins/store";
 import { clickButton } from "../plugins/host";
 import { keyAt } from "../lib/moves";
-import { albumPages, eachOnce, followMoves, originalOf, useStore, type AlbumFilters } from "../store";
+import { albumPages, eachOnce, followMoves, noteFilesMoved, originalOf, useStore, type AlbumFilters } from "../store";
 import { revertAll, useVersions } from "../versionsStore";
 import { useScrollMemory } from "../lib/scrollMemory";
 import { api, mediaUrl, rawPreviewUrl, canThumb, thumbUrl } from "../lib/api";
@@ -120,6 +121,7 @@ export function Albums() {
   const [guessRoot, setGuessRoot] = useState<string>("");
   const [menu, setMenu] = useState<{ at: { x: number; y: number }; items: MenuItem[] } | null>(null);
   const [tagsFor, setTagsFor] = useState<Album | null>(null);
+  const [apart, setApart] = useState<Album | null>(null);
   const [artistFor, setArtistFor] = useState<Album | null>(null);
   const [translateFor, setTranslateFor] = useState<Album | null>(null);
   const tagData = useTags((t) => t.data);
@@ -198,6 +200,7 @@ export function Albums() {
       const lib = useStore.getState().library!;
       useStore.setState({ library: { ...lib, trashFrom: { ...(lib.trashFrom ?? {}), [trashKey]: a.key } } });
       void useStore.getState().saveLibrary();
+      noteFilesMoved(`${a.name} to the trash`, [{ from: a.path, to: moved, dir: !a.pdf }]);
       s.toast(`${a.name} moved to the trash`, "warn");
       s.set({ allStale: true, albumsLoaded: false });
     } catch (e) {
@@ -242,6 +245,8 @@ export function Albums() {
         // Once anything has been overwritten by an edit or a plugin: its pages back as they were.
         ...(hasVersions && !a.pdf ? [{ separator: true }, { label: <><ArrowCounterClockwise /> Revert edited pages</>, onClick: () => void revertAlbum(a) }] : []),
         { separator: true },
+        // A PDF's pages are drawn from it: there are no pictures to take out.
+        ...(a.pdf ? [] : [{ label: <><Images /> As single pictures…</>, onClick: () => setApart(a) }]),
         { label: <><Trash /> Move to trash</>, danger: true, onClick: () => void trashAlbum(a) },
       ],
     });
@@ -444,9 +449,14 @@ export function Albums() {
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (isTypingTarget(e.target) || dialogOpen() || s.settingsOpen || s.trashOpen || s.driveOpen || s.backupOpen || s.vaultOpen || s.pluginsOpen) return;
-      // ⌘, Ctrl and Alt with a key are the system's (⌘A, ⌘S…), not Albums' own keys.
-      if (e.metaKey || e.ctrlKey || e.altKey) return;
       const key = e.key.toLowerCase();
+      if ((e.metaKey || e.ctrlKey) && key === "z" && !e.shiftKey) {
+        e.preventDefault();
+        if (!e.repeat) void useStore.getState().undo();
+        return;
+      }
+      // ⌘, Ctrl and Alt with a key are the system's otherwise (⌘A, ⌘S…), not Albums' own keys.
+      if (e.metaKey || e.ctrlKey || e.altKey) return;
       if (key === "escape" || key === "a") s.openSortQueue();
       if (key === "b") s.openBrowse();
       if (key === "d") s.openDupes();
@@ -781,6 +791,7 @@ export function Albums() {
       {filtersOpen && <FiltersPanel filters={filters} onClose={() => setFiltersOpen(false)} onClear={() => setF(filtersOff)} />}
     </div>
       <ContextMenu at={menu?.at ?? null} items={menu?.items ?? []} onClose={() => setMenu(null)} />
+      {apart && <AlbumApart album={apart} onClose={() => setApart(null)} />}
       {artistFor && (
         <Modal title={`Artist of ${artistFor.name}`} onClose={() => setArtistFor(null)}>
           <ArtistPicker keys={[albumArtistKey(artistFor.key)]} />

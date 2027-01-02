@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEven
 import { createPortal } from "react-dom";
 import { Check, CircleNotch, Selection, UserFocus, X } from "@phosphor-icons/react";
 import { selectCurrent, useStore } from "../store";
-import { faceKind, kindOfFace, pickFace, toggleFaceMode, useFaceMode, usePeople, type Person, type PersonKind } from "../peopleStore";
+import { faceKind, kindOfFace, pickFace, toggleFaceMode, undoInViewer, undoneNext, useFaceMode, usePeople, type Person, type PersonKind } from "../peopleStore";
 import { FaceCrop, NameField } from "./faces";
 import { usePillsBottom } from "./PluginPanel";
 import { useTags } from "../tagsStore";
@@ -45,9 +45,11 @@ function useFacesHere(key: string | undefined) {
   const matches = usePeople((s) => s.sorted?.matches);
   return useMemo(() => {
     if (!key || !doc) return [];
+    // Put aside, a face stays on show (it can still be named); what isn't one goes.
+    const asides = new Set(doc.aside);
     const no = new Set(doc.no);
     return faces
-      .filter((f) => f.key === key && !no.has(f.id))
+      .filter((f) => f.key === key && (!no.has(f.id) || asides.has(f.id)))
       // A video's in time, then left to right.
       .sort((a, b) => (a.at ?? 0) - (b.at ?? 0) || a.bbox[0] - b.bbox[0])
       .map((face) => {
@@ -55,7 +57,7 @@ function useFacesHere(key: string | undefined) {
         const person = a && !a.auto ? doc.people[a.p] : undefined;
         const not = doc.not[String(face.id)] ?? [];
         const best = person ? undefined : (matches ?? []).filter((m) => m.face === face.id && doc.people[m.person] && !not.includes(m.person)).sort((x, y) => y.score - x.score)[0];
-        return { face, person, guess: best ? doc.people[best.person] : undefined };
+        return { face, person, guess: best ? doc.people[best.person] : undefined, aside: no.has(face.id) };
       });
   }, [key, faces, doc, matches]);
 }
@@ -154,18 +156,18 @@ export function FaceLayer({ itemKey }: { itemKey: string }) {
 const box = (r: readonly number[]) => ({ left: `${r[0] * 100}%`, top: `${r[1] * 100}%`, width: `${(r[2] - r[0]) * 100}%`, height: `${(r[3] - r[1]) * 100}%` });
 
 /** The faces outlined, each with who it is (or its number in the list), a click picking it (with any picked already). */
-function FaceBoxes({ here, picked }: { here: { face: FaceView; person?: Person; guess?: Person; n: number }[]; picked: number[] }) {
+function FaceBoxes({ here, picked }: { here: { face: FaceView; person?: Person; guess?: Person; aside: boolean; n: number }[]; picked: number[] }) {
   return (
     <>
-      {here.map(({ face, person, guess, n }) => (
+      {here.map(({ face, person, guess, aside, n }) => (
         <button
           key={face.id}
-          className={`face-box ${person ? "named" : guess ? "guess" : ""} ${picked.includes(face.id) ? "picked" : ""}`}
+          className={`face-box ${person ? "named" : guess ? "guess" : aside ? "aside" : ""} ${picked.includes(face.id) ? "picked" : ""}`}
           style={box(face.bbox)}
           onMouseDown={(e) => e.stopPropagation()}
           onClick={(e) => (e.stopPropagation(), pickFace(face.id))}
           onDoubleClick={(e) => e.stopPropagation()}
-          title={person ? person.name : guess ? `Looks like ${guess.name}: click to say` : "Who is it? Click to name (click more faces to name them together)"}
+          title={person ? person.name : guess ? `Looks like ${guess.name}: click to say` : aside ? "Put aside: click to name after all" : "Who is it? Click to name (click more faces to name them together)"}
         >
           <span className="face-box-label mono">{person ? person.name : guess ? `${guess.name}?` : n}</span>
         </button>
@@ -201,6 +203,8 @@ export function FacesPanel({ videoRef }: { videoRef?: RefObject<HTMLVideoElement
   const screen = useStore((s) => s.screen);
   const top = usePillsBottom();
   const doc = usePeople((s) => s.doc);
+  const files = useStore((s) => s.undoStack);
+  const undo = usePeople((s) => undoneNext(s.undo, files));
   const scanned = usePeople((s) => (current ? s.scanned[current.key] : undefined));
   const here = useFacesHere(current?.key);
   // A drawing or a photo as marking takes it: as most of its faces are, else as its folder says or the tagger saw it.
@@ -272,9 +276,9 @@ export function FacesPanel({ videoRef }: { videoRef?: RefObject<HTMLVideoElement
   // What all those picked share: who they look like (none named yet), or whose they are now.
   const guess = ones.length && ones.every((h) => !h.person && h.guess?.id === ones[0].guess?.id) ? ones[0].guess : undefined;
   const whose = ones.length && ones.every((h) => h.person?.id === ones[0].person?.id) ? ones[0].person : undefined;
-  const unnamed = here.filter((h) => !h.person).map((h) => h.face.id);
+  const unnamed = here.filter((h) => !h.person && !h.aside).map((h) => h.face.id);
   /** Those picked are this person's: each no longer who it was said to be, a photo's faces and a drawing's apart (a name is a person's or a character's). */
-  const nameThem = (name: string) => {
+  const nameThem = (name: string) => p.asOne(() => {
     const was = new Map<string, number[]>();
     for (const h of ones) if (h.person && h.person.name.toLowerCase() !== name.toLowerCase()) was.set(h.person.id, [...(was.get(h.person.id) ?? []), h.face.id]);
     for (const [person, faces] of was) p.notThem(faces, person);
@@ -282,7 +286,7 @@ export function FacesPanel({ videoRef }: { videoRef?: RefObject<HTMLVideoElement
       const faces = ones.filter((h) => kindOfFace(h.face) === kind).map((h) => h.face.id);
       if (faces.length) p.name(faces, name, null, [], true);
     }
-  };
+  });
   const drawn = here.length ? here.filter((h) => h.face.kind === "drawn").length * 2 >= here.length : tagged === "drawn";
   const present = (doc.present?.[item.key] ?? []).map((id) => doc.people[id]).filter(Boolean);
   const status = looking
@@ -319,10 +323,10 @@ export function FacesPanel({ videoRef }: { videoRef?: RefObject<HTMLVideoElement
 
       {here.length > 0 && (
         <div className="faces-list">
-          {here.map(({ face, person, guess }, i) => (
+          {here.map(({ face, person, guess, aside }, i) => (
             <button key={face.id} className={`faces-row ${picked.includes(face.id) ? "active" : ""}`} onClick={() => pick(face)}>
               <FaceCrop face={face} size={32} className="round" />
-              <span className="ellipsis grow">{person ? person.name : guess ? <span className="dim">{guess.name}?</span> : <span className="faint">Face {i + 1}: who?</span>}</span>
+              <span className="ellipsis grow">{person ? person.name : guess ? <span className="dim">{guess.name}?</span> : <span className="faint">Face {i + 1}: {aside ? "put aside" : "who?"}</span>}</span>
               {face.at != null && <span className="faces-row-at mono faint small" title="The frame where this face was clearest">{formatTime(face.at)}</span>}
               {face.marked && <span className="faint small" title="Marked by you">marked</span>}
             </button>
@@ -369,10 +373,28 @@ export function FacesPanel({ videoRef }: { videoRef?: RefObject<HTMLVideoElement
                 Not {whose.name}
               </button>
             )}
-            <button className="btn sm ghost" onClick={() => (p.dismiss(ids), unpick())} title="Not a face, or not one to name">
+            {ones.every((h) => h.aside) ? (
+              <button className="btn sm ghost" onClick={() => (p.bringBack(ids), unpick())} title="To be named after all: in a group, or suggested for who it looks like">
+                Bring back
+              </button>
+            ) : (
+              <button className="btn sm ghost" onClick={() => (p.putAside(ids), unpick())} title="A face, but no one to name: you aren't asked about it again">
+                Put aside
+              </button>
+            )}
+            <button className="btn sm ghost" onClick={() => (p.notFaces(ids), unpick())} title="No face there: it isn't shown again">
               Not {ones.length > 1 ? "faces" : "a face"}
             </button>
           </div>
+        </div>
+      )}
+
+      {undo && (
+        <div className="row small">
+          <span className="grow ellipsis dim">{undo.what}</span>
+          <button className="btn sm ghost" onClick={undoInViewer}>
+            Undo {!IS_MOBILE && <kbd className="kbd">⌘Z</kbd>}
+          </button>
         </div>
       )}
 

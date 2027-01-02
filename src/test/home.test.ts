@@ -529,6 +529,22 @@ describe("blocks for the Scrapbook's boards", () => {
     expect(board.boardStrip([], 200, 160).n).toBe(0);
   });
 
+  it("keeps off the Home a board with a picture, or a sticker cut from one, of a folder left out", () => {
+    const photo = (item?: string) => ({ id: "p", type: "photo", blob: item ? "" : "copy.jpg", item });
+    const made = (...layers: unknown[]) => ({ id: "b", kind: "board", layers }) as never;
+    const sticker = { id: "s", type: "sticker", src: { blob: "cut.png" } };
+    const cut = (over: object) => [{ id: "s", blob: "cut.png", w: 1, h: 1, ...over }];
+    const hide = { mode: "hide" as const, list: ["Private"] };
+    expect(board.boardMayShow(made(photo("Pics/a.jpg"), photo()), [], hide)).toBe(true);
+    expect(board.boardMayShow(made(photo("Pics/a.jpg"), photo("Private/b.jpg")), [], hide)).toBe(false);
+    expect(board.boardMayShow(made(photo("Private/b.jpg")), [], { mode: "all", list: ["Private"] })).toBe(true);
+    // Trashed from it since.
+    expect(board.boardMayShow(made(photo("_deleted/b.jpg")), [], hide, { "_deleted/b.jpg": "Private/b.jpg" })).toBe(false);
+    expect(board.boardMayShow(made(sticker), cut({ source: "Private/b.jpg" }), hide)).toBe(false);
+    expect(board.boardMayShow(made(sticker), cut({ sourceGone: true }), hide)).toBe(false);
+    expect(board.boardMayShow(made(sticker), cut({ source: "Pics/a.jpg" }), hide)).toBe(true);
+  });
+
   it("A board shows the last changed, one picked or a random one; Boards lists them after a button for a new one", async () => {
     be.home = null;
     useStore.setState({ root: null, screen: "welcome" } as never);

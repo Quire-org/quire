@@ -4,8 +4,9 @@ import { Modal } from "./Modal";
 import { Select } from "./Select";
 import { useStore } from "../store";
 import { api } from "../lib/api";
+import { fileInto } from "../lib/fileInto";
 import { steppedJob, wasStopped, type Gate } from "../lib/jobs";
-import { PART, filedFolder, folderName, fromRoot, isFilingName, ownFolderOf, partOf, planParts, targetFor, within } from "../lib/filing";
+import { PART, filedFolder, folderName, fromRoot, isFilingName, ownFolderOf, targetFor, within } from "../lib/filing";
 import { naturalCompare } from "../lib/format";
 import { isPdfPage } from "../lib/pdf";
 import { folderLabel } from "./OwnFolderPicker";
@@ -43,37 +44,9 @@ function looseIn(items: MediaItem[], library: Library, root: string): Loose[] {
   return [...by.values()].sort((a, b) => naturalCompare(a.folder, b.folder));
 }
 
-/**
- * A folder's loose pictures filed by today's date inside it (`<folder>/<year>/<day>`, parts of 1000,
- * a pair kept together), each moved as a whole and told to `onEach`. What moved is followed (ratings,
- * tags and the rest), a move failing halfway too.
- */
+/** A folder's loose pictures filed by today's date inside it (`<folder>/<year>/<day>`). */
 async function fileLoose(root: string, loose: Loose, gate: Gate, onEach: (name: string) => void): Promise<void> {
-  const base = filedFolder(loose.folder, new Date());
-  // What the day's folder and its parts hold now: parts fill in order, so up to the first with room.
-  const have: number[] = [];
-  for (let k = 1; !have.length || have[have.length - 1] >= PART; k++) have.push(await api.listDir(root, partOf(base, k)).then((es) => es.filter((e) => !e.isDir).length, () => 0));
-  const plan = planParts(
-    loose.items.map((i) => i.primary),
-    base,
-    (f) => {
-      const m = /, part (\d+)$/.exec(f);
-      return have[m ? Number(m[1]) - 1 : 0] ?? 0;
-    },
-  );
-  // A picture's other files (its RAW, its Live Photo's video) go with it: planned by the picture.
-  const destOf = new Map(plan.map((p) => [p.src, p.dest]));
-  const moved: [string, string][] = [];
-  try {
-    for (const it of loose.items) {
-      if (!(await gate.pass())) break;
-      const res = await api.moveItem(root, it, destOf.get(it.primary) ?? base);
-      moved.push(...res.moved);
-      onEach(it.name);
-    }
-  } finally {
-    if (moved.length) useStore.getState().relocatePaths(moved);
-  }
+  await fileInto(root, loose.items, filedFolder(loose.folder, new Date()), true, gate, (it) => onEach(it.name));
 }
 
 /**

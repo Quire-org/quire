@@ -285,6 +285,40 @@ fn keep_session(app: &tauri::AppHandle, id: &str, site: &str, label: String) {
     }
 }
 
+/// The plugin a window onto a site belongs to, by the window's label.
+#[cfg(not(target_os = "ios"))]
+fn plugin_of(label: &str) -> Option<&str> {
+    label.strip_prefix("login-").or_else(|| label.strip_prefix("check-").or_else(|| label.strip_prefix("browse-")).and_then(|l| l.rsplit_once('-')).map(|(id, _)| id))
+}
+
+/// Sites' windows closed, and the sessions in them gone: one plugin's (turned off or removed), or every
+/// one (the library closed, or its vault locked: a site signed in to for it isn't the next one's).
+#[cfg(not(target_os = "ios"))]
+pub(crate) fn drop_sites(app: &tauri::AppHandle, plugin: Option<&str>) {
+    let whose = |id: &str| plugin.is_none_or(|p| p == id);
+    if let Some(s) = SESSIONS.lock().unwrap_or_else(|p| p.into_inner()).as_mut() {
+        s.retain(|key, _| !key.split_once('|').is_some_and(|(id, _)| whose(id)));
+    }
+    let gone: Vec<String> = app.webview_windows().into_keys().filter(|l| plugin_of(l).is_some_and(whose)).collect();
+    if gone.is_empty() {
+        return;
+    }
+    let app2 = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        for label in gone {
+            if let Some(w) = app2.get_webview_window(&label) {
+                let _ = w.destroy();
+            }
+        }
+    });
+}
+
+/// On iOS a site opens again with the cookies its plugin kept: all of them go together.
+#[cfg(target_os = "ios")]
+pub(crate) fn drop_sites(_app: &tauri::AppHandle, _plugin: Option<&str>) {
+    crate::ios::drop_sites();
+}
+
 /// A page as a site's browser session fetched it. `truncated`: it was longer than `BROWSE_BODY_CAP`
 /// and only that much came back.
 #[derive(serde::Serialize)]
@@ -409,6 +443,14 @@ pub(crate) fn browsed_from(out: &str, site: &str) -> Result<Browsed, String> {
 #[cfg(test)]
 mod browsed_tests {
     use super::*;
+
+    #[cfg(not(target_os = "ios"))]
+    #[test]
+    fn a_window_onto_a_site_says_whose_it_is() {
+        for (label, id) in [("login-my-site", Some("my-site")), ("check-my-site-3", Some("my-site")), ("browse-a1-0", Some("a1")), ("board-x", None), ("main", None)] {
+            assert_eq!(plugin_of(label), id, "{label}");
+        }
+    }
 
     #[test]
     fn a_session_s_answer_becomes_a_page_within_the_cap() {

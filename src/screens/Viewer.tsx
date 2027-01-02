@@ -21,7 +21,7 @@ import { SeriesStrip } from "../components/SeriesStrip";
 import { BurstStrip } from "../components/BurstStrip";
 import { burstOfNow, openBurst } from "../burstsStore";
 import { FacesButton, FacesPanel } from "../components/FacesInPicture";
-import { toggleFaceMode } from "../peopleStore";
+import { toggleFaceMode, undoInViewer } from "../peopleStore";
 import type { Target } from "../lib/types";
 import { PluginPanel } from "../components/PluginPanel";
 import { TagEditor } from "../components/TagPicker";
@@ -220,7 +220,7 @@ export function Viewer() {
 
       if ((e.metaKey || e.ctrlKey) && key === "z") {
         e.preventDefault();
-        void st.undo();
+        undoInViewer();
         return;
       }
       if (e.metaKey || e.ctrlKey || e.altKey) return;

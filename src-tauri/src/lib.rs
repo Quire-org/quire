@@ -268,6 +268,7 @@ pub fn run() {
                 let _ = LOCAL_DATA_DIR.set(dir);
             }
             let base = plugin_base(app);
+            plugins::Registry::new(base.clone()).tidy();
             app.manage(PluginsState(base));
             #[cfg(target_os = "ios")]
             ios::watch(app.handle());
@@ -538,6 +539,7 @@ pub fn run() {
             files::fs_mkdir,
             files::fs_move,
             files::fs_rename,
+            files::fs_remove_empty,
             files::fs_delete,
             initial_root,
             dev_passphrase,
